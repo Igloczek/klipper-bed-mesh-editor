@@ -9,6 +9,8 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Textarea } from "@/components/ui/textarea";
 
+import { Grid3x3, ChevronRight } from "lucide-vue-next";
+
 const inputText = ref(`#*# [bed_mesh default]
 #*# version = 1
 #*# points =
@@ -87,22 +89,51 @@ initTheme();
 
 <template>
   <div
-    class="h-screen w-screen bg-background text-foreground flex flex-col p-6 overflow-hidden"
+    class="h-screen w-screen bg-background text-foreground flex flex-col overflow-hidden"
   >
-    <!-- Header -->
-    <header class="mb-6 shrink-0">
-      <h1
-        class="text-2xl font-bold bg-linear-to-r from-blue-400 to-purple-500 bg-clip-text text-transparent"
-      >
-        Klipper Bed Mesh Editor
-      </h1>
-      <p class="text-muted-foreground text-sm font-medium">
-        Edit your bed mesh points visually
-      </p>
+    <!-- Header (status bar style) -->
+    <header
+      class="shrink-0 flex items-center justify-between px-3 h-10 border-b border-border/60 bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/60"
+    >
+      <div class="flex items-center gap-2">
+        <div
+          class="h-6 w-6 rounded-md bg-primary/10 flex items-center justify-center"
+        >
+          <Grid3x3 class="h-3.5 w-3.5 text-primary" />
+        </div>
+        <span class="text-sm font-medium tracking-tight text-foreground">
+          Klipper Bed Mesh Editor
+        </span>
+        <ChevronRight class="h-3.5 w-3.5 text-muted-foreground/50" />
+        <span
+          class="text-xs text-muted-foreground font-normal hidden sm:inline"
+        >
+          Edit your bed mesh points visually
+        </span>
+      </div>
+      <div v-if="mesh" class="flex items-center gap-2">
+        <Button
+          variant="ghost"
+          size="sm"
+          @click="mesh = null"
+          class="font-medium text-xs h-7 px-2 text-muted-foreground hover:text-foreground"
+        >
+          Back
+        </Button>
+        <div class="h-4 w-px bg-border mx-1"></div>
+        <Button
+          variant="ghost"
+          size="sm"
+          @click="showOutput = !showOutput"
+          class="font-medium text-xs h-7 px-2"
+        >
+          {{ showOutput ? "Hide Output" : "Show Output" }}
+        </Button>
+      </div>
     </header>
 
     <!-- Main content -->
-    <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 flex-1 min-h-0">
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-3 flex-1 min-h-0 p-3">
       <!-- Left column -->
       <div class="flex flex-col gap-4 overflow-auto">
         <!-- Input section (collapsed when mesh is parsed) -->
@@ -115,25 +146,6 @@ initTheme();
 
         <!-- Mesh Grid -->
         <template v-if="mesh">
-          <div class="flex gap-2 mb-2 shrink-0">
-            <Button
-              variant="secondary"
-              size="sm"
-              @click="mesh = null"
-              class="font-medium"
-            >
-              ← Back to Input
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              @click="showOutput = !showOutput"
-              class="font-medium"
-            >
-              {{ showOutput ? "Hide Output" : "Show Output" }}
-            </Button>
-          </div>
-
           <MeshGrid :mesh="mesh" @update:point="updatePoint" />
 
           <!-- Output section -->

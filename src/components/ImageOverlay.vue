@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, onUnmounted } from "vue";
 import { useResizeObserver } from "@vueuse/core";
-import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
+import { Card, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Maximize2, Move, Crosshair, RefreshCw, Upload } from "lucide-vue-next";
@@ -35,20 +35,45 @@ const isOver = ref(false);
 // Store the last container size to handle resizing
 const lastContainerSize = ref({ width: 0, height: 0 });
 
+// Helper to get the image content box with specific container dimensions
+const getImageContentBoxWithSize = (
+  containerWidth: number,
+  containerHeight: number,
+) => {
+  if (!imageDimensions.value.width) return null;
+  const iw = imageDimensions.value.width;
+  const ih = imageDimensions.value.height;
+
+  const scale = Math.min(containerWidth / iw, containerHeight / ih);
+  const w = iw * scale;
+  const h = ih * scale;
+  const x = (containerWidth - w) / 2;
+  const y = (containerHeight - h) / 2;
+
+  return { x, y, width: w, height: h };
+};
+
 useResizeObserver(containerRef, (entries) => {
   const entry = entries[0];
-  const { width, height } = entry.contentRect;
+  const { width: newWidth, height: newHeight } = entry.contentRect;
 
-  if (lastContainerSize.value.width > 0 && lastContainerSize.value.height > 0) {
-    // Scale the pan/zoom transform to maintain relative position
-    const scaleX = width / lastContainerSize.value.width;
-    const scaleY = height / lastContainerSize.value.height;
-
-    transform.value.x *= scaleX;
-    transform.value.y *= scaleY;
+  // Reset calibration when container size changes (after initial load)
+  if (
+    lastContainerSize.value.width > 0 &&
+    lastContainerSize.value.height > 0 &&
+    (lastContainerSize.value.width !== newWidth ||
+      lastContainerSize.value.height !== newHeight)
+  ) {
+    if (isCalibrated.value || isCalibrating.value) {
+      // Reset calibration state on resize
+      calibrationPoints.value = [];
+      transform.value = { x: 0, y: 0, scale: 1 };
+      isCalibrating.value = false;
+      isCalibrated.value = false;
+    }
   }
 
-  lastContainerSize.value = { width, height };
+  lastContainerSize.value = { width: newWidth, height: newHeight };
 });
 
 const processFile = (file: File) => {
@@ -184,18 +209,7 @@ const startDragPoint = (index: number, e: MouseEvent) => {
 const getImageContentBox = () => {
   if (!containerRef.value || !imageDimensions.value.width) return null;
   const rect = containerRef.value.getBoundingClientRect();
-  const cw = rect.width;
-  const ch = rect.height;
-  const iw = imageDimensions.value.width;
-  const ih = imageDimensions.value.height;
-
-  const scale = Math.min(cw / iw, ch / ih);
-  const w = iw * scale;
-  const h = ih * scale;
-  const x = (cw - w) / 2;
-  const y = (ch - h) / 2;
-
-  return { x, y, width: w, height: h };
+  return getImageContentBoxWithSize(rect.width, rect.height);
 };
 
 // Map normalized image point (u, v) to container pixel coordinates (x, y)
@@ -346,66 +360,64 @@ const meshPoints = computed(() => {
 
 <template>
   <Card
-    class="bg-card border-border text-card-foreground overflow-hidden h-full flex flex-col"
+    class="flex-1 flex flex-col min-h-0 bg-card text-card-foreground border-border"
   >
-    <CardHeader
-      class="flex flex-row items-center justify-between py-4 shrink-0 border-b border-border/50"
-    >
-      <div class="space-y-1">
-        <CardTitle class="text-lg font-medium">Image Overlay</CardTitle>
-        <p class="text-xs text-zinc-500">Align photo with bed mesh grid</p>
-      </div>
-      <div class="flex gap-2">
-        <Button
-          v-if="imageUrl"
-          variant="outline"
-          size="sm"
-          class="h-8 text-xs border-border bg-secondary hover:bg-secondary/80 text-secondary-foreground"
-          :class="{
-            'bg-primary border-primary text-primary-foreground hover:bg-primary/90':
-              isCalibrating,
-          }"
-          @click="toggleCalibration"
-        >
-          <Crosshair class="w-3.5 h-3.5 mr-1" />
-          {{ isCalibrating ? "Apply" : "Calibrate" }}
-        </Button>
-        <Button
-          v-if="imageUrl"
-          variant="outline"
-          size="sm"
-          class="h-8 text-xs border-border bg-secondary hover:bg-secondary/80 text-secondary-foreground"
-          @click="resetCalibration"
-        >
-          <RefreshCw class="w-3.5 h-3.5 mr-1" />
-          Reset
-        </Button>
-        <Button
-          v-if="!imageUrl"
-          variant="outline"
-          size="sm"
-          class="h-8 text-xs border-border bg-secondary hover:bg-secondary/80 text-secondary-foreground"
-          @click="fileInputRef?.click()"
-        >
-          <Upload class="w-3.5 h-3.5 mr-1" />
-          Upload Image
-        </Button>
-        <input
-          ref="fileInputRef"
-          type="file"
-          class="hidden"
-          accept="image/*"
-          @change="handleImageUpload"
-        />
-      </div>
+    <CardHeader class="pb-3">
+      <CardTitle class="text-lg flex items-center justify-between">
+        <span>Image Overlay</span>
+        <div class="flex gap-2">
+          <Button
+            v-if="imageUrl"
+            :variant="isCalibrating ? 'default' : 'outline'"
+            size="sm"
+            class="h-7 text-[10px] px-2"
+            @click="toggleCalibration"
+          >
+            <Crosshair class="w-3 h-3 mr-1" />
+            {{ isCalibrating ? "Apply" : "Calibrate" }}
+          </Button>
+          <Button
+            v-if="imageUrl"
+            variant="outline"
+            size="sm"
+            class="h-7 text-[10px] px-2"
+            @click="resetCalibration"
+          >
+            <RefreshCw class="w-3 h-3 mr-1" />
+            Reset
+          </Button>
+          <Button
+            v-if="!imageUrl"
+            variant="outline"
+            size="sm"
+            class="h-7 text-[10px] px-2"
+            @click="fileInputRef?.click()"
+          >
+            <Upload class="w-3 h-3 mr-1" />
+            Upload Image
+          </Button>
+          <input
+            ref="fileInputRef"
+            type="file"
+            class="hidden"
+            accept="image/*"
+            @change="handleImageUpload"
+          />
+        </div>
+      </CardTitle>
     </CardHeader>
-
-    <CardContent
-      class="p-4 flex-1 relative min-h-0 flex items-center justify-center bg-muted/20"
+    <div
+      class="flex-1 min-h-0 overflow-hidden flex flex-col items-center justify-center p-1 relative"
     >
       <div
         ref="containerRef"
-        class="aspect-square h-full w-auto max-w-full bg-black relative shadow-2xl overflow-hidden select-none flex items-center justify-center border border-border/50"
+        class="h-full w-auto max-w-full bg-background relative select-none flex items-center justify-center overflow-hidden"
+        :style="{
+          aspectRatio:
+            props.mesh && props.mesh.xCount && props.mesh.yCount
+              ? `${props.mesh.xCount} / ${props.mesh.yCount}`
+              : '1 / 1',
+        }"
         :class="[
           isCalibrating ? 'cursor-crosshair' : 'cursor-move',
           isOver ? 'bg-accent/10 ring-2 ring-primary ring-inset' : '',
@@ -438,8 +450,8 @@ const meshPoints = computed(() => {
           v-if="!imageUrl"
           class="absolute inset-0 flex flex-col items-center justify-center text-zinc-600"
         >
-          <Maximize2 class="w-12 h-12 mb-2 opacity-20" />
-          <p class="text-sm">Upload a bed photo to start</p>
+          <Maximize2 class="w-10 h-10 mb-2 opacity-10" />
+          <p class="text-xs opacity-50">Upload a bed photo to start</p>
         </div>
 
         <!-- Static Mesh Overlay (Fixed Grid) -->
@@ -512,22 +524,31 @@ const meshPoints = computed(() => {
         </template>
 
         <!-- Instruction Badge -->
-        <div class="absolute bottom-4 left-4 flex gap-2 pointer-events-none">
+        <div
+          v-if="!isCalibrated"
+          class="absolute bottom-3 left-3 flex gap-2 pointer-events-none"
+        >
           <Badge
             variant="outline"
-            class="bg-black/60 text-zinc-300 border-zinc-700 text-[10px] py-0.5 px-2"
+            class="bg-black/40 text-zinc-300 border-zinc-700/50 text-[9px] py-0 px-1.5 h-5"
           >
-            <Move v-if="!isCalibrating" class="w-3 h-3 mr-1.5" />
-            <Crosshair v-else class="w-3 h-3 mr-1.5" />
-            {{
-              isCalibrating
-                ? "Place markers on corners of the bed"
-                : "Pan & Zoom to position bed"
-            }}
+            <Move v-if="!isCalibrating" class="w-2.5 h-2.5 mr-1" />
+            <Crosshair v-else class="w-2.5 h-2.5 mr-1" />
+            {{ isCalibrating ? "Place markers on corners" : "Pan & Zoom" }}
           </Badge>
         </div>
       </div>
-    </CardContent>
+    </div>
+
+    <!-- Status bar (matching MeshGrid Legend height) -->
+    <div
+      class="mt-4 flex items-center justify-between text-[10px] text-muted-foreground shrink-0 px-4 pb-4"
+    >
+      <span v-if="isCalibrated">Calibrated</span>
+      <span v-else-if="imageUrl">Ready to calibrate</span>
+      <span v-else>No image loaded</span>
+      <span v-if="imageUrl">{{ transform.scale.toFixed(1) }}x zoom</span>
+    </div>
   </Card>
 </template>
 
