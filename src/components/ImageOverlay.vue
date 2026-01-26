@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { ref, computed } from "vue";
+import { ref, computed, watch, onMounted, onUnmounted } from "vue";
+import { useResizeObserver } from "@vueuse/core";
 import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -14,8 +15,9 @@ const props = defineProps<{
 const imageUrl = ref<string | null>(null);
 const isCalibrating = ref(false);
 const isCalibrated = ref(false);
-// Calibration points are normalized [0, 1] relative to the CONTAINER
-const calibrationPoints = ref<{ x: number; y: number }[]>([]);
+// Calibration points are normalized [0, 1] relative to the SOURCE IMAGE
+const calibrationPoints = ref<{ u: number; v: number }[]>([]);
+const imageDimensions = ref({ width: 0, height: 0 });
 const containerRef = ref<HTMLDivElement | null>(null);
 
 // Pan and Zoom state for the background image
@@ -30,14 +32,45 @@ const dragStart = ref({ x: 0, y: 0 });
 const fileInputRef = ref<HTMLInputElement | null>(null);
 const isOver = ref(false);
 
+// Store the last container size to handle resizing
+const lastContainerSize = ref({ width: 0, height: 0 });
+
+useResizeObserver(containerRef, (entries) => {
+  const entry = entries[0];
+  const { width, height } = entry.contentRect;
+
+  if (lastContainerSize.value.width > 0 && lastContainerSize.value.height > 0) {
+    // Scale the pan/zoom transform to maintain relative position
+    const scaleX = width / lastContainerSize.value.width;
+    const scaleY = height / lastContainerSize.value.height;
+
+    transform.value.x *= scaleX;
+    transform.value.y *= scaleY;
+  }
+
+  lastContainerSize.value = { width, height };
+});
+
 const processFile = (file: File) => {
   if (!file.type.startsWith("image/")) return;
   const reader = new FileReader();
   reader.onload = (e) => {
-    imageUrl.value = e.target?.result as string;
-    // Reset state for new image
-    transform.value = { x: 0, y: 0, scale: 1 };
-    calibrationPoints.value = [];
+    const dataUrl = e.target?.result as string;
+    imageUrl.value = dataUrl;
+
+    // Store natural dimensions for anchoring logic
+    const img = new Image();
+    img.onload = () => {
+      imageDimensions.value = {
+        width: img.naturalWidth,
+        height: img.naturalHeight,
+      };
+
+      transform.value = { x: 0, y: 0, scale: 1 };
+      calibrationPoints.value = [];
+      isCalibrated.value = false;
+    };
+    img.src = dataUrl;
   };
   reader.readAsDataURL(file);
 };
@@ -78,15 +111,13 @@ const toggleCalibration = () => {
   } else {
     // Entering calibration mode
     isCalibrating.value = true;
-    // We don't reset isCalibrated here so the user can see the warped state
-    // BUT the backgroundStyle should show the UNWARPED image during calibration
     if (calibrationPoints.value.length === 0) {
-      // Initialize points toward the center so they are easy to grab
+      // Initialize points toward the center of the image
       calibrationPoints.value = [
-        { x: 0.2, y: 0.2 }, // TL
-        { x: 0.8, y: 0.2 }, // TR
-        { x: 0.8, y: 0.8 }, // BR
-        { x: 0.2, y: 0.8 }, // BL
+        { u: 0.2, v: 0.2 }, // TL
+        { u: 0.8, v: 0.2 }, // TR
+        { u: 0.8, v: 0.8 }, // BR
+        { u: 0.2, v: 0.8 }, // BL
       ];
     }
   }
@@ -150,20 +181,64 @@ const startDragPoint = (index: number, e: MouseEvent) => {
   window.addEventListener("mousemove", dragPoint);
   window.addEventListener("mouseup", stopDragPoint);
 };
+const getImageContentBox = () => {
+  if (!containerRef.value || !imageDimensions.value.width) return null;
+  const rect = containerRef.value.getBoundingClientRect();
+  const cw = rect.width;
+  const ch = rect.height;
+  const iw = imageDimensions.value.width;
+  const ih = imageDimensions.value.height;
+
+  const scale = Math.min(cw / iw, ch / ih);
+  const w = iw * scale;
+  const h = ih * scale;
+  const x = (cw - w) / 2;
+  const y = (ch - h) / 2;
+
+  return { x, y, width: w, height: h };
+};
+
+// Map normalized image point (u, v) to container pixel coordinates (x, y)
+const imageToContainer = (u: number, v: number) => {
+  const box = getImageContentBox();
+  if (!box) return { x: 0, y: 0 };
+
+  // 1. Position within the original "contained" image box
+  const baseX = box.x + u * box.width;
+  const baseY = box.y + v * box.height;
+
+  // 2. Apply the pan/zoom transform
+  return {
+    x: transform.value.x + baseX * transform.value.scale,
+    y: transform.value.y + baseY * transform.value.scale,
+  };
+};
+
+// Map container pixel coordinates (x, y) back to normalized image space (u, v)
+const containerToImage = (x: number, y: number) => {
+  const box = getImageContentBox();
+  if (!box) return { u: 0, v: 0 };
+
+  // 1. Invert pan/zoom
+  const baseX = (x - transform.value.x) / transform.value.scale;
+  const baseY = (y - transform.value.y) / transform.value.scale;
+
+  // 2. Invert "contained" positioning
+  return {
+    u: (baseX - box.x) / box.width,
+    v: (baseY - box.y) / box.height,
+  };
+};
 
 const dragPoint = (e: MouseEvent) => {
   if (activePointIndex.value === null || !containerRef.value) return;
   const rect = containerRef.value.getBoundingClientRect();
 
-  // Normalized position in CONTAINER space [0, 1]
-  let nx = (e.clientX - rect.left) / rect.width;
-  let ny = (e.clientY - rect.top) / rect.height;
+  const px = e.clientX - rect.left;
+  const py = e.clientY - rect.top;
 
-  // Clamp to [0, 1]
-  nx = Math.max(0, Math.min(1, nx));
-  ny = Math.max(0, Math.min(1, ny));
-
-  calibrationPoints.value[activePointIndex.value] = { x: nx, y: ny };
+  const { u, v } = containerToImage(px, py);
+  calibrationPoints.value[activePointIndex.value] = { u, v };
 };
 
 const stopDragPoint = () => {
@@ -171,6 +246,11 @@ const stopDragPoint = () => {
   window.removeEventListener("mousemove", dragPoint);
   window.removeEventListener("mouseup", stopDragPoint);
 };
+
+// Points projected to container space for display and matrix calculation
+const displayPoints = computed(() => {
+  return calibrationPoints.value.map((p) => imageToContainer(p.u, p.v));
+});
 
 // Compute the perspective transform style for the background image
 const panZoomStyle = computed(() => {
@@ -203,10 +283,7 @@ const perspectiveStyle = computed(() => {
     const rect = containerRef.value?.getBoundingClientRect();
     if (!rect) return { width: "100%", height: "100%" };
 
-    const src = calibrationPoints.value.map((p) => ({
-      x: p.x * rect.width,
-      y: p.y * rect.height,
-    }));
+    const src = displayPoints.value;
 
     const dst = [
       { x: 0, y: 0 },
@@ -269,10 +346,10 @@ const meshPoints = computed(() => {
 
 <template>
   <Card
-    class="bg-zinc-900 border-zinc-800 text-zinc-100 overflow-hidden h-full flex flex-col"
+    class="bg-card border-border text-card-foreground overflow-hidden h-full flex flex-col"
   >
     <CardHeader
-      class="flex flex-row items-center justify-between py-4 shrink-0"
+      class="flex flex-row items-center justify-between py-4 shrink-0 border-b border-border/50"
     >
       <div class="space-y-1">
         <CardTitle class="text-lg font-medium">Image Overlay</CardTitle>
@@ -283,9 +360,9 @@ const meshPoints = computed(() => {
           v-if="imageUrl"
           variant="outline"
           size="sm"
-          class="h-8 text-xs border-zinc-700 bg-zinc-800 hover:bg-zinc-700"
+          class="h-8 text-xs border-border bg-secondary hover:bg-secondary/80 text-secondary-foreground"
           :class="{
-            'bg-blue-600 border-blue-500 text-white hover:bg-blue-500':
+            'bg-primary border-primary text-primary-foreground hover:bg-primary/90':
               isCalibrating,
           }"
           @click="toggleCalibration"
@@ -297,7 +374,7 @@ const meshPoints = computed(() => {
           v-if="imageUrl"
           variant="outline"
           size="sm"
-          class="h-8 text-xs border-zinc-700 bg-zinc-800 hover:bg-zinc-700"
+          class="h-8 text-xs border-border bg-secondary hover:bg-secondary/80 text-secondary-foreground"
           @click="resetCalibration"
         >
           <RefreshCw class="w-3.5 h-3.5 mr-1" />
@@ -307,7 +384,7 @@ const meshPoints = computed(() => {
           v-if="!imageUrl"
           variant="outline"
           size="sm"
-          class="h-8 text-xs border-zinc-700 bg-zinc-800 hover:bg-zinc-700"
+          class="h-8 text-xs border-border bg-secondary hover:bg-secondary/80 text-secondary-foreground"
           @click="fileInputRef?.click()"
         >
           <Upload class="w-3.5 h-3.5 mr-1" />
@@ -323,13 +400,15 @@ const meshPoints = computed(() => {
       </div>
     </CardHeader>
 
-    <CardContent class="p-0 flex-1 relative min-h-0">
+    <CardContent
+      class="p-4 flex-1 relative min-h-0 flex items-center justify-center bg-muted/20"
+    >
       <div
         ref="containerRef"
-        class="absolute inset-0 bg-zinc-950 overflow-hidden select-none"
+        class="aspect-square h-full w-auto max-w-full bg-black relative shadow-2xl overflow-hidden select-none flex items-center justify-center border border-border/50"
         :class="[
           isCalibrating ? 'cursor-crosshair' : 'cursor-move',
-          isOver ? 'bg-zinc-800 ring-2 ring-blue-500 ring-inset' : '',
+          isOver ? 'bg-accent/10 ring-2 ring-primary ring-inset' : '',
         ]"
         @mousedown="onMouseDown"
         @mousemove="onMouseMove"
@@ -343,13 +422,13 @@ const meshPoints = computed(() => {
         <!-- Background Image Layers -->
         <div
           v-if="imageUrl"
-          class="pointer-events-none absolute inset-0"
+          class="pointer-events-none absolute inset-0 flex items-center justify-center"
           :style="perspectiveStyle"
         >
           <div class="w-full h-full" :style="panZoomStyle">
             <img
               :src="imageUrl"
-              class="w-full h-full object-cover opacity-60"
+              class="w-full h-full object-contain opacity-80"
               draggable="false"
             />
           </div>
@@ -405,15 +484,14 @@ const meshPoints = computed(() => {
           />
         </div>
 
-        <!-- Calibration Markers -->
         <template v-if="isCalibrating">
           <div
-            v-for="(point, index) in calibrationPoints"
+            v-for="(point, index) in displayPoints"
             :key="index"
             class="absolute w-8 h-8 -ml-4 -mt-4 flex items-center justify-center cursor-move z-10"
             :style="{
-              left: point.x * 100 + '%',
-              top: point.y * 100 + '%',
+              left: point.x + 'px',
+              top: point.y + 'px',
             }"
             @mousedown="startDragPoint(index, $event)"
           >

@@ -57,22 +57,52 @@ const outputText = computed(() => {
 function copyOutput() {
   navigator.clipboard.writeText(outputText.value);
 }
+
+// Theme initialization
+const initTheme = () => {
+  const isDark =
+    localStorage.theme === "dark" ||
+    (!("theme" in localStorage) &&
+      window.matchMedia("(prefers-color-scheme: dark)").matches);
+
+  if (isDark) {
+    document.documentElement.classList.add("dark");
+  } else {
+    document.documentElement.classList.remove("dark");
+  }
+};
+
+// Handle system theme changes
+const mq = window.matchMedia("(prefers-color-scheme: dark)");
+const handleThemeChange = () => {
+  if (!("theme" in localStorage)) {
+    initTheme();
+  }
+};
+
+mq.addEventListener("change", handleThemeChange);
+
+initTheme();
 </script>
 
 <template>
-  <div class="min-h-screen bg-zinc-950 text-zinc-100 p-6">
+  <div
+    class="h-screen w-screen bg-background text-foreground flex flex-col p-6 overflow-hidden"
+  >
     <!-- Header -->
-    <header class="mb-6">
+    <header class="mb-6 shrink-0">
       <h1
         class="text-2xl font-bold bg-linear-to-r from-blue-400 to-purple-500 bg-clip-text text-transparent"
       >
         Klipper Bed Mesh Editor
       </h1>
-      <p class="text-zinc-500 text-sm">Edit your bed mesh points visually</p>
+      <p class="text-muted-foreground text-sm font-medium">
+        Edit your bed mesh points visually
+      </p>
     </header>
 
     <!-- Main content -->
-    <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 h-[calc(100vh-180px)]">
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 flex-1 min-h-0">
       <!-- Left column -->
       <div class="flex flex-col gap-4 overflow-auto">
         <!-- Input section (collapsed when mesh is parsed) -->
@@ -85,14 +115,20 @@ function copyOutput() {
 
         <!-- Mesh Grid -->
         <template v-if="mesh">
-          <div class="flex gap-2 mb-2">
-            <Button variant="outline" size="sm" @click="mesh = null">
+          <div class="flex gap-2 mb-2 shrink-0">
+            <Button
+              variant="secondary"
+              size="sm"
+              @click="mesh = null"
+              class="font-medium"
+            >
               ← Back to Input
             </Button>
             <Button
-              variant="default"
+              variant="outline"
               size="sm"
               @click="showOutput = !showOutput"
+              class="font-medium"
             >
               {{ showOutput ? "Hide Output" : "Show Output" }}
             </Button>

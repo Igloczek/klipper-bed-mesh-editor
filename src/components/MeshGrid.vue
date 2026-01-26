@@ -61,22 +61,26 @@ function closeEditor() {
 </script>
 
 <template>
-  <Card class="h-full">
+  <Card
+    class="flex-1 flex flex-col min-h-0 bg-card text-card-foreground border-border"
+  >
     <CardHeader class="pb-3">
       <CardTitle class="text-lg flex items-center justify-between">
         <span>Mesh Grid: {{ mesh.name }}</span>
         <Badge variant="outline">{{ mesh.xCount }}x{{ mesh.yCount }}</Badge>
       </CardTitle>
     </CardHeader>
-    <CardContent>
+    <CardContent class="flex-1 min-h-0 flex flex-col p-4 pt-0">
       <!-- Grid -->
-      <div class="relative">
+      <div
+        class="flex-1 min-h-0 overflow-auto flex flex-col items-center justify-center"
+      >
         <div
-          class="grid gap-1"
+          class="grid gap-1 w-full max-h-full"
           :style="{
             gridTemplateColumns: `repeat(${mesh.xCount}, minmax(0, 1fr))`,
             display: 'grid',
-            gridAutoRows: 'min-content',
+            aspectRatio: mesh.xCount / mesh.yCount,
           }"
         >
           <template
@@ -89,11 +93,11 @@ function closeEditor() {
                   mesh.points.length - 1 - rowInvIdx
                 ]"
                 :key="`${mesh.points.length - 1 - rowInvIdx}-${colIdx}`"
-                class="aspect-square rounded-md flex items-center justify-center text-xs font-mono font-medium text-white shadow-sm transition-all hover:scale-105 hover:shadow-md cursor-pointer border-2"
+                class="aspect-square rounded-md flex items-center justify-center text-[10px] sm:text-xs font-mono font-medium text-white shadow-sm transition-all hover:scale-105 hover:shadow-md cursor-pointer border-2"
                 :class="[
                   selectedPoint?.row === mesh.points.length - 1 - rowInvIdx &&
                   selectedPoint?.col === colIdx
-                    ? 'border-white ring-2 ring-white/50'
+                    ? 'border-primary ring-2 ring-primary/50'
                     : 'border-transparent',
                 ]"
                 :style="{ backgroundColor: getPointColor(value) }"
@@ -121,10 +125,12 @@ function closeEditor() {
       </div>
 
       <!-- Legend -->
-      <div class="mt-4 flex items-center justify-between text-xs text-zinc-500">
+      <div
+        class="mt-4 flex items-center justify-between text-[10px] text-muted-foreground shrink-0"
+      >
         <span>Low: {{ minMax.min.toFixed(3) }}</span>
         <div
-          class="flex-1 mx-4 h-2 rounded"
+          class="flex-1 mx-4 h-1.5 rounded-full overflow-hidden"
           style="
             background: linear-gradient(
               to right,
