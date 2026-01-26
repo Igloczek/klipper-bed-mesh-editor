@@ -32,6 +32,7 @@ const inputText = ref(`#*# [bed_mesh default]
 #*# max_y = 240.0`);
 
 const mesh = ref<BedMesh | null>(null);
+const initialMesh = ref<BedMesh | null>(null);
 const parseError = ref<string | null>(null);
 const showOutput = ref(false);
 
@@ -40,6 +41,8 @@ function handleParse() {
   const result = parseMesh(inputText.value);
   if (result) {
     mesh.value = result;
+    // Deep copy for initial state
+    initialMesh.value = JSON.parse(JSON.stringify(result));
     showOutput.value = false;
   } else {
     parseError.value = "Failed to parse bed mesh. Please check the format.";
@@ -187,7 +190,11 @@ initTheme();
       </div>
 
       <!-- Right column: Image overlay -->
-      <ImageOverlay :mesh="mesh" />
+      <ImageOverlay
+        :mesh="mesh"
+        :initial-mesh="initialMesh"
+        @update:point="updatePoint"
+      />
     </div>
   </div>
 </template>

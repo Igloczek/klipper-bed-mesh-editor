@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, onUnmounted } from "vue";
+import { ref, computed } from "vue";
 import { useResizeObserver } from "@vueuse/core";
 import { Card, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -7,9 +7,15 @@ import { Badge } from "@/components/ui/badge";
 import { Maximize2, Move, Crosshair, RefreshCw, Upload } from "lucide-vue-next";
 import type { BedMesh } from "@/types/mesh";
 import { getPerspectiveMatrix } from "@/utils/perspective";
+import PointEditor from "@/components/PointEditor.vue";
 
 const props = defineProps<{
   mesh: BedMesh | null;
+  initialMesh: BedMesh | null;
+}>();
+
+const emit = defineEmits<{
+  "update:point": [row: number, col: number, value: number];
 }>();
 
 const imageUrl = ref<string | null>(null);
@@ -261,6 +267,56 @@ const stopDragPoint = () => {
   window.removeEventListener("mouseup", stopDragPoint);
 };
 
+// --- Point Editing Logic ---
+
+const selectedPoint = ref<{ row: number; col: number } | null>(null);
+const popupPosition = ref({ top: 0, left: 0, placement: "bottom" });
+
+function selectPoint(row: number, col: number, event: MouseEvent) {
+  if (isCalibrating.value || !isCalibrated.value) return;
+
+  event.stopPropagation();
+
+  if (selectedPoint.value?.row === row && selectedPoint.value?.col === col) {
+    selectedPoint.value = null;
+  } else {
+    selectedPoint.value = { row, col };
+
+    // Calculate position
+    const target = event.currentTarget as HTMLElement;
+    const targetRect = target.getBoundingClientRect();
+
+    // Viewport relative coordinates (for Teleport/Fixed placement)
+    const centerLeft = targetRect.left + targetRect.width / 2;
+    const isBottomHalf = targetRect.top > window.innerHeight / 2;
+
+    // Clamp horizontal position to screen bounds
+    const estimatedWidth = 350;
+    const padding = 12;
+    const minLeft = estimatedWidth / 2 + padding;
+    const maxLeft = window.innerWidth - estimatedWidth / 2 - padding;
+
+    const clampedLeft = Math.max(minLeft, Math.min(centerLeft, maxLeft));
+
+    popupPosition.value = {
+      top: isBottomHalf ? targetRect.top - 8 : targetRect.bottom + 8,
+      left: clampedLeft,
+      placement: isBottomHalf ? "top" : "bottom",
+    };
+  }
+}
+
+function updatePoint(delta: number) {
+  if (!selectedPoint.value || !props.mesh) return;
+  const { row, col } = selectedPoint.value;
+  const newValue = props.mesh.points[row][col] + delta;
+  emit("update:point", row, col, newValue);
+}
+
+function closeEditor() {
+  selectedPoint.value = null;
+}
+
 // Points projected to container space for display and matrix calculation
 const displayPoints = computed(() => {
   return calibrationPoints.value.map((p) => imageToContainer(p.u, p.v));
@@ -327,7 +383,15 @@ const meshPoints = computed(() => {
   if (!props.mesh) return [];
   const { points, xCount, yCount } = props.mesh;
 
-  const flatPoints: { x: number; y: number; z: number; color: string }[] = [];
+  const flatPoints: {
+    x: number;
+    y: number;
+    z: number;
+    color: string;
+    row: number;
+    col: number;
+    delta: number;
+  }[] = [];
   const zValues = points.flat();
   const minZ = Math.min(...zValues);
   const maxZ = Math.max(...zValues);
@@ -345,11 +409,24 @@ const meshPoints = computed(() => {
       const normalizedZ = (zValue - minZ) / range;
       const color = `hsl(${240 * (1 - normalizedZ)}, 70%, 50%)`;
 
+      // Calculate delta if initial mesh is present
+      let delta = 0;
+      if (
+        props.initialMesh &&
+        props.initialMesh.points[rowIndex] &&
+        props.initialMesh.points[rowIndex][colIndex] !== undefined
+      ) {
+        delta = zValue - props.initialMesh.points[rowIndex][colIndex];
+      }
+
       flatPoints.push({
         x: px * 100,
         y: py * 100,
         z: zValue,
         color,
+        row: rowIndex,
+        col: colIndex,
+        delta,
       });
     });
   });
@@ -456,7 +533,7 @@ const meshPoints = computed(() => {
 
         <!-- Static Mesh Overlay (Fixed Grid) -->
         <div
-          v-if="props.mesh"
+          v-if="props.mesh && isCalibrated"
           class="absolute inset-0 pointer-events-none z-10"
         >
           <!-- Grid Lines -->
@@ -484,17 +561,68 @@ const meshPoints = computed(() => {
           </svg>
 
           <!-- Mesh Points -->
+          <!-- Mesh Points -->
           <div
             v-for="(point, index) in meshPoints"
             :key="index"
-            class="absolute w-1.5 h-1.5 -ml-0.75 -mt-0.75 rounded-full border border-white/30"
+            class="absolute -ml-1.5 -mt-1.5 flex items-center justify-center group"
+            :class="[
+              isCalibrated && !isCalibrating
+                ? 'pointer-events-auto cursor-pointer'
+                : 'pointer-events-none',
+            ]"
             :style="{
               left: point.x + '%',
               top: point.y + '%',
-              backgroundColor: point.color,
             }"
-          />
+            @click="selectPoint(point.row, point.col, $event)"
+          >
+            <!-- Point Visual -->
+            <div
+              class="w-3 h-3 rounded-full border border-white/30 transition-all duration-200"
+              :class="[
+                selectedPoint?.row === point.row &&
+                selectedPoint?.col === point.col
+                  ? 'ring-2 ring-white scale-125 z-20'
+                  : 'group-hover:scale-125 z-10',
+              ]"
+              :style="{ backgroundColor: point.color }"
+            />
+
+            <!-- Delta Label -->
+            <div
+              v-if="Math.abs(point.delta) > 0.0001"
+              class="absolute left-full ml-1 px-1 py-0.5 rounded text-[9px] font-bold text-white shadow-sm whitespace-nowrap pointer-events-none z-30"
+              :class="point.delta > 0 ? 'bg-red-500' : 'bg-blue-500'"
+              style="margin-left: 6px"
+            >
+              {{ point.delta > 0 ? "+" : "" }}{{ point.delta.toFixed(3) }}
+            </div>
+          </div>
         </div>
+
+        <!-- Point Editor Popup -->
+        <Teleport to="body">
+          <div
+            v-if="selectedPoint && props.mesh"
+            class="fixed z-50 transform -translate-x-1/2 shadow-xl rounded-lg"
+            :class="
+              popupPosition.placement === 'top' ? '-translate-y-full' : ''
+            "
+            :style="{
+              top: `${popupPosition.top}px`,
+              left: `${popupPosition.left}px`,
+            }"
+          >
+            <PointEditor
+              :value="props.mesh.points[selectedPoint.row][selectedPoint.col]"
+              :row="selectedPoint.row"
+              :col="selectedPoint.col"
+              @update="updatePoint"
+              @close="closeEditor"
+            />
+          </div>
+        </Teleport>
 
         <template v-if="isCalibrating">
           <div
