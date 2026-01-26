@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Textarea } from "@/components/ui/textarea";
 
-import { Grid3x3, ChevronRight } from "lucide-vue-next";
+import { Grid3x3, ChevronRight, Copy, Check } from "lucide-vue-next";
 
 const inputText = ref(`#*# [bed_mesh default]
 #*# version = 1
@@ -56,8 +56,14 @@ const outputText = computed(() => {
   return serializeMesh(mesh.value);
 });
 
+const copied = ref(false);
+
 function copyOutput() {
   navigator.clipboard.writeText(outputText.value);
+  copied.value = true;
+  setTimeout(() => {
+    copied.value = false;
+  }, 2000);
 }
 
 // Theme initialization
@@ -153,8 +159,19 @@ initTheme();
             <CardHeader class="pb-3">
               <CardTitle class="text-lg flex items-center justify-between">
                 <span>Output</span>
-                <Button variant="outline" size="sm" @click="copyOutput">
-                  Copy to Clipboard
+                <Button
+                  variant="outline"
+                  size="sm"
+                  @click="copyOutput"
+                  class="gap-1.5 transition-all duration-200"
+                  :class="
+                    copied
+                      ? 'bg-green-500/10 text-green-500 border-green-500/50'
+                      : ''
+                  "
+                >
+                  <component :is="copied ? Check : Copy" class="h-3.5 w-3.5" />
+                  <span>{{ copied ? "Copied!" : "Copy to Clipboard" }}</span>
                 </Button>
               </CardTitle>
             </CardHeader>
