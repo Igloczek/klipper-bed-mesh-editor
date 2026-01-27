@@ -484,11 +484,11 @@ const meshPoints = computed(() => {
       </CardTitle>
     </CardHeader>
     <div
-      class="flex-1 min-h-0 overflow-hidden flex flex-col items-center justify-center p-1 relative"
+      class="flex-1 min-h-0 flex flex-col items-center justify-center p-1 relative"
     >
       <div
         ref="containerRef"
-        class="h-full w-auto max-w-full bg-background relative select-none flex items-center justify-center overflow-hidden"
+        class="h-full w-auto max-w-full bg-background relative select-none flex items-center justify-center"
         :style="{
           aspectRatio:
             props.mesh && props.mesh.xCount && props.mesh.yCount
@@ -508,27 +508,29 @@ const meshPoints = computed(() => {
         @dragleave="handleDragLeave"
         @drop="handleDrop"
       >
-        <!-- Background Image Layers -->
-        <div
-          v-if="imageUrl"
-          class="pointer-events-none absolute inset-0 flex items-center justify-center"
-          :style="perspectiveStyle"
-        >
-          <div class="w-full h-full" :style="panZoomStyle">
-            <img
-              :src="imageUrl"
-              class="w-full h-full object-contain opacity-80"
-              draggable="false"
-            />
+        <!-- Background Image Layers (Clipped) -->
+        <div class="absolute inset-0 overflow-hidden pointer-events-none">
+          <div
+            v-if="imageUrl"
+            class="absolute inset-0 flex items-center justify-center"
+            :style="perspectiveStyle"
+          >
+            <div class="w-full h-full" :style="panZoomStyle">
+              <img
+                :src="imageUrl"
+                class="w-full h-full object-contain opacity-80"
+                draggable="false"
+              />
+            </div>
           </div>
-        </div>
 
-        <div
-          v-if="!imageUrl"
-          class="absolute inset-0 flex flex-col items-center justify-center text-zinc-600"
-        >
-          <Maximize2 class="w-10 h-10 mb-2 opacity-10" />
-          <p class="text-xs opacity-50">Upload a bed photo to start</p>
+          <div
+            v-if="!imageUrl"
+            class="absolute inset-0 flex flex-col items-center justify-center text-zinc-600"
+          >
+            <Maximize2 class="w-10 h-10 mb-2 opacity-10" />
+            <p class="text-xs opacity-50">Upload a bed photo to start</p>
+          </div>
         </div>
 
         <!-- Static Mesh Overlay (Fixed Grid) -->
@@ -565,7 +567,7 @@ const meshPoints = computed(() => {
           <div
             v-for="(point, index) in meshPoints"
             :key="index"
-            class="absolute -ml-1.5 -mt-1.5 flex items-center justify-center group"
+            class="absolute flex items-center justify-center group"
             :class="[
               isCalibrated && !isCalibrating
                 ? 'pointer-events-auto cursor-pointer'
@@ -574,11 +576,30 @@ const meshPoints = computed(() => {
             :style="{
               left: point.x + '%',
               top: point.y + '%',
+              transform: 'translate(-50%, -50%)',
             }"
             @click="selectPoint(point.row, point.col, $event)"
           >
-            <!-- Point Visual -->
+            <!-- Render Value if Delta exists, otherwise Render Dot -->
+            <template v-if="Math.abs(point.delta) > 0.0001">
+              <div
+                class="flex items-center justify-center px-1 py-0.5 rounded text-[10px] font-bold text-white shadow-sm whitespace-nowrap transition-all duration-200"
+                :class="[
+                  point.delta > 0 ? 'bg-red-500' : 'bg-blue-500',
+                  selectedPoint?.row === point.row &&
+                  selectedPoint?.col === point.col
+                    ? 'ring-2 ring-white scale-110 z-20'
+                    : 'group-hover:scale-110 z-10',
+                ]"
+                style="min-width: 24px"
+              >
+                {{ point.delta > 0 ? "+" : "" }}{{ point.delta.toFixed(3) }}
+              </div>
+            </template>
+
+            <!-- Original Dot Visual (only if no significant delta) -->
             <div
+              v-else
               class="w-3 h-3 rounded-full border border-white/30 transition-all duration-200"
               :class="[
                 selectedPoint?.row === point.row &&
@@ -588,16 +609,6 @@ const meshPoints = computed(() => {
               ]"
               :style="{ backgroundColor: point.color }"
             />
-
-            <!-- Delta Label -->
-            <div
-              v-if="Math.abs(point.delta) > 0.0001"
-              class="absolute left-full ml-1 px-1 py-0.5 rounded text-[9px] font-bold text-white shadow-sm whitespace-nowrap pointer-events-none z-30"
-              :class="point.delta > 0 ? 'bg-red-500' : 'bg-blue-500'"
-              style="margin-left: 6px"
-            >
-              {{ point.delta > 0 ? "+" : "" }}{{ point.delta.toFixed(3) }}
-            </div>
           </div>
         </div>
 
