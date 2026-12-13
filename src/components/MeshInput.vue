@@ -14,7 +14,7 @@ const emit = defineEmits<{
 </script>
 
 <template>
-  <Card class="h-full">
+  <Card>
     <CardHeader class="pb-3">
       <CardTitle class="text-lg">Bed Mesh Input</CardTitle>
     </CardHeader>
