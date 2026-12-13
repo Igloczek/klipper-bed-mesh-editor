@@ -5,11 +5,19 @@ import { parseMesh, serializeMesh } from "@/utils/meshParser";
 import MeshInput from "@/components/MeshInput.vue";
 import MeshGrid from "@/components/MeshGrid.vue";
 import ImageOverlay from "@/components/ImageOverlay.vue";
+import StlGeneratorModal from "@/components/StlGeneratorModal.vue";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
 import { Textarea } from "@/components/ui/textarea";
 
-import { Grid3x3, ChevronRight, Copy, Check } from "lucide-vue-next";
+import { Grid3x3, ChevronRight, Copy, Check, Box } from "lucide-vue-next";
 
 const inputText = ref(`#*# [bed_mesh default]
 #*# version = 1
@@ -35,6 +43,7 @@ const mesh = ref<BedMesh | null>(null);
 const initialMesh = ref<BedMesh | null>(null);
 const parseError = ref<string | null>(null);
 const showOutput = ref(false);
+const showStlGenerator = ref(false);
 
 function handleParse() {
   parseError.value = null;
@@ -120,24 +129,37 @@ initTheme();
           Edit your bed mesh points visually
         </span>
       </div>
-      <div v-if="mesh" class="flex items-center gap-2">
+      <div class="flex items-center gap-2">
         <Button
-          variant="ghost"
+          variant="outline"
           size="sm"
-          @click="mesh = null"
-          class="font-medium text-xs h-7 px-2 text-muted-foreground hover:text-foreground"
+          @click="showStlGenerator = true"
+          data-testid="open-stl-generator-header"
+          class="font-medium text-xs h-7 px-2.5 gap-1.5"
         >
-          Back
+          <Box class="h-3.5 w-3.5" />
+          <span>Test Sheet STL</span>
         </Button>
-        <div class="h-4 w-px bg-border mx-1"></div>
-        <Button
-          variant="ghost"
-          size="sm"
-          @click="showOutput = !showOutput"
-          class="font-medium text-xs h-7 px-2"
-        >
-          {{ showOutput ? "Hide Output" : "Show Output" }}
-        </Button>
+        <template v-if="mesh">
+          <div class="h-4 w-px bg-border mx-0.5"></div>
+          <Button
+            variant="ghost"
+            size="sm"
+            @click="mesh = null"
+            class="font-medium text-xs h-7 px-2 text-muted-foreground hover:text-foreground"
+          >
+            Back
+          </Button>
+          <div class="h-4 w-px bg-border mx-0.5"></div>
+          <Button
+            variant="ghost"
+            size="sm"
+            @click="showOutput = !showOutput"
+            class="font-medium text-xs h-7 px-2"
+          >
+            {{ showOutput ? "Hide Output" : "Show Output" }}
+          </Button>
+        </template>
       </div>
     </header>
 
@@ -146,11 +168,41 @@ initTheme();
       <!-- Left column -->
       <div class="flex flex-col gap-4 overflow-auto">
         <!-- Input section (collapsed when mesh is parsed) -->
-        <div v-if="!mesh">
+        <div v-if="!mesh" class="flex flex-col gap-3">
           <MeshInput v-model="inputText" @parse="handleParse" />
-          <p v-if="parseError" class="mt-2 text-red-400 text-sm">
+          <p v-if="parseError" class="text-red-400 text-sm">
             {{ parseError }}
           </p>
+
+          <Card class="border-border/80">
+            <CardHeader class="pb-2">
+              <div class="flex items-center justify-between gap-2">
+                <CardTitle class="text-base flex items-center gap-2">
+                  <Box class="h-4 w-4 text-primary" />
+                  <span>Bed-Level Test Sheet STL</span>
+                </CardTitle>
+                <Badge variant="secondary" class="text-[10px]">
+                  No CAD needed
+                </Badge>
+              </div>
+              <CardDescription class="text-xs">
+                Need a single-layer print to photograph for overlay calibration?
+                Generate a flat test sheet STL for any bed size.
+              </CardDescription>
+            </CardHeader>
+            <CardContent class="pt-0">
+              <Button
+                variant="outline"
+                size="sm"
+                @click="showStlGenerator = true"
+                data-testid="open-stl-generator-card"
+                class="w-full gap-1.5"
+              >
+                <Box class="h-3.5 w-3.5" />
+                <span>Generate Test Sheet STL</span>
+              </Button>
+            </CardContent>
+          </Card>
         </div>
 
         <!-- Mesh Grid -->
@@ -196,5 +248,11 @@ initTheme();
         @update:point="updatePoint"
       />
     </div>
+
+    <StlGeneratorModal
+      :open="showStlGenerator"
+      :mesh="mesh"
+      @close="showStlGenerator = false"
+    />
   </div>
 </template>
