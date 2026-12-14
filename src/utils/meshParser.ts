@@ -7,7 +7,7 @@ export function parseMesh(input: string): BedMesh | null {
   const lines = input.split("\n");
 
   // Find mesh name from [bed_mesh XXX] header
-  const meshNameMatch = input.match(/\[bed_mesh\s+(\w+)\]/);
+  const meshNameMatch = input.match(/\[bed_mesh\s+([^\]]+?)\s*\]/);
   const name = meshNameMatch ? meshNameMatch[1] : "default";
 
   // Parse key-value pairs
@@ -98,4 +98,58 @@ export function serializeMesh(mesh: BedMesh): string {
   lines.push(`#*# max_y = ${mesh.maxY}`);
 
   return lines.join("\n");
+}
+
+const SECTION_RE = /^#\*#\s*\[([^\]]+)\]\s*$/;
+
+/** Line range [start, end) of the `#*# [bed_mesh <name>]` section in a printer.cfg (or bare block). */
+function findMeshSection(text: string, name: string): { lines: string[]; start: number; end: number } | null {
+  const lines = text.split("\n");
+  const start = lines.findIndex((l) => {
+    const m = l.match(SECTION_RE);
+    return !!m && m[1].trim().replace(/\s+/g, " ") === `bed_mesh ${name}`;
+  });
+  if (start < 0) return null;
+  let end = start + 1;
+  while (end < lines.length && /^#\*#/.test(lines[end]) && !SECTION_RE.test(lines[end])) end++;
+  // Keep the separating "#*#" blank line(s) outside the section.
+  while (end > start + 1 && /^#\*#\s*$/.test(lines[end - 1])) end--;
+  return { lines, start, end };
+}
+
+/**
+ * Extract the `#*# [bed_mesh <name>]` block (default profile: the first one
+ * found) from a full printer.cfg or a pasted block. Returns null if absent.
+ */
+export function extractMeshBlock(text: string, name?: string): string | null {
+  const profile = name ?? text.match(/^#\*#\s*\[bed_mesh\s+([^\]\s]+)\s*\]/m)?.[1];
+  if (!profile) return null;
+  const s = findMeshSection(text, profile);
+  return s ? s.lines.slice(s.start, s.end).join("\n") : null;
+}
+
+/**
+ * Replace only the `#*# [bed_mesh <name>]` section of a printer.cfg with
+ * `block`; every other byte of the file is preserved. Throws if the section is
+ * missing (we never append new sections).
+ */
+export function replaceMeshBlock(cfg: string, name: string, block: string): string {
+  const s = findMeshSection(cfg, name);
+  if (!s) throw new Error(`Section [bed_mesh ${name}] not found in printer.cfg`);
+  const out = [...s.lines.slice(0, s.start), ...block.replace(/\n+$/, "").split("\n"), ...s.lines.slice(s.end)];
+  return out.join("\n");
+}
+
+/**
+ * Replace only the point rows of a `#*# [bed_mesh …]` block, keeping every
+ * other line (geometry, algo, counts) byte-for-byte.
+ */
+export function replaceMeshPoints(block: string, points: number[][]): string {
+  const lines = block.split("\n");
+  const start = lines.findIndex((l) => /^#\*#\s*points\s*=/.test(l));
+  if (start < 0) throw new Error("Mesh block has no `points =` line");
+  let end = start + 1;
+  while (end < lines.length && /^#\*#\s+-?\d/.test(lines[end]) && !/^#\*#\s*\w+\s*=/.test(lines[end])) end++;
+  const rows = points.map((row) => `#*# \t${row.map((v) => v.toFixed(6)).join(", ")}`);
+  return [...lines.slice(0, start + 1), ...rows, ...lines.slice(end)].join("\n");
 }

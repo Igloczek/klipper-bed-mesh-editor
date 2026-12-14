@@ -1,0 +1,343 @@
+/**
+ * Automatic detection of the printed sheet's four corners.
+ *
+ * 1. Work on a ~480 px downscale.
+ * 2. Build a coarse foreground mask (mode specific), keep the largest blob and
+ *    take its four diagonal extremes as a coarse quad.
+ * 3. Refine each side independently: search lines near the coarse side (two
+ *    end offsets along the inward normal) for the strongest step edge in the
+ *    expected direction, then intersect the four refined lines.
+ */
+import { boxBlur, downscale, luma, type RgbaImage } from "./image";
+import type { Point, SheetCorners } from "./geometry";
+import type { PhotoMode } from "./types";
+
+const WORK_SIZE = 480;
+
+export interface QuadTLTRBRBL {
+  tl: Point;
+  tr: Point;
+  br: Point;
+  bl: Point;
+}
+
+function otsu(values: Float32Array, mask?: Uint8Array): number {
+  const hist = new Float64Array(256);
+  let tot = 0;
+  for (let i = 0; i < values.length; i++) {
+    if (mask && !mask[i]) continue;
+    hist[Math.max(0, Math.min(255, values[i] | 0))]++;
+    tot++;
+  }
+  let sum = 0;
+  for (let i = 0; i < 256; i++) sum += i * hist[i];
+  let sB = 0,
+    wB = 0,
+    best = -1,
+    th = 128;
+  for (let t = 0; t < 256; t++) {
+    wB += hist[t];
+    if (!wB) continue;
+    const wF = tot - wB;
+    if (!wF) break;
+    sB += t * hist[t];
+    const mB = sB / wB;
+    const mF = (sum - sB) / wF;
+    const v = wB * wF * (mB - mF) ** 2;
+    if (v > best) {
+      best = v;
+      th = t;
+    }
+  }
+  return th;
+}
+
+/** Largest 4-connected component of a binary mask. */
+export function largestComponent(mask: Uint8Array, w: number, h: number): Uint8Array {
+  const label = new Int32Array(w * h);
+  const stack: number[] = [];
+  let bestLabel = 0,
+    bestSize = 0,
+    next = 0;
+  for (let i = 0; i < w * h; i++) {
+    if (!mask[i] || label[i]) continue;
+    next++;
+    let size = 0;
+    stack.push(i);
+    label[i] = next;
+    while (stack.length) {
+      const p = stack.pop()!;
+      size++;
+      const x = p % w;
+      const y = (p - x) / w;
+      const nb = [x > 0 ? p - 1 : -1, x < w - 1 ? p + 1 : -1, y > 0 ? p - w : -1, y < h - 1 ? p + w : -1];
+      for (const q of nb) {
+        if (q >= 0 && mask[q] && !label[q]) {
+          label[q] = next;
+          stack.push(q);
+        }
+      }
+    }
+    if (size > bestSize) {
+      bestSize = size;
+      bestLabel = next;
+    }
+  }
+  const out = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) out[i] = label[i] === bestLabel && bestLabel ? 1 : 0;
+  return out;
+}
+
+function foregroundMask(img: RgbaImage, mode: PhotoMode): Uint8Array {
+  const { width: w, height: h, data } = img;
+  const n = w * h;
+  const mask = new Uint8Array(n);
+  if (mode === "backlit") {
+    // Sheet: warm (R > B) mid-bright; screen behind it is neutral/bluish white,
+    // bezel and desk are dark.
+    const warm = new Float32Array(n);
+    const L = luma(img);
+    for (let i = 0; i < n; i++) warm[i] = data[i * 4] - data[i * 4 + 2];
+    const wb = boxBlur(warm, w, h, 2);
+    const lb = boxBlur(L, w, h, 2);
+    for (let i = 0; i < n; i++) mask[i] = wb[i] > 4 && lb[i] > 90 && lb[i] < 235 ? 1 : 0;
+  } else {
+    // Bed plate + sheet are much brighter than the dark printer frame.
+    const L = luma(img);
+    const m = boxBlur(L, w, h, 3);
+    const sq = boxBlur(
+      L.map((v) => v * v),
+      w,
+      h,
+      3,
+    );
+    const score = new Float32Array(n);
+    for (let i = 0; i < n; i++) score[i] = m[i] - 1.5 * Math.sqrt(Math.max(0, sq[i] - m[i] * m[i]));
+    const th = otsu(score);
+    for (let i = 0; i < n; i++) mask[i] = score[i] > th ? 1 : 0;
+  }
+  return largestComponent(mask, w, h);
+}
+
+function diagonalExtremes(mask: Uint8Array, w: number, h: number): QuadTLTRBRBL {
+  let tl = { v: Infinity, p: { x: 0, y: 0 } };
+  let br = { v: -Infinity, p: { x: 0, y: 0 } };
+  let tr = { v: -Infinity, p: { x: 0, y: 0 } };
+  let bl = { v: Infinity, p: { x: 0, y: 0 } };
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (!mask[y * w + x]) continue;
+      const s = x + y;
+      const d = x - y;
+      if (s < tl.v) tl = { v: s, p: { x, y } };
+      if (s > br.v) br = { v: s, p: { x, y } };
+      if (d > tr.v) tr = { v: d, p: { x, y } };
+      if (d < bl.v) bl = { v: d, p: { x, y } };
+    }
+  }
+  return { tl: tl.p, tr: tr.p, br: br.p, bl: bl.p };
+}
+
+function sample(L: Float32Array, w: number, h: number, x: number, y: number): number {
+  const xi = Math.max(0, Math.min(w - 1, Math.round(x)));
+  const yi = Math.max(0, Math.min(h - 1, Math.round(y)));
+  return L[yi * w + xi];
+}
+
+interface Line {
+  a: Point;
+  b: Point;
+}
+
+/**
+ * Search near side a→b for the best step edge. `sign` = +1 means the inside is
+ * brighter than the outside, -1 darker, 0 either.
+ */
+function refineSide(
+  L: Float32Array,
+  w: number,
+  h: number,
+  a: Point,
+  b: Point,
+  centroid: Point,
+  range: [number, number],
+  sign: number,
+  T: Float32Array | null,
+): Line {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const len = Math.hypot(dx, dy);
+  let nx = -dy / len;
+  let ny = dx / len;
+  const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+  if ((centroid.x - mid.x) * nx + (centroid.y - mid.y) * ny < 0) {
+    nx = -nx;
+    ny = -ny;
+  }
+  const band = 3;
+  const samples = 60;
+  // Only use the middle 80% of the side so the corners (and tabs) don't dominate.
+  const ts = Array.from({ length: samples }, (_, i) => 0.1 + (0.8 * i) / (samples - 1));
+  let best = { score: -Infinity, o1: 0, o2: 0 };
+  for (let o1 = range[0]; o1 <= range[1]; o1++) {
+    for (let o2 = range[0]; o2 <= range[1]; o2++) {
+      if (Math.abs(o1 - o2) > (range[1] - range[0]) * 0.6) continue;
+      let inside = 0;
+      let outside = 0;
+      let texIn = 0;
+      let texOut = 0;
+      for (const t of ts) {
+        const o = o1 + (o2 - o1) * t;
+        const px = a.x + dx * t + nx * o;
+        const py = a.y + dy * t + ny * o;
+        for (let k = 1; k <= band; k++) {
+          inside += sample(L, w, h, px + nx * k, py + ny * k);
+          outside += sample(L, w, h, px - nx * k, py - ny * k);
+          if (T) {
+            texIn += sample(T, w, h, px + nx * k, py + ny * k);
+            texOut += sample(T, w, h, px - nx * k, py - ny * k);
+          }
+        }
+      }
+      const diff = (inside - outside + 3 * (texOut - texIn)) / (samples * band);
+      const score = sign === 0 ? Math.abs(diff) : diff * sign;
+      if (score > best.score) best = { score, o1, o2 };
+    }
+  }
+  return {
+    a: { x: a.x + nx * best.o1, y: a.y + ny * best.o1 },
+    b: { x: b.x + nx * best.o2, y: b.y + ny * best.o2 },
+  };
+}
+
+function intersect(l1: Line, l2: Line): Point {
+  const x1 = l1.a.x,
+    y1 = l1.a.y,
+    x2 = l1.b.x,
+    y2 = l1.b.y;
+  const x3 = l2.a.x,
+    y3 = l2.a.y,
+    x4 = l2.b.x,
+    y4 = l2.b.y;
+  const d = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4);
+  if (Math.abs(d) < 1e-9) return { x: (x2 + x3) / 2, y: (y2 + y3) / 2 };
+  const t = ((x1 - x3) * (y3 - y4) - (y1 - y3) * (x3 - x4)) / d;
+  return { x: x1 + t * (x2 - x1), y: y1 + t * (y2 - y1) };
+}
+
+/** Detect the sheet quad in image pixel coordinates (TL, TR, BR, BL as seen in the image). */
+export function detectQuad(img: RgbaImage, mode: PhotoMode): QuadTLTRBRBL {
+  const { image: small, scale } = downscale(img, WORK_SIZE);
+  const w = small.width;
+  const h = small.height;
+  const mask = foregroundMask(small, mode);
+  const coarse = diagonalExtremes(mask, w, h);
+  const L = boxBlur(luma(small), w, h, 1);
+  const c = {
+    x: (coarse.tl.x + coarse.tr.x + coarse.br.x + coarse.bl.x) / 4,
+    y: (coarse.tl.y + coarse.tr.y + coarse.br.y + coarse.bl.y) / 4,
+  };
+  const size = Math.sqrt(
+    Math.abs(
+      (coarse.tr.x - coarse.bl.x) * (coarse.br.y - coarse.tl.y) -
+        (coarse.br.x - coarse.tl.x) * (coarse.tr.y - coarse.bl.y),
+    ) / 2,
+  );
+  // On-bed: the coarse mask is the whole PEI plate; the sheet edge lies a few %
+  // inside it and the sheet is brighter than the PEI border. Backlit: the mask
+  // already is the sheet, so just snap to the nearest strong edge.
+  const range: [number, number] =
+    mode === "backlit"
+      ? [-Math.round(size * 0.02), Math.round(size * 0.02)]
+      : [-Math.round(size * 0.01), Math.round(size * 0.12)];
+  const sign = mode === "backlit" ? 0 : 1;
+  const T = mode === "backlit" ? null : textureMap(img, w, h);
+  const top = refineSide(L, w, h, coarse.tl, coarse.tr, c, range, sign, T);
+  const right = refineSide(L, w, h, coarse.tr, coarse.br, c, range, sign, T);
+  const bottom = refineSide(L, w, h, coarse.br, coarse.bl, c, range, sign, T);
+  const left = refineSide(L, w, h, coarse.bl, coarse.tl, c, range, sign, T);
+  const up = (p: Point) => ({ x: (p.x + 0.5) / scale - 0.5, y: (p.y + 0.5) / scale - 0.5 });
+  return {
+    tl: up(intersect(left, top)),
+    tr: up(intersect(top, right)),
+    br: up(intersect(right, bottom)),
+    bl: up(intersect(bottom, left)),
+  };
+}
+
+/**
+ * Map an image-space point to where it lands after rotating the image clockwise
+ * by `rotation` degrees and then mirroring horizontally if `flip`.
+ */
+export function orientPoint(p: Point, w: number, h: number, rotation: number, flip: boolean): { p: Point; w: number; h: number } {
+  const r = (((Math.round(rotation / 90) % 4) + 4) % 4) as 0 | 1 | 2 | 3;
+  let q: Point;
+  let ow = w,
+    oh = h;
+  if (r === 0) q = { ...p };
+  else if (r === 1) {
+    q = { x: h - 1 - p.y, y: p.x };
+    ow = h;
+    oh = w;
+  } else if (r === 2) q = { x: w - 1 - p.x, y: h - 1 - p.y };
+  else {
+    q = { x: p.y, y: w - 1 - p.x };
+    ow = h;
+    oh = w;
+  }
+  if (flip) q.x = ow - 1 - q.x;
+  return { p: q, w: ow, h: oh };
+}
+
+/**
+ * Name the detected image-space corners by bed position. `rotation`/`flip`
+ * describe how to turn the photo so that the bed's front edge is at the bottom
+ * and the bed's left side on the left.
+ */
+export function nameCorners(quad: QuadTLTRBRBL, w: number, h: number, rotation = 0, flip = false): SheetCorners {
+  const pts = [quad.tl, quad.tr, quad.br, quad.bl];
+  const oriented = pts.map((p) => ({ orig: p, o: orientPoint(p, w, h, rotation, flip).p }));
+  const pick = (fx: number, fy: number) =>
+    oriented.reduce((best, cur) => (cur.o.x * fx + cur.o.y * fy > best.o.x * fx + best.o.y * fy ? cur : best)).orig;
+  return {
+    frontLeft: pick(-1, 1),
+    frontRight: pick(1, 1),
+    backRight: pick(1, -1),
+    backLeft: pick(-1, -1),
+  };
+}
+
+export function detectCorners(img: RgbaImage, mode: PhotoMode, rotation = 0, flip = false): SheetCorners {
+  return nameCorners(detectQuad(img, mode), img.width, img.height, rotation, flip);
+}
+
+/**
+ * Fine-scale local standard deviation (PEI sparkle is high, the printed sheet
+ * is smooth), computed at ~1000 px and averaged down to the work size.
+ */
+function textureMap(img: RgbaImage, w: number, h: number): Float32Array {
+  const { image: mid } = downscale(img, 1000);
+  const mw = mid.width;
+  const mh = mid.height;
+  const L = luma(mid);
+  const m = boxBlur(L, mw, mh, 1);
+  const sq = boxBlur(
+    L.map((v) => v * v),
+    mw,
+    mh,
+    1,
+  );
+  const out = new Float32Array(w * h);
+  const cnt = new Float32Array(w * h);
+  for (let y = 0; y < mh; y++) {
+    const ty = Math.min(h - 1, Math.floor((y * h) / mh));
+    for (let x = 0; x < mw; x++) {
+      const tx = Math.min(w - 1, Math.floor((x * w) / mw));
+      const i = y * mw + x;
+      out[ty * w + tx] += Math.sqrt(Math.max(0, sq[i] - m[i] * m[i]));
+      cnt[ty * w + tx]++;
+    }
+  }
+  for (let i = 0; i < w * h; i++) out[i] = cnt[i] ? out[i] / cnt[i] : 0;
+  return out;
+}

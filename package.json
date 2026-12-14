@@ -1,24 +1,36 @@
 {
-  "name": "my-vue-app",
+  "name": "klipper-bed-mesh",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:server": "bun --watch server/main.ts start",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "start": "vite build && bun server/main.ts start",
+    "mcp": "bun server/main.ts mcp",
+    "typecheck": "vue-tsc -b",
+    "test": "bun test",
+    "compile": "bun scripts/compile.ts",
+    "compile:all": "bun scripts/compile.ts --all"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "@vueuse/core": "^14.1.0",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
+    "fast-png": "^8.0.0",
+    "jpeg-js": "^0.4.4",
     "lucide-vue-next": "^0.563.0",
     "reka-ui": "^2.7.0",
     "tailwind-merge": "^3.4.0",
-    "vue": "^3.5.24"
+    "vue": "^3.5.24",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.1.18",
+    "@types/bun": "^1.4.5",
     "@types/node": "^25.0.10",
     "@vitejs/plugin-vue": "^6.0.1",
     "tailwindcss": "^4.1.18",
