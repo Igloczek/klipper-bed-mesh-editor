@@ -338,6 +338,19 @@ describe("prepare_ladder_gcode: council round 2", () => {
     expect(ok.resetBeforeEndGcode).toBe(true);
   });
 
+  it("lifts before an end-of-file reset when nothing follows the last patch but quiet lines", () => {
+    // Last patch at -0.04 (B's round-5 case), then only quiet lines.
+    const low = layout.patches.find((p) => p.offset < 0)!.name;
+    const names = [...layout.patches.map((p) => p.name).filter((n) => n !== low), low];
+    const g = noTrailingBrim(fakeGcode(layout, "exclude", { names })).replace(";TYPE:Custom\nEND_PRINT\nM84\n", ";TYPE:Custom\nG1 E-1\nM104 S0\nM107\n");
+    const r = prepareLadderGcode(g, layout);
+    const lines = r.gcode.split("\n");
+    expect(r.resetBeforeEndGcode).toBe(false);
+    expect(lines.at(-3)).toMatch(/^SET_GCODE_OFFSET Z_ADJUST=0\.120 MOVE=1 ; klipper-bed-mesh ladder lift before the final reset$/);
+    expect(lines.at(-2)).toMatch(/^SET_GCODE_OFFSET Z_ADJUST=-0\.080 ; klipper-bed-mesh ladder final reset \(no move\)$/);
+    assertSafe(r.gcode, layout);
+  });
+
   it("refuses a patch duplicated in the slicer (same name, new id)", () => {
     const dup = (g: string, re: RegExp) => {
       const m = re.exec(g)!;

@@ -32,8 +32,10 @@
  *   - the change to the next constraint's height is made after the last travel
  *     to it, so the nozzle is lowered only above where it will print.
  *
- * The cumulative Z_ADJUST is exactly 0 at the end; that last reset has no
- * MOVE=1, so the toolhead stays where the end G-code parked it. A header
+ * The cumulative Z_ADJUST is exactly 0 at the end: before the end G-code (or
+ * at the end of the file if a later absolute Z move would go below the
+ * highest patch Z + lift) the nozzle is lifted in place (upward only), then
+ * reset without MOVE=1, so it stays at the lift until the next absolute Z move. A header
  * comment says what to do if the print is cancelled (the offset in effect
  * stays active in Klipper). Every inserted line ends
  * with LADDER_TAG; removing those lines must give back the input byte for byte,
@@ -452,6 +454,8 @@ export function prepareLadderGcode(gcode: string, layout: LadderLayout): Prepare
       if (cur !== 0) {
         // Before the file's trailing newline, if it has one.
         const end = lines.length > 0 && lines[lines.length - 1] === "" ? lines.length - 1 : lines.length;
+        // Nothing lifted the nozzle since the last patch: lift in place first (upward only).
+        if (patchSeen) adjust(end, lift, "lift before the final reset");
         const list = inserts.get(end) ?? [];
         list.push(`SET_GCODE_OFFSET Z_ADJUST=${fmtUm(-cur)} ${LADDER_TAG} final reset (no move)`);
         inserts.set(end, list);
@@ -506,7 +510,8 @@ export function prepareLadderGcode(gcode: string, layout: LadderLayout): Prepare
 /**
  * Re-read prepared G-code (separately from the planner; only the line classifier is shared) and check, line by line:
  *   - every extrusion inside a patch runs at that patch's offset, every other
- *     extrusion and every other (non-quiet) command at 0;
+ *     extrusion at 0; every other (non-quiet) command at 0 before the first
+ *     patch and at the lift after it (0 after the final reset);
  *   - travel inside one patch and the wipe right after an extrusion stay at the
  *     height of that extrusion; every other travel after the first patch runs
  *     at the lift (never below a patch printed higher than the base);
