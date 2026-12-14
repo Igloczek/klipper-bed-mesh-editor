@@ -83,11 +83,11 @@ describe("MCP ladder tools", () => {
     const r = await call(c, "generate_ladder_test", { bed_x: 245, bed_y: 245, out_dir: join(work, "gen") });
     expect(r.isError).toBeFalsy();
     const t = textOf(r);
-    expect(t).toContain("400 objects");
+    expect(t).toContain("144 objects");
     const layout = validateLayout(jsonAfter(t, "Layout JSON:"));
-    expect(layout.patches.length).toBe(400);
-    expect(existsSync(join(work, "gen", "bed-ladder-4x4.3mf"))).toBe(true);
-    expect(existsSync(join(work, "gen", "bed-ladder-4x4.layout.json"))).toBe(true);
+    expect(layout.patches.length).toBe(144);
+    expect(existsSync(join(work, "gen", "bed-ladder-3x3.3mf"))).toBe(true);
+    expect(existsSync(join(work, "gen", "bed-ladder-3x3.layout.json"))).toBe(true);
     const bad = await call(c, "generate_ladder_test", { bed_x: 245, bed_y: 245, offsets: [0, 0.3] });
     expect(bad.isError).toBe(true);
   });
@@ -214,7 +214,8 @@ describe("web API ladder endpoints", () => {
   };
 
   it("generate -> prepare -> analyze", async () => {
-    const g = await post("/api/ladder/generate", JSON.stringify({ bedX: 80, bedY: 80, zonesX: 2, zonesY: 2, offsets: [-0.04, 0, 0.04], frame: false }), {
+    // The fixture predates the v1.3 strip/rib defaults (they are in params even without a frame).
+    const g = await post("/api/ladder/generate", JSON.stringify({ bedX: 80, bedY: 80, zonesX: 2, zonesY: 2, offsets: [-0.04, 0, 0.04], frame: false, strip: 0.9, rib: 1.8 }), {
       "content-type": "application/json",
     });
     expect(g.status).toBe(200);

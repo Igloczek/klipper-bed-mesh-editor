@@ -74,6 +74,34 @@ describe("corner detection", () => {
     [q.tl, q.tr, q.br, q.bl].forEach((p, i) => expect(dist(p, quad[i])).toBeLessThan(6));
   });
 
+  it("backlit on a warm-white screen with the sheet resting on a black bezel: finds the sheet, not the screen", () => {
+    // Screen (228, 229, 218) is as "warm" as the translucent sheet (165, 155, 140) but much brighter;
+    // the bezel is black and touches the sheet's bottom edge.
+    const w = 800;
+    const h = 700;
+    const img = createImage(w, h);
+    const sheet = { x0: 120, y0: 120, x1: 680, y1: 560 };
+    for (let y = 0; y < h; y++)
+      for (let x = 0; x < w; x++) {
+        const o = (y * w + x) * 4;
+        const noise = ((x * 7 + y * 13) % 11) - 5;
+        const inSheet = x >= sheet.x0 && x < sheet.x1 && y >= sheet.y0 && y < sheet.y1;
+        const c = y >= sheet.y1 ? [12, 11, 10] : inSheet ? [165, 155, 140] : [228, 229, 218];
+        img.data[o] = c[0] + noise;
+        img.data[o + 1] = c[1] + noise;
+        img.data[o + 2] = c[2] + noise;
+        img.data[o + 3] = 255;
+      }
+    const q = detectQuad(img, "backlit", { closeRadius: 3 });
+    const ref = [
+      { x: sheet.x0, y: sheet.y0 },
+      { x: sheet.x1, y: sheet.y0 },
+      { x: sheet.x1, y: sheet.y1 },
+      { x: sheet.x0, y: sheet.y1 },
+    ];
+    [q.tl, q.tr, q.br, q.bl].forEach((p, i) => expect(dist(p, ref[i])).toBeLessThan(6));
+  });
+
   it("names corners by bed position, honouring rotation and flip", () => {
     const q = { tl: quad[0], tr: quad[1], br: quad[2], bl: quad[3] };
     const c0 = nameCorners(q, 800, 600, 0, false);

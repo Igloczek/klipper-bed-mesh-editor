@@ -127,7 +127,7 @@ describe("zone -> mesh interpolation", () => {
   it("front-left zone maps to mesh row 0 col 0, back-right to the last point", () => {
     const d = zonesToMesh(
       layout,
-      planes((zx, zy) => ({ delta: zx === 0 && zy === 0 ? 0.05 : zx === 3 && zy === 3 ? -0.05 : 0 })),
+      planes((zx, zy) => ({ delta: zx === 0 && zy === 0 ? 0.05 : zx === layout.params.zonesX - 1 && zy === layout.params.zonesY - 1 ? -0.05 : 0 })),
       mesh,
     );
     expect(d[0][0]).toBeCloseTo(0.05, 6);
@@ -160,14 +160,18 @@ describe("zone -> mesh interpolation", () => {
 });
 
 describe("analyze_ladder on a synthetic backlit photo", () => {
+  // The default (v1.3: 3×3 zones of 4×4 patches, 1.2 mm ribs) is what users print.
   const layout = generateLayout({ bedX: 245, bedY: 245 });
+  const defaultLayout = layout;
   // Smooth field plus a clear within-zone gradient in Y (0.0004 mm/mm = 0.024 mm across a zone).
   const field = (x: number, y: number) => 0.02 * Math.sin(x / 45) + 0.0004 * (y - 122) + 0.005;
   const gradX = (x: number) => (0.02 * Math.cos(x / 45)) / 45;
   const gradY = 0.0004;
   const step = 0.04;
+  const LO = layout.params.offsets[0];
+  const HI = layout.params.offsets[layout.params.offsets.length - 1];
 
-  function check(corners?: SynthOptions["corners"]) {
+  function check(corners?: SynthOptions["corners"], layout = defaultLayout) {
     const img = renderLadderPhoto(layout, field, { corners });
     const r = analyzeLadder({ image: img, layout, mesh, annotate: false });
     expect(r.cornersSource).toBe("auto");
@@ -183,7 +187,7 @@ describe("analyze_ladder on a synthetic backlit photo", () => {
       return (Math.abs(z.gx - gradX(zr.cx)) + Math.abs(z.gy - gradY)) / 2;
     });
     expect(gErr.reduce((a, b) => a + b, 0) / gErr.length).toBeLessThan(0.00025);
-    expect(r.zones.filter((z) => z.gy > 0).length).toBeGreaterThanOrEqual(12);
+    expect(r.zones.filter((z) => z.gy > 0).length).toBeGreaterThanOrEqual(Math.ceil(0.75 * r.zones.length));
     expect(r.zones.reduce((a, z) => a + z.gy, 0) / r.zones.length).toBeGreaterThan(0.0002);
     // Mesh deltas follow the field (sign and size) at the mesh points.
     const truth = (r: number, c: number) => field((c / 15) * 244.95, (r / 15) * 244.95);
@@ -195,11 +199,18 @@ describe("analyze_ladder on a synthetic backlit photo", () => {
   it("recovers the Z error field within step/2 (front at the bottom)", () => {
     const r = check();
     expect(r.orientation.margin).toBeGreaterThan(0.1);
-    expect(r.summary.zones).toBe(16);
+    expect(r.summary.zones).toBe(layout.zones.length);
     expect(r.mmPerUnit).not.toBeNull();
     // Corrected mesh = input + delta.
     const out = parseMeshText(r.mesh);
     expect(out.points[3][7]).toBeCloseTo(mesh.points[3][7] + r.deltas[3][7], 6);
+  });
+
+  it("v1.2 geometry (4×4 zones of 5×5 patches, 0.9 mm strips, 1.8 mm ribs) is still read within step/2", () => {
+    const v12 = generateLayout({ bedX: 245, bedY: 245, zonesX: 4, zonesY: 4, offsets: [-0.08, -0.04, 0, 0.04, 0.08], strip: 0.9, rib: 1.8 });
+    const r = check(undefined, v12);
+    expect(r.summary.zones).toBe(16);
+    expect(r.registration?.applied).toBe(true);
   });
 
   it("the default layout has the binding frame (rendered in the photo, masked out of patch scoring)", () => {
@@ -359,10 +370,10 @@ describe("analyze_ladder on a synthetic backlit photo", () => {
   it("reports zones outside the ladder as out of range and suggests a wider ladder", () => {
     const img = renderLadderPhoto(layout, () => 0.18);
     const r = analyzeLadder({ image: img, layout, mesh, annotate: false });
-    expect(r.summary.outOfRange).toBe(16);
-    expect(r.zones.every((z) => z.direction === "raise" && z.delta === 0.08)).toBe(true);
+    expect(r.summary.outOfRange).toBe(layout.zones.length);
+    expect(r.zones.every((z) => z.direction === "raise" && z.delta === HI)).toBe(true);
     expect(r.suggestion).toMatch(/wider ladder/);
-    expect(r.summary.maxRaise).toBe(0.08);
+    expect(r.summary.maxRaise).toBe(HI);
   });
 
   it("with the frame at its offset limit, says it cannot go higher instead of suggesting the same ladder", () => {
@@ -377,15 +388,15 @@ describe("analyze_ladder on a synthetic backlit photo", () => {
     const img = renderLadderPhoto(layout, () => 0.12);
     const r = analyzeLadder({ image: img, layout, mesh, annotate: false });
     expect(r.zones.every((z) => z.status === "out_of_range" || z.edge === "raise")).toBe(true);
-    expect(r.zones.every((z) => z.delta >= 0.07)).toBe(true);
+    expect(r.zones.every((z) => z.delta >= HI - step / 4)).toBe(true);
     expect(r.suggestion).toMatch(/wider ladder/);
   });
 
   it("lower side: a nozzle too high everywhere", () => {
     const img = renderLadderPhoto(layout, () => -0.15);
     const r = analyzeLadder({ image: img, layout, mesh, annotate: false });
-    expect(r.zones.every((z) => (z.direction ?? z.edge) === "lower" && z.delta <= -0.07)).toBe(true);
-    expect(r.summary.maxLower).toBeLessThanOrEqual(-0.07);
+    expect(r.zones.every((z) => (z.direction ?? z.edge) === "lower" && z.delta <= LO + step / 4)).toBe(true);
+    expect(r.summary.maxLower).toBeLessThanOrEqual(LO + step / 4);
   });
 
   it("clamps mesh deltas to max_delta and rejects a cap above 0.20", () => {

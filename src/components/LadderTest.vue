@@ -49,7 +49,7 @@ const bedY = ref(245);
 const frame = ref(true);
 const zonesX = ref(defaultZones(245, 245).zonesX);
 const zonesY = ref(defaultZones(245, 245).zonesY);
-// Zone count follows the bed size (about 60 mm per zone, fewer if the patches would not fit) whenever the bed size
+// Zone count follows the bed size (about 80 mm per zone, fewer if the patches would not fit) whenever the bed size
 // or the frame toggle changes; it can be edited afterwards.
 let syncing = false;
 watch(
@@ -62,7 +62,7 @@ watch(
   },
   { flush: "sync" },
 );
-const offsetsText = ref("-0.08, -0.04, 0, 0.04, 0.08");
+const offsetsText = ref("-0.06, -0.02, 0.02, 0.06");
 function storedLayout(): LadderLayoutJson | null {
   try {
     const v = JSON.parse(readStore(LAYOUT_KEY) ?? "null");

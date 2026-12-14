@@ -214,6 +214,12 @@ export function locateLadder(img: RgbaImage, layout: LadderLayout) {
 export const LATTICE_SEARCH = 4.5;
 /** A rib must be this much darker (relative) than the 75th percentile of its profile. */
 const LATTICE_MIN_CONTRAST = 0.1;
+/**
+ * The outer band must be this much (relative) darker than the first patches inside it. Lower than
+ * LATTICE_MIN_CONTRAST: on a real backlit photo (test #12) the back band read only ~10% darker
+ * than its patches, while on a whole-cell error both samples are patches (no contrast at all).
+ */
+const BAND_MIN_CONTRAST = 0.05;
 /** Share of each axis's seams where a rib must be found. */
 const LATTICE_MIN_FOUND = 0.85;
 
@@ -319,8 +325,10 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
       prof.push(sum / n);
       ts.push(t);
     }
-    // Smooth over about a third of the rib width, then the dark run around the darkest point.
-    const r = Math.max(1, Math.round((rib / 3) * Math.max(pxX, pxY)));
+    // Average over one rib width (a matched box filter), then the dark run around the darkest point.
+    // Narrower smoothing let ridges parallel to the seam (dark bands ~1.5 mm apart, darker than a
+    // 1.2 mm rib at their crest) win over the rib; a rib-wide box flattens them and keeps the rib.
+    const r = Math.max(1, Math.round(Math.max(rib / 3, Math.min(rib / 2, 0.6)) * Math.max(pxX, pxY)));
     const sm = prof.map((_, i) => {
       let s2 = 0;
       let n = 0;
@@ -330,8 +338,10 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
       }
       return s2 / n;
     });
-    let best = 0;
-    for (let i = 1; i < sm.length; i++) if (sm[i] < sm[best]) best = i;
+    // Only where the whole box fits: at the ends it averages fewer samples and a ridge there passes for a rib.
+    if (sm.length < 2 * r + 3) return null;
+    let best = r;
+    for (let i = r + 1; i < sm.length - r; i++) if (sm[i] < sm[best]) best = i;
     const sorted = [...sm].sort((p, q) => p - q);
     // Patch level: the 75th percentile (a wide rib can fill most of the profile, pulling the median down).
     const patchLevel = sorted[Math.floor(sorted.length * 0.75)];
@@ -339,11 +349,18 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
     if (patchLevel <= 0 || (patchLevel - sm[best]) / patchLevel < LATTICE_MIN_CONTRAST) return null;
     // Its run (darker than halfway to the patch level) must end inside the window on both sides;
     // its centre (not the darkest point: a wide rib is a flat plateau) is the rib's position.
-    const thr = (sm[best] + patchLevel) / 2;
+    // Halfway to each side's own level: the patches either side may differ a lot (a ridged patch
+    // next to a clean one), and the darker side must not pass for part of the rib.
+    const level = (part: number[]) => {
+      const q = [...part].sort((p, q2) => p - q2);
+      return Math.min(patchLevel, q[Math.floor(q.length * 0.75)]);
+    };
+    const thrLo = (sm[best] + level(sm.slice(0, best + 1))) / 2;
+    const thrHi = (sm[best] + level(sm.slice(best))) / 2;
     let lo = best;
     let hi = best;
-    while (lo > 0 && sm[lo - 1] < thr) lo--;
-    while (hi < sm.length - 1 && sm[hi + 1] < thr) hi++;
+    while (lo > 0 && sm[lo - 1] < thrLo) lo--;
+    while (hi < sm.length - 1 && sm[hi + 1] < thrHi) hi++;
     if (lo === 0 || hi === sm.length - 1) return null;
     const centre = (ts[lo] + ts[hi]) / 2;
     return Math.abs(centre) <= search ? centre : null;
@@ -436,7 +453,7 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
       // A side whose band lies (mostly) outside the rectified image cannot be checked.
       if (nb < tb / 2 || ni < ti / 2) continue;
       tested++;
-      if (bandSum / nb < (1 - LATTICE_MIN_CONTRAST) * (inSum / ni)) good++;
+      if (bandSum / nb < (1 - BAND_MIN_CONTRAST) * (inSum / ni)) good++;
     }
     // Every side in view: past a misplaced edge the sheet may end, and the dark surround would pass for the band.
     if (tested < 2 || good < tested) {
@@ -447,6 +464,17 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
   if (residualMm > 1) info.note = `frame ribs deviate up to ${residualMm.toFixed(1)} mm from a smooth fit (lens distortion or a warped sheet?): check the annotated image`;
   return { field: (x, y) => ({ dx: fx(x, y), dy: fy(x, y) }), info };
 }
+
+/** A pixel this much (per cent of the median patch brightness) above the clean sheet is a light leak (speck). */
+const SPECK_LEVEL = 11;
+
+/**
+ * Dark-side texture (mid units) tolerated above the "no ridge" baseline: a
+ * first layer squished a little shows its extrusion lines against the light
+ * without ploughing. On the real framed backlit print (test #12) the clean
+ * patches read 0.4-0.8 and patches the owner saw as glass-smooth up to ~1.6.
+ */
+const RIDGE_TEXTURE_MARGIN = 0.2;
 
 /** Per-patch features on the rectified sheet; background estimates only use patch pixels. */
 export function patchScores(rect: RgbaImage, layout: LadderLayout, shift: ShiftField | null = null): PatchScore[] {
@@ -467,21 +495,31 @@ export function patchScores(rect: RgbaImage, layout: LadderLayout, shift: ShiftF
   const windows = layout.patches.map((s) => (layout.frame ? frameWindow(layout, moved(s.clear), S) : rectPx(layout, s.clear, S, 0.15, 0.15)));
   for (const wdw of windows) for (let y = wdw.y0; y < wdw.y1; y++) mask.fill(1, y * S + wdw.x0, y * S + wdw.x1);
   const pxPerMm = (S - 1) / (layout.sheet.x1 - layout.sheet.x0);
-  const masked = (r: number) => {
+  const masked = (src: Float32Array, r: number) => {
     const LM = new Float32Array(N);
-    for (let i = 0; i < N; i++) LM[i] = L[i] * mask[i];
+    for (let i = 0; i < N; i++) LM[i] = src[i] * mask[i];
     const num = boxBlur(LM, S, S, r);
     const den = boxBlur(mask, S, S, r);
-    for (let i = 0; i < N; i++) num[i] = den[i] > 1e-6 ? num[i] / den[i] : L[i];
+    for (let i = 0; i < N; i++) num[i] = den[i] > 1e-6 ? num[i] / den[i] : src[i];
     return num;
   };
-  const bg = masked(Math.max(4, Math.round(4.8 * pxPerMm)));
-  const mid = masked(Math.max(2, Math.round(0.6 * pxPerMm)));
+  const bgR = Math.max(4, Math.round(4.8 * pxPerMm));
+  const midR = Math.max(2, Math.round(0.6 * pxPerMm));
+  const bg = masked(L, bgR);
   const sample: number[] = [];
   for (let i = 0; i < N; i += 7) if (mask[i]) sample.push(L[i]);
   sample.sort((a, b) => a - b);
   const med = Math.max(1, sample[Math.floor(sample.length / 2)] ?? 128);
   const k = med / 100;
+  // Ridge texture is read with the light leaks clipped to the speck level:
+  // bright specks lift the local background, so the plain sheet between them
+  // would otherwise read as a dark (ridged) texture and a gapped patch (too
+  // high) would also score as ridged (too close). Seen on the real framed
+  // backlit print (test #12): gap patches read 2-6 ridge units.
+  const Lc = new Float32Array(N);
+  for (let i = 0; i < N; i++) Lc[i] = Math.min(L[i], Math.max(bg[i], med) + SPECK_LEVEL * k);
+  const bgC = masked(Lc, bgR);
+  const midC = masked(Lc, midR);
   const raw = layout.patches.map((_, idx) => {
     const wdw = windows[idx];
     let n = 0,
@@ -493,8 +531,8 @@ export function patchScores(rect: RgbaImage, layout: LadderLayout, shift: ShiftF
         n++;
         // Light leaks are brighter than the clean sheet, not just than a
         // darker (ridged) neighbourhood: ridge crests must not count.
-        if ((L[i] - Math.max(bg[i], med)) / k > 11) speck++;
-        const dm = (mid[i] - bg[i]) / k;
+        if ((L[i] - Math.max(bg[i], med)) / k > SPECK_LEVEL) speck++;
+        const dm = (midC[i] - bgC[i]) / k;
         // Ridges are dark bands: only the dark side counts (leaks are bright).
         if (dm < 0) mid2 += dm * dm;
       }
@@ -512,7 +550,7 @@ export function patchScores(rect: RgbaImage, layout: LadderLayout, shift: ShiftF
     const f = raw[idx];
     // A few stray bright pixels (dust, glare) are not a gap.
     const gap = Math.max(0, f.speck - 0.3) / 3;
-    const ridge = Math.max(0, f.mid - base) / 0.8;
+    const ridge = Math.max(0, f.mid - base - RIDGE_TEXTURE_MARGIN) / 0.8;
     return { name: s.name, offset: s.offset, i: s.i, j: s.j, score: round3(gap - ridge), gap: round3(gap), ridge: round3(ridge) };
   });
 }
@@ -538,24 +576,26 @@ export function isotonic(ys: number[], ws?: number[]): number[] {
   return blocks.flatMap((b) => Array<number>(b.n).fill(b.sum / b.w));
 }
 
-/** Sort by x, merge equal x (mean score, weight = count). */
+/**
+ * Sort by x, merge equal x (median score, weight = count). The median, not the
+ * mean: one odd patch (a blob, a scratch, the fiducial's edge) must not move a
+ * whole offset's level; on the real test #12 print a single ridged +0.06 patch
+ * pulled its group below the deadband and made a zone "out of range".
+ */
 function grouped(xs: number[], ys: number[]) {
   const idx = xs.map((_, i) => i).sort((a, b) => xs[a] - xs[b]);
-  const gx: number[] = [];
-  const gy: number[] = [];
-  const gw: number[] = [];
+  const groups: { x: number; ys: number[] }[] = [];
   for (const i of idx) {
-    const last = gx.length - 1;
-    if (last >= 0 && Math.abs(xs[i] - gx[last]) < 1e-9) {
-      gy[last] = (gy[last] * gw[last] + ys[i]) / (gw[last] + 1);
-      gw[last]++;
-    } else {
-      gx.push(xs[i]);
-      gy.push(ys[i]);
-      gw.push(1);
-    }
+    const last = groups[groups.length - 1];
+    if (last && Math.abs(xs[i] - last.x) < 1e-9) last.ys.push(ys[i]);
+    else groups.push({ x: xs[i], ys: [ys[i]] });
   }
-  return { xs: gx, ys: gy, ws: gw };
+  const median = (v: number[]) => {
+    const s = [...v].sort((a, b) => a - b);
+    const m = s.length >> 1;
+    return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+  };
+  return { xs: groups.map((g) => g.x), ys: groups.map((g) => median(g.ys)), ws: groups.map((g) => g.ys.length) };
 }
 
 /** Residual sum of squares of the isotonic fit of ys over xs. */
@@ -587,6 +627,8 @@ function lastBelow(xs: number[], f: number[], level: number): number | null {
 export interface Crossing {
   delta: number;
   status: ZoneStatus;
+  /** Both sides of the "looks right" band were seen (too close below it, too high above it). */
+  twoSided: boolean;
   direction?: "raise" | "lower";
   edge?: "raise" | "lower";
   confidence: number;
@@ -610,15 +652,22 @@ export function zoneCrossing(xsIn: number[], scoresIn: number[], step?: number, 
   const sst = scoresIn.reduce((a, s) => a + (s - mean) ** 2, 0);
   const sse = isotonicSse(xsIn, scoresIn);
   const residual = round3(Math.sqrt(sse / n));
-  const monotone = sst > 1e-9 ? Math.max(0, 1 - sse / sst) : 0;
+  // How monotone the per-offset levels (medians) are. Single patches are
+  // noisy (texture, dust, the odd blob), so their own scatter around the curve
+  // is reported as `residual` but does not decide the confidence.
+  const wsum = ws.reduce((a, b) => a + b, 0);
+  const gmean = ys.reduce((a, y, i) => a + y * ws[i], 0) / wsum;
+  const gsst = ys.reduce((a, y, i) => a + ws[i] * (y - gmean) ** 2, 0);
+  const gsse = ys.reduce((a, y, i) => a + ws[i] * (y - f[i]) ** 2, 0);
+  const monotone = gsst > 1e-9 && sst > 1e-9 ? Math.max(0, 1 - gsse / gsst) : 0;
   const first = f[0];
   const last = f[f.length - 1];
   const contrast = Math.min(1, (last - first) / (4 * deadband));
   if (first > deadband) {
-    return { delta: lo, status: "out_of_range", direction: "lower", confidence: round2(Math.min(1, first / (3 * deadband)) * 0.8), residual };
+    return { delta: lo, status: "out_of_range", twoSided: false, direction: "lower", confidence: round2(Math.min(1, first / (3 * deadband)) * 0.8), residual };
   }
   if (last < -deadband) {
-    return { delta: hi, status: "out_of_range", direction: "raise", confidence: round2(Math.min(1, -last / (3 * deadband)) * 0.8), residual };
+    return { delta: hi, status: "out_of_range", twoSided: false, direction: "raise", confidence: round2(Math.min(1, -last / (3 * deadband)) * 0.8), residual };
   }
   const a = lastBelow(xs, f, -deadband) ?? lo; // still too close up to here
   const b = firstReach(xs, f, deadband) ?? hi; // too high from here
@@ -632,8 +681,11 @@ export function zoneCrossing(xsIn: number[], scoresIn: number[], step?: number, 
   // the ladder: the true value may lie beyond it.
   const edge: "raise" | "lower" | undefined =
     last <= deadband && delta >= hi - st / 2 ? "raise" : first >= -deadband && delta <= lo + st / 2 ? "lower" : undefined;
-  return { delta, status: confidence < 0.25 ? "uncertain" : "ok", confidence, residual, edge };
+  return { delta, status: confidence < LADDER_MIN_CONFIDENCE ? "uncertain" : "ok", twoSided: bracketed === 1, confidence, residual, edge };
 }
+
+/** A zone below this confidence is reported uncertain (no correction). */
+export const LADDER_MIN_CONFIDENCE = 0.25;
 
 /** Patches with |score| above this are saturated (clearly too close/high) and only used for the crossing, not the gradient. */
 export const ACTIVE_SCORE = 1.5;
@@ -693,7 +745,12 @@ export function fitZone(samples: ZoneSample[], step: number, maxGradient: number
   let gx = 0;
   let gy = 0;
   let gradientFitted = false;
-  if (flat.status !== "out_of_range" && maxGradient > 0) {
+  // Only a zone where both sides of the "looks right" band are seen can show
+  // a tilt: with one side only, the in-zone variation of the score is texture
+  // noise as often as height, and the plane would extrapolate past the ladder
+  // (test #12: one-sided front zones fitted ±0.09 mm across a zone, +0.14 mm
+  // at the bed edge, where the owner saw +0.03..+0.04).
+  if (flat.status !== "out_of_range" && flat.twoSided && maxGradient > 0) {
     let e0 = flat.delta;
     // Initial slope: least squares through the origin on the unsaturated patches.
     const slope = (ex: number, egx: number, egy: number) => {
@@ -754,7 +811,25 @@ export function fitZone(samples: ZoneSample[], step: number, maxGradient: number
     step,
     deadband,
   );
-  return { ...c, gx, gy, gradientFitted };
+  // The tilt must not explain the zone's levels away: it is only accepted
+  // with a two-sided crossing, and its confidence is at least that of the
+  // flat fit (the tilted offsets are all distinct, so the
+  // per-offset medians no longer smooth the patch noise).
+  if (c.status === "out_of_range" || !c.twoSided) return { ...flat, gx: 0, gy: 0, gradientFitted: false };
+  const confidence = Math.max(c.confidence, flat.confidence);
+  // Keep the plane within one ladder step of the tested range over the zone:
+  // beyond that it is extrapolation, not measurement.
+  const offs = samples.map((p) => p.offset);
+  const lo = Math.min(...offs) - step;
+  const hi = Math.max(...offs) + step;
+  const n = Math.round(Math.sqrt(samples.length)) || 1;
+  const grow = n > 1 ? n / (n - 1) : 1; // patch centres -> zone edges
+  const hx = Math.max(...samples.map((p) => Math.abs(p.dx))) * grow;
+  const hy = Math.max(...samples.map((p) => Math.abs(p.dy))) * grow;
+  const reach = Math.abs(gx) * hx + Math.abs(gy) * hy;
+  const room = Math.max(0, Math.min(hi - c.delta, c.delta - lo));
+  const k = reach > room ? room / reach : 1;
+  return { ...c, confidence, status: confidence < LADDER_MIN_CONFIDENCE ? "uncertain" : "ok", gx: gx * k, gy: gy * k, gradientFitted };
 }
 
 // ---------------------------------------------------------------- mesh

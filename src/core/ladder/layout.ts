@@ -27,6 +27,13 @@
  * Every layer-2 rib stands on its own layer-1 strip, so the slicer prints it
  * as a normal (slightly overhanging) wall, not as a bridge over air.
  *
+ * Defaults (v1.3) are chosen for print time, measured on real OrcaSlicer
+ * slices of a 245 mm bed: ~80 mm zones (3×3) of 4×4 patches (~20 mm), a
+ * 0.4 mm strip (one first-layer line) and a 1.2 mm rib (two 0.6 mm lines, see
+ * threemf.ts), so the rib still lies 0.4 mm on each patch edge. First-layer
+ * infill on small patches is acceleration-bound, so fewer, larger patches
+ * are what makes the ladder fast (v1.2: 400 patches, 88 min; v1.3: ~41 min).
+ *
  * Coordinates are bed mm: x to the right, y to the BACK, origin at the
  * front-left corner of the bed (the slicer's plate coordinates).
  */
@@ -126,21 +133,24 @@ export interface LadderLayout {
 export const DEFAULT_LADDER: LadderParams = {
   bedX: 220,
   bedY: 220,
-  zonesX: 4,
-  zonesY: 4,
-  offsets: [-0.08, -0.04, 0, 0.04, 0.08],
+  zonesX: 3,
+  zonesY: 3,
+  offsets: [-0.06, -0.02, 0.02, 0.06],
   patchSize: 0,
   layerHeight: 0.2,
   gap: 0,
   margin: 0.5,
   frame: true,
   band: 3.5,
-  strip: 0.9,
-  rib: 1.8,
+  strip: 0.4,
+  rib: 1.2,
 };
 
 /** Name of the frame object in the 3MF and the G-code labels. */
 export const FRAME_NAME = "L_frame";
+
+/** Target zone size for `defaultZones`, mm (3×3 zones on a 220-280 mm bed). */
+export const ZONE_TARGET_MM = 82;
 
 /** Current layout format: zones in one centred block, optional binding frame (L_frame). */
 export const LADDER_LAYOUT_VERSION = 4;
@@ -226,7 +236,7 @@ export function validateParams(p: LadderParams): LadderParams {
   if (p.frame && p.band < p.rib / 2 + 1.5) throw new Error(`band must be at least rib/2 + 1.5 mm (${(p.rib / 2 + 1.5).toFixed(2)} mm with rib ${p.rib} mm)`);
   if (p.frame) {
     if (p.gap !== 0) throw new Error("gap must be 0 with the binding frame (the frame strips are the only space between zones)");
-    if (p.rib < p.strip + 0.4) throw new Error(`rib (${p.rib} mm) must be at least 0.4 mm wider than strip (${p.strip} mm), so it lies on the patches' edges`);
+    if (p.rib < p.strip + 0.4 - 1e-9) throw new Error(`rib (${p.rib} mm) must be at least 0.4 mm wider than strip (${p.strip} mm), so it lies on the patches' edges`);
   }
   if (!Array.isArray(p.offsets) || p.offsets.length < 2 || p.offsets.length > 9) {
     throw new Error("offsets must list 2 to 9 values (N offsets -> N×N patches per zone)");
@@ -372,15 +382,16 @@ function frameGeometry(params: LadderParams, block: Rect, sheet: Rect, patches: 
 }
 
 /**
- * Zone counts that suit the bed's shape (~60 mm zones, 2..12 per axis), so a
- * non-square bed is covered instead of leaving wide margins.
+ * Zone counts that suit the bed's shape (~80 mm zones, 2..12 per axis), so a
+ * non-square bed is covered instead of leaving wide margins. Larger zones mean
+ * fewer, larger patches: first-layer infill on short lines is
+ * acceleration-bound, so this is what keeps the print short.
  */
 export function defaultZones(bedX: number, bedY: number, params: Partial<LadderParams> = {}): { zonesX: number; zonesY: number } {
-  const z = (v: number) => Math.max(2, Math.min(12, Math.round(v / 61)));
+  const z = (v: number) => Math.max(2, Math.min(12, Math.round(v / ZONE_TARGET_MM)));
   let zonesX = z(bedX);
   let zonesY = z(bedY);
-  // About 60 mm per zone, but fewer zones when the patches would not fit
-  // (e.g. a 180 mm bed with the frame: 3×3 zones leave too little clear interior).
+  // About 80 mm per zone, but fewer zones when the patches would not fit.
   for (;;) {
     try {
       generateLayout({ ...params, bedX, bedY, zonesX, zonesY });

@@ -40,7 +40,7 @@ export async function generateLadder(
   params: Partial<LadderParams> & Pick<LadderParams, "bedX" | "bedY">,
   opts: { outDir?: string; write?: boolean } = {},
 ): Promise<GenerateResult> {
-  // Zone counts not given: fit them to the bed's shape (4×4 on a 245 mm bed).
+  // Zone counts not given: fit them to the bed's shape (3×3 on a 245 mm bed).
   const auto = defaultZones(params.bedX, params.bedY, params);
   const layout = generateLayout({ ...params, zonesX: params.zonesX ?? auto.zonesX, zonesY: params.zonesY ?? auto.zonesY });
   const threemf = ladder3mf(layout);

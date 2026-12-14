@@ -101,19 +101,66 @@ export function closeMask(mask: Uint8Array, w: number, h: number, r: number): Ui
   return out;
 }
 
+/** Morphological opening (erode then dilate): drops strips thinner than 2r + 1 px. */
+export function openMask(mask: Uint8Array, w: number, h: number, r: number): Uint8Array {
+  if (r <= 0) return mask;
+  const ero = boxBlur(Float32Array.from(mask), w, h, r);
+  const e = new Float32Array(w * h);
+  for (let i = 0; i < w * h; i++) e[i] = ero[i] > 1 - 1e-6 ? 1 : 0;
+  const dil = boxBlur(e, w, h, r);
+  const out = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) out[i] = dil[i] > 1e-6 ? 1 : 0;
+  return out;
+}
+
 function foregroundMask(img: RgbaImage, mode: PhotoMode, closeRadius = 0): Uint8Array {
   const { width: w, height: h, data } = img;
   const n = w * h;
   const mask = new Uint8Array(n);
   if (mode === "backlit") {
-    // Sheet: warm (R > B) mid-bright; screen behind it is neutral/bluish white,
+    // Sheet: warm (R > B) mid-bright; screen behind it is usually neutral/bluish white,
     // bezel and desk are dark.
     const warm = new Float32Array(n);
     const L = luma(img);
     for (let i = 0; i < n; i++) warm[i] = data[i * 4] - data[i * 4 + 2];
     const wb = boxBlur(warm, w, h, 2);
     const lb = boxBlur(L, w, h, 2);
-    for (let i = 0; i < n; i++) mask[i] = wb[i] > 4 && lb[i] > 90 && lb[i] < 235 ? 1 : 0;
+    // A warm-tinted screen (night light / warm white point) passes the warmth
+    // test too and would merge with the sheet into one screen-sized blob, so
+    // also split the lit pixels by brightness: the translucent sheet is much
+    // darker than the bare screen behind it. Only when the split is clear (a
+    // bright screen class well above the rest), so a photo that is mostly
+    // sheet keeps the old mask.
+    let upper = 235;
+    const lit = new Float32Array(n);
+    let nLit = 0;
+    for (let i = 0; i < n; i++) if (lb[i] > 90) lit[nLit++] = lb[i];
+    if (nLit > 0) {
+      const vals = lit.subarray(0, nLit);
+      const t = otsu(vals);
+      let lo = 0,
+        nlo = 0,
+        hi = 0,
+        nhi = 0;
+      for (const v of vals) {
+        if (v > t) {
+          hi += v;
+          nhi++;
+        } else {
+          lo += v;
+          nlo++;
+        }
+      }
+      if (nlo && nhi && hi / nhi >= 190 && hi / nhi - lo / nlo >= 40 && nhi >= 0.05 * nLit) upper = Math.min(upper, t);
+    }
+    for (let i = 0; i < n; i++) mask[i] = wb[i] > 4 && lb[i] > 90 && lb[i] < upper ? 1 : 0;
+    if (upper < 235) {
+      // The blurred edge between the bright screen and a dark bezel passes
+      // through the sheet's brightness: a thin line that would join the sheet
+      // to the bezel's whole length. Open it away.
+      const opened = openMask(mask, w, h, 2);
+      mask.set(opened);
+    }
     // A ladder sheet is many strips with thin gaps: close them into one blob.
     if (closeRadius > 0) return largestComponent(closeMask(mask, w, h, closeRadius), w, h);
   } else {
