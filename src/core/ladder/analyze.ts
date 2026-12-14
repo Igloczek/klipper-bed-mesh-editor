@@ -83,6 +83,8 @@ export interface LadderAnalysis {
   corners: SheetCorners;
   cornersSource: "auto" | "manual";
   orientation: { score: number; margin: number; agreesWithCorners: boolean };
+  /** Frame lattice registration (null without a frame). */
+  registration: LatticeRegistration | null;
   annotatedPng?: Uint8Array;
   /** mm per uniform-sheet badness unit, measured from the ladder's own patches (null if too few). */
   mmPerUnit: number | null;
@@ -204,8 +206,174 @@ export function locateLadder(img: RgbaImage, layout: LadderLayout) {
 
 // ---------------------------------------------------------------- features
 
+// ---------------------------------------------------------------- lattice registration
+
+/** Search range (mm) for a rib around its expected position (less on small cells: never reach the next rib). */
+export const LATTICE_SEARCH = 4.5;
+
+export interface LatticeRegistration {
+  /** Seam segments where a rib was found / looked for. */
+  found: number;
+  expected: number;
+  /** Largest fitted shift over the patches, mm (how far the corners were off). */
+  maxShiftMm: number;
+  /** 90th percentile of |measured − fitted| over the found seams, mm. */
+  residualMm: number;
+  /** The shift field is applied to the scoring windows. */
+  applied: boolean;
+  /** Why it was not applied, or a caution. */
+  note: string | null;
+}
+
+/** Shift (mm, bed axes) of the photo's ribs from where the corners put them. */
+export type ShiftField = (x: number, y: number) => { dx: number; dy: number };
+
+function fitBilinear(pts: { x: number; y: number; v: number }[], cx: number, cy: number, sc: number) {
+  // v ≈ a + b·X + c·Y + d·X·Y with X, Y centred and scaled; least squares (normal equations, 4×4).
+  const A = Array.from({ length: 4 }, () => new Float64Array(4));
+  const B = new Float64Array(4);
+  for (const p of pts) {
+    const X = (p.x - cx) / sc;
+    const Y = (p.y - cy) / sc;
+    const f = [1, X, Y, X * Y];
+    for (let i = 0; i < 4; i++) {
+      B[i] += f[i] * p.v;
+      for (let j = 0; j < 4; j++) A[i][j] += f[i] * f[j];
+    }
+  }
+  for (let i = 0; i < 4; i++) A[i][i] += 1e-9;
+  // Gaussian elimination.
+  const M = A.map((r, i) => [...r, B[i]]);
+  for (let c = 0; c < 4; c++) {
+    let piv = c;
+    for (let r = c + 1; r < 4; r++) if (Math.abs(M[r][c]) > Math.abs(M[piv][c])) piv = r;
+    [M[c], M[piv]] = [M[piv], M[c]];
+    if (Math.abs(M[c][c]) < 1e-12) return null;
+    for (let r = 0; r < 4; r++) {
+      if (r === c) continue;
+      const f = M[r][c] / M[c][c];
+      for (let k = c; k < 5; k++) M[r][k] -= f * M[c][k];
+    }
+  }
+  const k = M.map((r, i) => r[4] / r[i]);
+  return (x: number, y: number) => {
+    const X = (x - cx) / sc;
+    const Y = (y - cy) / sc;
+    return k[0] + k[1] * X + k[2] * Y + k[3] * X * Y;
+  };
+}
+
+/**
+ * Find the frame's ribs on the rectified sheet: the two-layer lattice is the
+ * darkest line near every seam of a backlit photo. Each seam is measured per
+ * patch row/column (the darkest column/row of the mean profile within
+ * ±LATTICE_SEARCH mm), then a bilinear shift field is fitted, which absorbs
+ * corner misregistration and mild perspective/lens error. Without a frame,
+ * or when too few ribs are found, nothing is applied.
+ */
+export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field: ShiftField | null; info: LatticeRegistration } {
+  const none = (note: string, found = 0, expected = 0) => ({ field: null, info: { found, expected, maxShiftMm: 0, residualMm: 0, applied: false, note } });
+  if (!layout.frame) return none("no frame");
+  const S = rect.width;
+  const L = luma(rect);
+  const sh = layout.sheet;
+  const pxX = (S - 1) / (sh.x1 - sh.x0);
+  const pxY = (S - 1) / (sh.y1 - sh.y0);
+  const at = (x: number, y: number) => {
+    const u = Math.round((x - sh.x0) * pxX);
+    const w = Math.round((sh.y1 - y) * pxY);
+    return u < 0 || w < 0 || u >= S || w >= S ? NaN : L[w * S + u];
+  };
+  const b = layout.block;
+  const xs = [...new Set(layout.patches.map((p) => p.cell.x0))].filter((v) => v > b.x0 + 1e-6).sort((p, q) => p - q);
+  const ys = [...new Set(layout.patches.map((p) => p.cell.y0))].filter((v) => v > b.y0 + 1e-6).sort((p, q) => p - q);
+  const colsX = [...new Set(layout.patches.map((p) => `${p.cell.x0},${p.cell.x1}`))].map((k) => k.split(",").map(Number));
+  const rowsY = [...new Set(layout.patches.map((p) => `${p.cell.y0},${p.cell.y1}`))].map((k) => k.split(",").map(Number));
+  const rib = layout.params.rib;
+  const step = 1 / Math.max(pxX, pxY);
+  // A rib shifted by more than half a cell would be mistaken for its neighbour: stay well inside that.
+  const search = Math.min(LATTICE_SEARCH, layout.patch / 2 - rib);
+  // One seam segment: profile across it, averaged along the segment.
+  const measure = (pos: number, a0: number, a1: number, vertical: boolean) => {
+    const prof: number[] = [];
+    const ts: number[] = [];
+    for (let t = -search; t <= search + 1e-9; t += step) {
+      let sum = 0;
+      let n = 0;
+      for (let a = a0 + rib; a <= a1 - rib; a += step * 2) {
+        const v = vertical ? at(pos + t, a) : at(a, pos + t);
+        if (!Number.isNaN(v)) {
+          sum += v;
+          n++;
+        }
+      }
+      if (!n) return null;
+      prof.push(sum / n);
+      ts.push(t);
+    }
+    // Smooth over about a third of the rib width, then the darkest point.
+    const r = Math.max(1, Math.round((rib / 3) * Math.max(pxX, pxY)));
+    const sm = prof.map((_, i) => {
+      let s2 = 0;
+      let n = 0;
+      for (let k = Math.max(0, i - r); k <= Math.min(prof.length - 1, i + r); k++) {
+        s2 += prof[k];
+        n++;
+      }
+      return s2 / n;
+    });
+    let best = 0;
+    for (let i = 1; i < sm.length; i++) if (sm[i] < sm[best]) best = i;
+    const sorted = [...sm].sort((p, q) => p - q);
+    const median = sorted[sorted.length >> 1];
+    // The rib must be clearly darker than the patches either side, and not at the search edge.
+    if (median <= 0 || (median - sm[best]) / median < 0.06) return null;
+    if (best < r || best > sm.length - 1 - r) return null;
+    return ts[best];
+  };
+  const mx: { x: number; y: number; v: number }[] = [];
+  const my: { x: number; y: number; v: number }[] = [];
+  for (const x of xs) for (const [y0, y1] of rowsY) {
+    const t = measure(x, y0, y1, true);
+    if (t !== null) mx.push({ x, y: (y0 + y1) / 2, v: t });
+  }
+  for (const y of ys) for (const [x0, x1] of colsX) {
+    const t = measure(y, x0, x1, false);
+    if (t !== null) my.push({ x: (x0 + x1) / 2, y, v: t });
+  }
+  const expected = xs.length * rowsY.length + ys.length * colsX.length;
+  const found = mx.length + my.length;
+  if (found < Math.max(6, expected * 0.5) || mx.length < 4 || my.length < 4) {
+    return none(`only ${found} of ${expected} frame ribs found where the corners put them (corners off by more than ${search.toFixed(1)} mm, or a blurry/low-contrast photo), so every zone is reported uncertain`, found, expected);
+  }
+  const cx = (b.x0 + b.x1) / 2;
+  const cy = (b.y0 + b.y1) / 2;
+  const sc = Math.max(1, (b.x1 - b.x0) / 2);
+  // Fit, drop outliers (> 1 mm off), refit.
+  const robust = (pts: { x: number; y: number; v: number }[]) => {
+    let f = fitBilinear(pts, cx, cy, sc);
+    if (!f) return null;
+    const keep = pts.filter((p) => Math.abs(p.v - f!(p.x, p.y)) <= 1);
+    if (keep.length >= 4 && keep.length < pts.length) f = fitBilinear(keep, cx, cy, sc) ?? f;
+    return f;
+  };
+  const fx = robust(mx);
+  const fy = robust(my);
+  if (!fx || !fy) return none("frame ribs found but the shift could not be fitted", found, expected);
+  const res = [...mx.map((p) => Math.abs(p.v - fx(p.x, p.y))), ...my.map((p) => Math.abs(p.v - fy(p.x, p.y)))].sort((p, q) => p - q);
+  const residualMm = res[Math.min(res.length - 1, Math.floor(res.length * 0.9))];
+  let maxShiftMm = 0;
+  for (const p of layout.patches) {
+    const c = { x: (p.cell.x0 + p.cell.x1) / 2, y: (p.cell.y0 + p.cell.y1) / 2 };
+    maxShiftMm = Math.max(maxShiftMm, Math.hypot(fx(c.x, c.y), fy(c.x, c.y)));
+  }
+  const info: LatticeRegistration = { found, expected, maxShiftMm: round3(maxShiftMm), residualMm: round3(residualMm), applied: true, note: null };
+  if (residualMm > 1) info.note = `frame ribs deviate up to ${residualMm.toFixed(1)} mm from a smooth fit (lens distortion or a warped sheet?): check the annotated image`;
+  return { field: (x, y) => ({ dx: fx(x, y), dy: fy(x, y) }), info };
+}
+
 /** Per-patch features on the rectified sheet; background estimates only use patch pixels. */
-export function patchScores(rect: RgbaImage, layout: LadderLayout): PatchScore[] {
+export function patchScores(rect: RgbaImage, layout: LadderLayout, shift: ShiftField | null = null): PatchScore[] {
   const S = rect.width;
   const N = S * S;
   const L = luma(rect);
@@ -213,8 +381,14 @@ export function patchScores(rect: RgbaImage, layout: LadderLayout): PatchScore[]
   // Only the part of each patch clear of the frame's band and ribs is read,
   // FRAME_WINDOW_MARGIN mm (at most 30% of each side) away from the ribs so a
   // 1-2 mm misregistration of the corners does not reach the darker two-layer
-  // lattice; without a frame, the central 70%.
-  const windows = layout.patches.map((s) => (layout.frame ? frameWindow(layout, s.clear, S) : rectPx(layout, s.clear, S, 0.15, 0.15)));
+  // lattice (and the lattice registration moves the windows to where the ribs
+  // really are); without a frame, the central 70%.
+  const moved = (r: Rect): Rect => {
+    if (!shift) return r;
+    const d = shift((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2);
+    return { x0: r.x0 + d.dx, x1: r.x1 + d.dx, y0: r.y0 + d.dy, y1: r.y1 + d.dy };
+  };
+  const windows = layout.patches.map((s) => (layout.frame ? frameWindow(layout, moved(s.clear), S) : rectPx(layout, s.clear, S, 0.15, 0.15)));
   for (const wdw of windows) for (let y = wdw.y0; y < wdw.y1; y++) mask.fill(1, y * S + wdw.x0, y * S + wdw.x1);
   const pxPerMm = (S - 1) / (layout.sheet.x1 - layout.sheet.x0);
   const masked = (r: number) => {
@@ -688,7 +862,8 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
   }
 
   const rect = rectify(image, corners, LADDER_ANALYSIS_SIZE);
-  const scores = patchScores(rect, layout);
+  const reg = registerLattice(rect, layout);
+  const scores = patchScores(rect, layout, reg.field);
   const { offsets } = layout.params;
   const offsetStep = (offsets[offsets.length - 1] - offsets[0]) / (offsets.length - 1);
   const gMax = maxZoneGradient(layout);
@@ -703,7 +878,9 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
         score: scores[i].score,
       };
     });
-    const fit = fitZone(samples, offsetStep, gMax);
+    const fit0 = fitZone(samples, offsetStep, gMax);
+    // With the frame, scores from windows that may sit on the ribs are not trusted.
+    const fit = layout.frame && !reg.info.applied ? { ...fit0, status: "uncertain" as const, confidence: 0 } : fit0;
     return {
       zx: zone.zx,
       zy: zone.zy,
@@ -736,16 +913,35 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
     const way = (z: ZoneResult) => z.direction ?? z.edge;
     const lower = [...out, ...edges].filter((z) => way(z) === "lower").length;
     const raise = out.length + edges.length - lower;
+    const h = layout.params.layerHeight;
+    const frameCeil = round3(h - FRAME_LAYER2_CLEARANCE);
+    const wider = widerOffsets(offsets, lower > 0, raise > 0, h, !!layout.frame);
+    const lo = offsets[0];
+    const hi = offsets[offsets.length - 1];
+    // Wider in a needed direction by at least half a step?
+    const half = offsetStep / 2 - 1e-9;
+    const gainsLow = lower > 0 && wider[0] < lo - half;
+    const gainsHigh = raise > 0 && wider[wider.length - 1] > hi + half;
+    const limits: string[] = [];
+    if (raise > 0 && !gainsHigh && layout.frame) {
+      limits.push(`it cannot go higher with the binding frame (highest offset <= layer height - ${FRAME_LAYER2_CLEARANCE} = ${frameCeil} mm): to test higher, generate with frame: false or slice with a thicker layer`);
+    }
+    if (lower > 0 && !gainsLow) {
+      limits.push(`it cannot go lower: layer height + lowest offset must stay >= ${LADDER_MIN_CLEARANCE} mm; to test lower, slice with a thicker first layer`);
+    }
     suggestion =
-      `${out.length} zone(s) out of range and ${edges.length} at the ladder's end (${lower} need lowering toward/beyond ${offsets[0]}, ` +
-      `${raise} raising toward/beyond ${offsets[offsets.length - 1]}). Apply this correction (it moves those zones by at most the ladder's limit), ` +
-      `then print a wider ladder, e.g. offsets ${JSON.stringify(widerOffsets(offsets, lower > 0, raise > 0, layout.params.layerHeight, !!layout.frame))}` +
-      (raise > 0 && layout.frame
-        ? ` (with the binding frame the highest offset is limited to layer height - ${FRAME_LAYER2_CLEARANCE} = ${round3(layout.params.layerHeight - FRAME_LAYER2_CLEARANCE)} mm; to test higher, generate with frame: false or a thicker layer)`
+      `${out.length} zone(s) out of range and ${edges.length} at the ladder's end (${lower} need lowering toward/beyond ${lo}, ` +
+      `${raise} raising toward/beyond ${hi}). Apply this correction (it moves those zones by at most the ladder's limit)` +
+      (gainsLow || gainsHigh
+        ? `, then print a wider ladder, e.g. offsets ${JSON.stringify(wider)}` +
+          (!layout.frame && wider[wider.length - 1] > frameCeil + 1e-9 ? ` with frame: false again (with the frame the highest offset is limited to ${frameCeil} mm)` : "")
         : "") +
-      (lower > 0 && offsets[0] <= round3(LADDER_MIN_CLEARANCE - layout.params.layerHeight)
-        ? ` (this ladder already starts at the bed-clearance floor, so it cannot go lower: to test lower, slice with a thicker first layer so that layer height + lowest offset >= ${LADDER_MIN_CLEARANCE} mm).`
-        : lower > 0 ? ` (offsets below ${round3(LADDER_MIN_CLEARANCE - layout.params.layerHeight)} need a thicker first layer: layer height + lowest offset >= ${LADDER_MIN_CLEARANCE} mm).` : ".");
+      (limits.length ? `; this ladder ${limits.join("; and ")}.` : ".");
+  }
+  if (layout.frame && (!reg.info.applied || reg.info.note)) {
+    suggestion =
+      (suggestion ? suggestion + " " : "") +
+      `Lattice registration: ${reg.info.note}. If the zone results look implausible, pass the sheet's corners manually (corners) or rephotograph flatter and sharper.`;
   }
   const unread = zones.filter((z) => z.status === "uncertain").length;
   if (unread) {
@@ -762,6 +958,7 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
     corners,
     cornersSource,
     orientation,
+    registration: layout.frame ? reg.info : null,
     mmPerUnit,
     summary: {
       zones: zones.length,

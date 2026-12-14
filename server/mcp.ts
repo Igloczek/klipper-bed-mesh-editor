@@ -155,7 +155,7 @@ export function createMcpServer(
         bed_y: z.number().positive().describe("Bed size Y in mm."),
         zones_x: z.number().int().min(2).max(12).optional().describe("Default: fitted to the bed (~60 mm zones; 4 on a 245 mm bed, 5×3 on 300×200)."),
         zones_y: z.number().int().min(2).max(12).optional().describe("Default: fitted to the bed, like zones_x."),
-        offsets: z.array(z.number()).min(2).max(9).optional().describe(`Z offsets in mm. Default ${JSON.stringify(DEFAULT_LADDER.offsets)}.`),
+        offsets: z.array(z.number()).min(2).max(9).optional().describe(`Z offsets in mm. Default ${JSON.stringify(DEFAULT_LADDER.offsets)}. With the frame (default) the highest offset must be <= layer_height - 0.1 (+0.10 at 0.2 mm), so its second layer clears every patch; use frame: false for higher offsets.`),
         layer_height: z.number().positive().optional().describe(`Strip thickness = first layer height, mm. Default ${DEFAULT_LADDER.layerHeight}.`),
         patch_size: z.number().min(0).optional().describe("Patch side, mm. Default 0 = as large as fits (11.85 mm on a 245 mm bed with 4×4 zones of 5×5 and the frame; 12.2 mm without)."),
         gap: z.number().min(0).max(3).optional().describe(`Gap between zones, mm. Default ${DEFAULT_LADDER.gap}: zones touch, so the ladder is one solid sheet (recommended; separate pieces must be reassembled exactly for the photo). Must be 0 with the frame.`),
@@ -308,6 +308,11 @@ export function createMcpServer(
           `Corrected mesh [bed_mesh ${d.meshName}] — ${s.ok}/${s.zones} zones OK, ${s.outOfRange} out of range, ${s.uncertain} uncertain.`,
           `Max raise +${s.maxRaise.toFixed(3)} mm, max lower ${s.maxLower.toFixed(3)} mm (clamp ±${d.options.maxDelta}).`,
           `Corners (${d.cornersSource}): ${JSON.stringify(d.corners)}; fiducial score ${d.orientation.score}, margin ${d.orientation.margin}${d.orientation.agreesWithCorners ? "" : " — WARNING: the fiducial suggests these corners are rotated/mirrored"}.`,
+          d.registration
+            ? d.registration.applied
+              ? `Frame lattice: ${d.registration.found}/${d.registration.expected} ribs found; scoring windows re-registered (corners were off by up to ${d.registration.maxShiftMm} mm, fit residual ${d.registration.residualMm} mm).`
+              : `WARNING: frame lattice not found (${d.registration.note}).`
+            : "",
           d.orientation.margin < 0.05 ? "WARNING: orientation is ambiguous (fiducial not clearly visible); check the annotated image or pass corners." : "",
           d.suggestion ? `Suggestion: ${d.suggestion}` : "",
           d.mmPerUnit ? `Measured mm per uniform-sheet badness unit: ${d.mmPerUnit}${d.session ? " (stored in the session for correct_mesh)" : ""}.` : "",

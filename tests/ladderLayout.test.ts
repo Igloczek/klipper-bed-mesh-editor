@@ -157,6 +157,16 @@ describe("ladder layout with the binding frame (default)", () => {
   const l = generateLayout({ bedX: 245, bedY: 245 });
   const f = l.frame!;
   const { strip, rib, band } = l.params;
+  it("default zone counts always fit, with and without the frame (small beds get fewer zones)", () => {
+    for (const frame of [true, false]) {
+      for (const [x, y] of [[100, 100], [120, 120], [150, 150], [180, 180], [200, 200], [220, 220], [245, 245], [300, 180], [350, 350], [500, 500]]) {
+        const z = defaultZones(x, y, { frame });
+        expect(() => generateLayout({ bedX: x, bedY: y, frame, ...z })).not.toThrow();
+      }
+    }
+    expect(defaultZones(245, 245)).toEqual({ zonesX: 4, zonesY: 4 });
+    expect(defaultZones(180, 180)).toEqual({ zonesX: 3, zonesY: 3 });
+  });
   it("refuses offsets the frame's second layer would not clear, and patches too small for the ribs", () => {
     // Layer 2 at 2 × 0.2 = 0.4 must stay 0.1 above the highest patch top (0.2 + offset).
     expect(() => generateLayout({ bedX: 245, bedY: 245, offsets: [-0.1, 0, 0.12] })).toThrow(/highest offset/);
@@ -239,7 +249,14 @@ describe("ladder 3MF", () => {
   const zip = ladder3mf(l);
   const files = unzipStore(zip);
   it("is a 3MF package with one named, placed object per patch, plus the frame", () => {
-    expect([...files.keys()]).toEqual(["[Content_Types].xml", "_rels/.rels", "3D/3dmodel.model", "Metadata/ladder_layout.json"]);
+    expect([...files.keys()]).toEqual(["[Content_Types].xml", "_rels/.rels", "3D/3dmodel.model", "Metadata/ladder_layout.json", "Metadata/model_settings.config"]);
+    // Per-object elephant-foot compensation 0 (Orca reads it on import; checked on a real slice: patch beads touch instead of
+    // leaving a 2 × 0.15 mm groove), for every patch and the frame, matched to the model's object ids and names.
+    const cfg = new TextDecoder().decode(files.get("Metadata/model_settings.config"));
+    const objs = [...cfg.matchAll(/<object id="(\d+)"><metadata key="name" value="([^"]+)"\/><metadata key="elefant_foot_compensation" value="0"\/><\/object>/g)];
+    expect(objs.length).toBe(l.patches.length + (l.frame ? 1 : 0));
+    const model = new TextDecoder().decode(files.get("3D/3dmodel.model"));
+    for (const [, id, name] of objs) expect(model).toContain(`<object id="${id}" name="${name}" type="model">`);
     const xml = new TextDecoder().decode(files.get("3D/3dmodel.model"));
     const names = [...xml.matchAll(/<object id="\d+" name="([^"]+)"/g)].map((m) => m[1]);
     expect(names).toEqual([...l.patches.map((s) => s.name), "L_frame"]);

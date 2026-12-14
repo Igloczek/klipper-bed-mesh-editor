@@ -217,13 +217,36 @@ export function ladderModelXml(layout: LadderLayout): string {
   ].join("\n");
 }
 
+/**
+ * Per-object settings Orca/Bambu read from `Metadata/model_settings.config`
+ * (they live in the project, never in a saved profile). Elephant-foot
+ * compensation shrinks every object's first layer by its value on each side:
+ * with touching objects that opens a 2 × value gap between all patches (and
+ * the frame's strips), which the real v1.1 print showed as grooves. 0 keeps
+ * the patches and strips touching.
+ */
+export const LADDER_OBJECT_SETTINGS: Record<string, string> = { elefant_foot_compensation: "0" };
+
+export function ladderModelSettingsXml(layout: LadderLayout): string {
+  const names = [...layout.patches.map((p) => p.name), ...(layout.frame ? [layout.frame.name] : [])];
+  const meta = Object.entries(LADDER_OBJECT_SETTINGS)
+    .map(([k, v]) => `<metadata key="${k}" value="${xmlEsc(v)}"/>`)
+    .join("");
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    "<config>",
+    ...names.map((n, i) => `<object id="${i + 1}"><metadata key="name" value="${xmlEsc(n)}"/>${meta}</object>`),
+    "</config>",
+  ].join("\n");
+}
+
 export function ladder3mf(layout: LadderLayout): Uint8Array {
   const enc = new TextEncoder();
   const contentTypes =
     '<?xml version="1.0" encoding="UTF-8"?>\n<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
     '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
     '<Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>' +
-    '<Default Extension="json" ContentType="application/json"/></Types>';
+    '<Default Extension="json" ContentType="application/json"/><Default Extension="config" ContentType="text/xml"/></Types>';
   const rels =
     '<?xml version="1.0" encoding="UTF-8"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
     '<Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>';
@@ -232,5 +255,6 @@ export function ladder3mf(layout: LadderLayout): Uint8Array {
     { name: "_rels/.rels", data: enc.encode(rels) },
     { name: "3D/3dmodel.model", data: enc.encode(ladderModelXml(layout)) },
     { name: "Metadata/ladder_layout.json", data: enc.encode(JSON.stringify(layout)) },
+    { name: "Metadata/model_settings.config", data: enc.encode(ladderModelSettingsXml(layout)) },
   ]);
 }

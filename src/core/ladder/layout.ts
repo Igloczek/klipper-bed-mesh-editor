@@ -268,7 +268,7 @@ export function generateLayout(input: Partial<LadderParams> & Pick<LadderParams,
   }
   if (patch < MIN_PATCH) throw new Error(`Patches would be ${patch.toFixed(2)} mm; use fewer zones/offsets (min ${MIN_PATCH} mm)`);
   if (params.frame && patch - params.rib < MIN_FRAME_CLEAR - 1e-9) {
-    throw new Error(`Patches of ${patch} mm leave only ${r3(patch - params.rib)} mm clear of ${params.rib} mm ribs (min ${MIN_FRAME_CLEAR} mm); use fewer zones/offsets or narrower ribs`);
+    throw new Error(`Patches of ${patch} mm leave only ${r3(patch - params.rib)} mm clear of ${params.rib} mm ribs (min ${MIN_FRAME_CLEAR} mm); use fewer zones/offsets, narrower ribs, or frame: false`);
   }
   const zoneSize = patch * n;
   // One block of zones, `gap` apart (0 by default: the ladder is one solid
@@ -372,9 +372,23 @@ function frameGeometry(params: LadderParams, block: Rect, sheet: Rect, patches: 
  * Zone counts that suit the bed's shape (~60 mm zones, 2..12 per axis), so a
  * non-square bed is covered instead of leaving wide margins.
  */
-export function defaultZones(bedX: number, bedY: number): { zonesX: number; zonesY: number } {
+export function defaultZones(bedX: number, bedY: number, params: Partial<LadderParams> = {}): { zonesX: number; zonesY: number } {
   const z = (v: number) => Math.max(2, Math.min(12, Math.round(v / 61)));
-  return { zonesX: z(bedX), zonesY: z(bedY) };
+  let zonesX = z(bedX);
+  let zonesY = z(bedY);
+  // About 60 mm per zone, but fewer zones when the patches would not fit
+  // (e.g. a 180 mm bed with the frame: 3×3 zones leave too little clear interior).
+  for (;;) {
+    try {
+      generateLayout({ ...params, bedX, bedY, zonesX, zonesY });
+      return { zonesX, zonesY };
+    } catch {
+      if (zonesX <= 2 && zonesY <= 2) return { zonesX: 2, zonesY: 2 };
+      // Drop a zone on the axis with the smaller zones.
+      if (zonesY <= 2 || (zonesX > 2 && bedX / zonesX <= bedY / zonesY)) zonesX--;
+      else zonesY--;
+    }
+  }
 }
 
 /** Check that an untrusted JSON value is a ladder layout we generated (shape + self-consistency). */

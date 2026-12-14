@@ -420,6 +420,13 @@ export function prepareLadderGcode(gcode: string, layout: LadderLayout): Prepare
   };
 
   const labelStarts = new Set(segments.map((sg) => sg.start));
+  /** An object label (any format) started between the last extrusion and line i (inclusive). */
+  const labelSinceExtrusion = new Uint8Array(lines.length);
+  for (let i = 0, since = 0; i < lines.length; i++) {
+    if (labelStarts.has(i)) since = 1;
+    if (kinds[i] === "extrude") since = 0;
+    labelSinceExtrusion[i] = since;
+  }
   /**
    * The nozzle at line i, at adjustment `at`, is at least max(lift, 0.1 mm)
    * above every patch printed so far and not below anything else printed
@@ -453,8 +460,11 @@ export function prepareLadderGcode(gcode: string, layout: LadderLayout): Prepare
       if (firstFree < 0) firstFree = i;
     }
     const samePatch = prev.seg >= 0 && prev.seg === c.seg;
+    // No skip when an object's label starts among these travels: if that object
+    // is excluded at runtime, Klipper drops its moves (hop included) and runs
+    // the next kept move as one straight line from the last printed point.
     let travelsClear = firstFree >= 0;
-    for (let i = firstFree; travelsClear && i >= 0 && i <= lastTravel; i++) if (kinds[i] === "travel" && !clearsAll(i, cur)) travelsClear = false;
+    for (let i = firstFree; travelsClear && i >= 0 && i <= lastTravel; i++) if (kinds[i] === "travel" && (labelSinceExtrusion[i] || !clearsAll(i, cur))) travelsClear = false;
     if (firstFree >= 0 && !samePatch && patchSeen && !endDone && !travelsClear) {
       // Lift before the next object's start label if there is one before the
       // travel: if that object is excluded at runtime, Klipper drops the moves
@@ -574,7 +584,8 @@ function clearMarginUm(liftUm: number) {
 /** A G0-G3 move with an X or Y word: it travels sideways (a Z change on it is a slant, not a vertical hop). */
 function movesXY(line: string) {
   const code = line.split(";", 1)[0];
-  return /^\s*G0*[0-3](?![0-9])/i.test(code) && /[XY]\s*[-+.\d]/i.test(code.replace(/^\s*G0*[0-3]/i, ""));
+  // X/Y, or an arc's centre/radius (I/J/R): a spiral lift `G2 Z.6 I1.2 J0` circles sideways.
+  return /^\s*G0*[0-3](?![0-9])/i.test(code) && /[XYIJR]\s*[-+.\d]/i.test(code.replace(/^\s*G0*[0-3]/i, ""));
 }
 
 export function checkSimulation(gcode: string, layout: LadderLayout, format: LabelFormat, liftUm: number) {
@@ -597,6 +608,8 @@ export function checkSimulation(gcode: string, layout: LadderLayout, format: Lab
   /** Highest physical top printed so far, µm: patches (Z + offset) and everything else (Z). */
   let patchTopUm = -Infinity;
   let otherTopUm = -Infinity;
+  /** An object label started since the last extrusion: travels there never skip the lift (exclude_object). */
+  let labelSinceExtrusion = false;
   /** Lowest nominal Z of the current line's move (see `zNom` in the planner). */
   let zLow: number | null = null;
   const clears = () => zLow !== null && um(zLow) + cur >= patchTopUm + clearMarginUm(liftUm) && um(zLow) + cur >= otherTopUm;
@@ -627,6 +640,7 @@ export function checkSimulation(gcode: string, layout: LadderLayout, format: Lab
     if (start) {
       const key = normalizeLabel(start[1] ?? start[2] ?? start[3]);
       const v = byName.get(key);
+      labelSinceExtrusion = true;
       if (key === frameKey) inside = null; // the frame prints at 0, like any non-patch extrusion
       else if (v === undefined) fail("unknown object", l);
       else inside = { value: v, occ: ++occ };
@@ -646,6 +660,7 @@ export function checkSimulation(gcode: string, layout: LadderLayout, format: Lab
       if (cls.zSet && (cls.z === null || um(cls.z) < (topUm ?? um(layout.params.layerHeight) + liftUm))) fail("Z move below the ladder's top after the final reset", l);
       continue;
     }
+    if (kind === "extrude") labelSinceExtrusion = false;
     if (kind === "extrude" && cls.z !== null) {
       if (inside) patchTopUm = Math.max(patchTopUm, um(cls.z) + inside.value);
       else otherTopUm = Math.max(otherTopUm, um(cls.z));
@@ -678,7 +693,7 @@ export function checkSimulation(gcode: string, layout: LadderLayout, format: Lab
       const inPatch = inside !== null && last.occ === inside.occ;
       if (inPatch) {
         if (cur !== inside!.value && cur !== liftUm) fail(`travel inside a patch at ${fmtUm(cur)} mm`, l);
-      } else if (patchSeen && cur !== liftUm && !clears()) fail(`travel between patches at ${fmtUm(cur)} mm instead of the lift ${fmtUm(liftUm)} mm (and below what was printed)`, l);
+      } else if (patchSeen && cur !== liftUm && (labelSinceExtrusion || !clears())) fail(`travel between patches at ${fmtUm(cur)} mm instead of the lift ${fmtUm(liftUm)} mm (and below what was printed)`, l);
     }
   }
   if (cur !== 0) throw new Error(`Cumulative Z_ADJUST does not return to 0 (ends at ${fmtUm(cur)} mm)`);

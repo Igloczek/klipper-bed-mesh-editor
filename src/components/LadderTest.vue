@@ -45,23 +45,24 @@ const busy = ref<"" | "generate" | "prepare" | "analyze">("");
 // 1. generate
 const bedX = ref(245);
 const bedY = ref(245);
+// Binding frame: outer band + a lattice on layer 2 at offset 0 so the ladder peels in one piece.
+const frame = ref(true);
 const zonesX = ref(defaultZones(245, 245).zonesX);
 const zonesY = ref(defaultZones(245, 245).zonesY);
-// Zone count follows the bed size (about 60 mm per zone) whenever the bed size is changed; it can be edited afterwards.
+// Zone count follows the bed size (about 60 mm per zone, fewer if the patches would not fit) whenever the bed size
+// or the frame toggle changes; it can be edited afterwards.
 let syncing = false;
 watch(
-  [bedX, bedY],
-  ([x, y]) => {
+  [bedX, bedY, frame],
+  ([x, y, f]) => {
     if (syncing || !Number.isFinite(x) || !Number.isFinite(y)) return;
-    const d = defaultZones(x, y);
+    const d = defaultZones(x, y, { frame: f });
     zonesX.value = d.zonesX;
     zonesY.value = d.zonesY;
   },
   { flush: "sync" },
 );
 const offsetsText = ref("-0.08, -0.04, 0, 0.04, 0.08");
-// Binding frame: outer band + a lattice on layer 2 at offset 0 so the ladder peels in one piece.
-const frame = ref(true);
 function storedLayout(): LadderLayoutJson | null {
   try {
     const v = JSON.parse(readStore(LAYOUT_KEY) ?? "null");
