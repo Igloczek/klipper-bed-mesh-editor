@@ -160,7 +160,7 @@ export function createMcpServer(
         patch_size: z.number().min(0).optional().describe("Patch side, mm. Default 0 = as large as fits (11.85 mm on a 245 mm bed with 4×4 zones of 5×5 and the frame; 12.2 mm without)."),
         gap: z.number().min(0).max(3).optional().describe(`Gap between zones, mm. Default ${DEFAULT_LADDER.gap}: zones touch, so the ladder is one solid sheet (recommended; separate pieces must be reassembled exactly for the photo). Must be 0 with the frame.`),
         frame: z.boolean().optional().describe("Binding frame (L_frame: band + seam strips + layer-2 ribs at offset 0). Default true; false = v1.1 sheet of touching patches only."),
-        band: z.number().min(3).max(20).optional().describe(`Frame: outer band width, mm (min 3). Default ${DEFAULT_LADDER.band}.`),
+        band: z.number().min(3).max(20).optional().describe(`Frame: outer band width, mm (min max(3, rib/2 + 1.5)). Default ${DEFAULT_LADDER.band}.`),
         strip: z.number().min(0.4).max(5).optional().describe(`Frame: layer-1 strip width on every seam, mm. Default ${DEFAULT_LADDER.strip}.`),
         rib: z.number().min(0.8).max(6).optional().describe(`Frame: layer-2 rib width centred on every seam, mm (at least strip + 0.4). Default ${DEFAULT_LADDER.rib}.`),
         margin: z.number().min(0).optional().describe(`Distance from the bed edge, mm. Default ${DEFAULT_LADDER.margin}.`),

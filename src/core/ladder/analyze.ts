@@ -212,7 +212,7 @@ export function locateLadder(img: RgbaImage, layout: LadderLayout) {
 
 /** Search range (mm) for a rib around its expected position (less on small cells: never reach the next rib). */
 export const LATTICE_SEARCH = 4.5;
-/** A rib must be this much darker (relative) than the median of its profile. */
+/** A rib must be this much darker (relative) than the 75th percentile of its profile. */
 const LATTICE_MIN_CONTRAST = 0.1;
 /** Share of each axis's seams where a rib must be found. */
 const LATTICE_MIN_FOUND = 0.85;
@@ -272,8 +272,8 @@ function fitBilinear(pts: { x: number; y: number; v: number }[], cx: number, cy:
 /**
  * Find the frame's ribs on the rectified sheet: the two-layer lattice is the
  * darkest line near every seam of a backlit photo. Each seam is measured per
- * patch row/column (the darkest column/row of the mean profile within
- * ±LATTICE_SEARCH mm), then a bilinear shift field is fitted, which absorbs
+ * patch row/column (the centre of the dark run around the darkest point of
+ * the mean profile, within ±min(LATTICE_SEARCH, patch/2 − rib/2 − 0.3) mm), then a bilinear shift field is fitted, which absorbs
  * corner misregistration and mild perspective/lens error. Without a frame,
  * or when too few ribs are found, nothing is applied.
  */
@@ -392,7 +392,8 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
   // edge (band) must be darker than just inside (the first patches).
   const band = layout.params.band;
   const outerA = band - 0.3;
-  const outerB = Math.min(1.2, band / 2);
+  // From past half a rib: on a whole-cell error a seam's rib sits right outside the supposed edge.
+  const outerB = Math.max(Math.min(1.2, band / 2), (layout.params.rib ?? 0) / 2 + 0.3);
   if (outerA > outerB + 0.2) {
     let good = 0;
     let tested = 0;
@@ -906,6 +907,10 @@ export interface LadderAnalyzeInput {
 }
 
 /** Largest in-zone gradient the fit considers, mm/mm: 3/4 of the ladder's span across one zone, at most 0.004. */
+/** Manual corners: the fiducial must score at least this, and beat every other orientation by this much. */
+const MANUAL_FIDUCIAL_MIN_SCORE = 0.15;
+const MANUAL_FIDUCIAL_MIN_MARGIN = 0.1;
+
 export function maxZoneGradient(layout: LadderLayout) {
   const o = layout.params.offsets;
   const zoneSize = layout.patch * o.length;
@@ -940,7 +945,9 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
     const scores = orientationScores(rect, layout, reg.field);
     const best = scores.indexOf(Math.max(...scores));
     const sorted = [...scores].sort((a, b) => b - a);
-    orientation = { score: round3(scores[0]), margin: round3(scores[0] - sorted[1]), agreesWithCorners: best === 0 };
+    const margin = scores[0] - sorted[1];
+    // Identity must clearly win: a fiducial that is not where the corners put it scores near 0 everywhere.
+    orientation = { score: round3(scores[0]), margin: round3(margin), agreesWithCorners: best === 0 && scores[0] >= MANUAL_FIDUCIAL_MIN_SCORE && margin >= MANUAL_FIDUCIAL_MIN_MARGIN };
   }
   const orientationRefused = cornersSource === "manual" && !orientation.agreesWithCorners;
   const scores = patchScores(rect, layout, reg.field);
@@ -961,7 +968,10 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
     const fit0 = fitZone(samples, offsetStep, gMax);
     // With the frame, scores from windows that may sit on the ribs are not trusted; nor any score
     // when manual corners disagree with the fiducial (rotated/mirrored: the lattice is symmetric).
-    const fit = (layout.frame && !reg.info.applied) || orientationRefused ? { ...fit0, status: "uncertain" as const, confidence: 0 } : fit0;
+    const fit =
+      (layout.frame && !reg.info.applied) || orientationRefused
+        ? { ...fit0, status: "uncertain" as const, confidence: 0, edge: undefined, direction: undefined }
+        : fit0;
     return {
       zx: zone.zx,
       zy: zone.zy,
@@ -1022,7 +1032,7 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
   if (orientationRefused) {
     suggestion =
       (suggestion ? suggestion + " " : "") +
-      "The fiducial (the notch in the front-left zone) says the given corners are rotated or mirrored, so every zone is reported uncertain: check which corner is which (front-left = the bed's front-left), or omit corners to detect them.";
+      "The fiducial (the notch in the front-left zone) is not where the given corners put it (they look rotated, mirrored or shifted), so every zone is reported uncertain: check which corner is which (front-left = the bed's front-left), or omit corners to detect them.";
   }
   if (layout.frame && (!reg.info.applied || reg.info.note)) {
     suggestion =

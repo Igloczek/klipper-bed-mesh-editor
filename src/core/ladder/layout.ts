@@ -218,10 +218,12 @@ export function validateParams(p: LadderParams): LadderParams {
   num("gap", 0, 3);
   num("margin", 0, 50);
   if (typeof p.frame !== "boolean") throw new Error(`frame must be true or false (got ${p.frame})`);
-  // At least 3 mm: the analysis anchors the (periodic) lattice on the band, which must be wider than a rib.
   num("band", 3, 20);
   num("strip", 0.4, 5);
   num("rib", 0.8, 6);
+  // The analysis anchors the (periodic) lattice on the band: it samples the band from rib/2 + 0.3 mm
+  // outside the block edge (past a rib that would sit there on a whole-cell error) to band − 0.3 mm.
+  if (p.frame && p.band < p.rib / 2 + 1.5) throw new Error(`band must be at least rib/2 + 1.5 mm (${(p.rib / 2 + 1.5).toFixed(2)} mm with rib ${p.rib} mm)`);
   if (p.frame) {
     if (p.gap !== 0) throw new Error("gap must be 0 with the binding frame (the frame strips are the only space between zones)");
     if (p.rib < p.strip + 0.4) throw new Error(`rib (${p.rib} mm) must be at least 0.4 mm wider than strip (${p.strip} mm), so it lies on the patches' edges`);

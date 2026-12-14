@@ -267,7 +267,7 @@ describe("analyze_ladder on a synthetic backlit photo", () => {
       expect(r.orientation.agreesWithCorners).toBe(false);
       expect(r.summary.uncertain).toBe(r.zones.length);
       expect(r.deltas.flat().every((v) => v === 0)).toBe(true);
-      expect(r.suggestion).toMatch(/rotated or mirrored/);
+      expect(r.suggestion).toMatch(/rotated, mirrored or shifted/);
     }
     // The right corners still agree.
     expect(analyzeLadder({ image: img, layout, mesh, corners: c, annotate: false }).orientation.agreesWithCorners).toBe(true);
@@ -289,13 +289,35 @@ describe("analyze_ladder on a synthetic backlit photo", () => {
   });
 
   it("wide custom ribs still register a 2 mm misregistration", () => {
-    const wide = generateLayout({ bedX: 245, bedY: 245, strip: 3, rib: 4.5 });
+    const wide = generateLayout({ bedX: 245, bedY: 245, strip: 3, rib: 4.5, band: 3.75 });
     const img = renderLadderPhoto(wide, field);
     const d = 2 * (1250 / (wide.sheet.x1 - wide.sheet.x0));
     const corners = { frontLeft: { x: 260 + d, y: 1400 }, frontRight: { x: 1560, y: 1380 }, backRight: { x: 1500, y: 110 + d }, backLeft: { x: 300 + d, y: 90 + d } };
     const r = analyzeLadder({ image: img, layout: wide, mesh, corners, annotate: false });
     expect(r.registration?.applied).toBe(true);
     expect(r.summary.uncertain).toBe(0);
+  });
+
+  it("wide ribs at the narrowest band they allow: a whole-cell corner error is refused, no edge advice", () => {
+    expect(() => generateLayout({ bedX: 245, bedY: 245, zonesX: 3, zonesY: 3, strip: 3, rib: 5.4, band: 3 })).toThrow(/band must be at least rib\/2/);
+    const wide = generateLayout({ bedX: 245, bedY: 245, zonesX: 3, zonesY: 3, strip: 3, rib: 5.4, band: 4.2 });
+    const img = renderLadderPhoto(wide, field);
+    const ppm = 1250 / (wide.sheet.x1 - wide.sheet.x0);
+    for (const [mx, my] of [[0, -wide.patch], [0, wide.patch], [wide.patch, 0], [-wide.patch, 0]]) {
+      const dx = mx * ppm;
+      const dy = my * ppm;
+      const corners = { frontLeft: { x: 260 + dx, y: 1400 + dy }, frontRight: { x: 1560 + dx, y: 1380 + dy }, backRight: { x: 1500 + dx, y: 110 + dy }, backLeft: { x: 300 + dx, y: 90 + dy } };
+      const r = analyzeLadder({ image: img, layout: wide, mesh, corners, annotate: false });
+      expect(r.summary.uncertain).toBe(r.zones.length);
+      expect(r.deltas.flat().every((v) => v === 0)).toBe(true);
+      expect(r.zones.every((z) => z.edge === undefined && z.direction === undefined)).toBe(true);
+      expect(r.suggestion ?? "").not.toMatch(/Apply this correction/);
+    }
+    // The right corners still register and agree.
+    const ok = analyzeLadder({ image: img, layout: wide, mesh, corners: { frontLeft: { x: 260, y: 1400 }, frontRight: { x: 1560, y: 1380 }, backRight: { x: 1500, y: 110 }, backLeft: { x: 300, y: 90 } }, annotate: false });
+    expect(ok.registration?.applied).toBe(true);
+    expect(ok.orientation.agreesWithCorners).toBe(true);
+    expect(ok.summary.uncertain).toBe(0);
   });
 
   it("without the frame (v1.1 geometry) the field is recovered too", () => {
