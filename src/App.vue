@@ -6,6 +6,7 @@ import MeshInput from "@/components/MeshInput.vue";
 import MeshGrid from "@/components/MeshGrid.vue";
 import ImageOverlay from "@/components/ImageOverlay.vue";
 import StlGeneratorModal from "@/components/StlGeneratorModal.vue";
+import BacklightMode from "@/components/BacklightMode.vue";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -17,7 +18,14 @@ import {
 } from "@/components/ui/card";
 import { Textarea } from "@/components/ui/textarea";
 
-import { Grid3x3, ChevronRight, Copy, Check, Box } from "lucide-vue-next";
+import {
+  Grid3x3,
+  ChevronRight,
+  Copy,
+  Check,
+  Box,
+  Lightbulb,
+} from "lucide-vue-next";
 
 const inputText = ref(`#*# [bed_mesh default]
 #*# version = 1
@@ -44,6 +52,7 @@ const initialMesh = ref<BedMesh | null>(null);
 const parseError = ref<string | null>(null);
 const showOutput = ref(false);
 const showStlGenerator = ref(false);
+const showBacklight = ref(false);
 
 function handleParse() {
   parseError.value = null;
@@ -133,12 +142,26 @@ initTheme();
         <Button
           variant="outline"
           size="sm"
+          @click="showBacklight = true"
+          data-testid="open-backlight"
+          aria-label="Backlight mode"
+          title="Full-screen solid color to photograph a test print against the screen"
+          class="font-medium text-xs h-7 px-2.5 gap-1.5"
+        >
+          <Lightbulb class="h-3.5 w-3.5" />
+          <!-- Icon-only on phones once the parsed-mesh buttons crowd the header -->
+          <span :class="mesh ? 'hidden sm:inline' : ''">Backlight</span>
+        </Button>
+        <Button
+          variant="outline"
+          size="sm"
           @click="showStlGenerator = true"
           data-testid="open-stl-generator-header"
+          aria-label="Test Sheet STL"
           class="font-medium text-xs h-7 px-2.5 gap-1.5"
         >
           <Box class="h-3.5 w-3.5" />
-          <span>Test Sheet STL</span>
+          <span :class="mesh ? 'hidden sm:inline' : ''">Test Sheet STL</span>
         </Button>
         <template v-if="mesh">
           <div class="h-4 w-px bg-border mx-0.5"></div>
@@ -254,5 +277,7 @@ initTheme();
       :mesh="mesh"
       @close="showStlGenerator = false"
     />
+
+    <BacklightMode v-if="showBacklight" @close="showBacklight = false" />
   </div>
 </template>
