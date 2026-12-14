@@ -95,6 +95,7 @@ export class Moonraker {
   }
 
   private async runFixed(lines: readonly string[]) {
+    await this.assertIdle("move the printer");
     await this.json("/printer/gcode/script", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -154,14 +155,22 @@ export class Moonraker {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ source: "config/printer.cfg", dest: `config/${backup}` }),
     });
-    const form = new FormData();
-    form.append("root", "config");
-    form.append("file", new Blob([updated], { type: "text/plain" }), "printer.cfg");
-    await this.req("/server/files/upload", { method: "POST", body: form });
+    try {
+      // Re-check right before each step that could disturb a print started meanwhile.
+      await this.assertIdle("apply a mesh");
+      const form = new FormData();
+      form.append("root", "config");
+      form.append("file", new Blob([updated], { type: "text/plain" }), "printer.cfg");
+      await this.req("/server/files/upload", { method: "POST", body: form });
 
-    await this.json("/printer/firmware_restart", { method: "POST" });
-    await this.waitReady();
-    await this.runFixed(POST_RESTART_GCODE);
+      await this.assertIdle("restart the firmware");
+      await this.json("/printer/firmware_restart", { method: "POST" });
+      await this.waitReady();
+      await this.runFixed(POST_RESTART_GCODE);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      throw new Error(`${msg} (backup of the previous printer.cfg: config/${backup})`);
+    }
 
     const q = await this.json<{ status: any }>("/printer/objects/query?bed_mesh");
     const bm = q.status.bed_mesh ?? {};

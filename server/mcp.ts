@@ -56,8 +56,8 @@ export function createMcpServer(env: Record<string, string | undefined> = proces
         rotation: z.number().optional().describe("0, 90, 180 or 270"),
         flip: z.boolean().optional(),
         session: z.string().optional().describe("History session name, e.g. 'vyper'."),
-        max_delta: z.number().positive().max(0.5).optional().describe("Clamp per iteration, mm (default 0.10)."),
-        mm_per_unit: z.number().positive().max(0.5).optional().describe("mm per badness unit (default 0.02, or calibrated from the session)."),
+        max_delta: z.number().positive().max(0.1).optional().describe("Clamp per iteration, mm (default and maximum 0.10)."),
+        mm_per_unit: z.number().positive().max(0.2).optional().describe("mm per badness unit (default 0.02, or calibrated from the session)."),
       },
     },
     async (args) => {

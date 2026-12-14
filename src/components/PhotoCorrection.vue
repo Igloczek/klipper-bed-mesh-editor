@@ -124,8 +124,11 @@ watch(meshText, () => {
   result.value = null;
 });
 
+let correctSeq = 0;
 async function runCorrect() {
   if (!photo.value || !parsedMesh.value) return;
+  const seq = ++correctSeq;
+  const sent = { photo: photo.value, mesh: meshText.value };
   busy.value = "correct";
   error.value = null;
   try {
@@ -138,12 +141,14 @@ async function runCorrect() {
       corners: corners.value,
       session: session.value.trim(),
     });
+    // Drop the answer if the photo or mesh changed while it was computed.
+    if (seq !== correctSeq || sent.photo !== photo.value || sent.mesh !== meshText.value) return;
     result.value = r;
     deltas.value = r.deltas.map((row) => row.slice());
   } catch (e) {
-    error.value = e instanceof Error ? e.message : String(e);
+    if (seq === correctSeq) error.value = e instanceof Error ? e.message : String(e);
   } finally {
-    busy.value = "";
+    if (seq === correctSeq) busy.value = "";
   }
 }
 

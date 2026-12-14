@@ -93,6 +93,21 @@ describe("apply_mesh guard rails (mocked)", () => {
     expect(mock.state.copies).toEqual([]);
   });
 
+  it("re-checks idle before upload/restart and names the backup on failure", async () => {
+    mock = startMockMoonraker(fakePrinterCfg(block), new Uint8Array([1]));
+    // A print is started from another UI right after the backup copy.
+    const racing: typeof fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const res = await fetch(input, init);
+      if (String(input).includes("/server/files/copy")) mock.state.printState = "printing";
+      return res;
+    }, { preconnect: fetch.preconnect });
+    const mr = new Moonraker(mock.url, racing, { pollMs: 10, restartTimeoutMs: 2000 });
+    await expect(mr.applyMesh(newerMesh())).rejects.toThrow(/busy.*backup of the previous printer\.cfg: config\/printer\.cfg\.bak-/);
+    expect(mock.state.uploads).toEqual([]);
+    expect(mock.state.restarts).toBe(0);
+    expect(mock.state.scripts).toEqual([]);
+  });
+
   it("refuses a change larger than ±0.10 mm per point", async () => {
     mock = startMockMoonraker(fakePrinterCfg(block), new Uint8Array([1]));
     const m = parseMeshText(block);
