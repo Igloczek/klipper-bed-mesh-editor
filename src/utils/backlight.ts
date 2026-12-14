@@ -14,7 +14,7 @@ export interface BacklightPreset {
 
 export const DEFAULT_BACKLIGHT_COLOR = "#ffffff";
 export const BACKLIGHT_STORAGE_KEY = "klipper-bed-mesh-editor:backlight-color";
-/** How long the controls stay visible after the last pointer/key activity. */
+/** How long the controls stay visible after the last pointer move/tap (or Tab). */
 export const BACKLIGHT_CONTROLS_HIDE_MS = 2000;
 
 export const BACKLIGHT_PRESETS: readonly BacklightPreset[] = [

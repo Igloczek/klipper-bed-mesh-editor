@@ -29,9 +29,17 @@ let hideTimer: ReturnType<typeof setTimeout> | null = null;
 let enteredFullscreen = false;
 let closing = false;
 let wakeLock: WakeLockSentinel | null = null;
+let wakeLockPending = false;
 let previousHtmlOverflow = "";
+let previousHtmlBackground = "";
+let previouslyFocused: HTMLElement | null = null;
 
-watch(color, (value) => saveBacklightColor(value));
+watch(color, (value) => {
+  saveBacklightColor(value);
+  // Paint <html> too, so areas outside the overlay (iOS toolbars, overscroll)
+  // match the backlight instead of the app theme.
+  document.documentElement.style.backgroundColor = value;
+});
 
 const activePresetId = computed(
   () => BACKLIGHT_PRESETS.find((p) => p.color === color.value)?.id ?? null,
@@ -130,23 +138,23 @@ function onFullscreenChange() {
 // --- Wake lock -----------------------------------------------------------------
 
 async function requestWakeLock() {
-  if (closing || !("wakeLock" in navigator)) return;
+  if (closing || wakeLockPending || !("wakeLock" in navigator)) return;
+  if (wakeLock && !wakeLock.released) return;
+  wakeLockPending = true;
   try {
-    wakeLock = await navigator.wakeLock.request("screen");
-    if (closing) {
-      void wakeLock.release();
-      wakeLock = null;
-    }
+    const sentinel = await navigator.wakeLock.request("screen");
+    if (closing) void sentinel.release();
+    else wakeLock = sentinel;
   } catch {
     // Not allowed (battery saver, insecure context, ...): screen may dim.
+  } finally {
+    wakeLockPending = false;
   }
 }
 
 function onVisibilityChange() {
   // The browser releases the lock when the tab is hidden; take it back.
-  if (document.visibilityState === "visible" && (!wakeLock || wakeLock.released)) {
-    void requestWakeLock();
-  }
+  if (document.visibilityState === "visible") void requestWakeLock();
 }
 
 // --- Keyboard --------------------------------------------------------------------
@@ -154,7 +162,9 @@ function onVisibilityChange() {
 function onKeydown(event: KeyboardEvent) {
   if (event.altKey || event.ctrlKey || event.metaKey) return;
   const key = event.key;
-  if (key === "Escape") {
+  if (key === "Tab") {
+    trapFocus(event);
+  } else if (key === "Escape") {
     event.preventDefault();
     close();
   } else if (key === "ArrowRight" || key === "ArrowDown") {
@@ -172,6 +182,29 @@ function onKeydown(event: KeyboardEvent) {
   }
 }
 
+/** Keeps Tab inside the controls (aria-modal) and reveals them on keyboard use. */
+const controlsPanel = ref<HTMLElement | null>(null);
+
+function trapFocus(event: KeyboardEvent) {
+  event.preventDefault();
+  const wasHidden = !controlsVisible.value;
+  revealControls();
+  const focusables = Array.from(
+    controlsPanel.value?.querySelectorAll<HTMLElement>("button, input") ?? [],
+  );
+  if (!focusables.length) return;
+  const current = focusables.indexOf(document.activeElement as HTMLElement);
+  const step = event.shiftKey ? -1 : 1;
+  const next =
+    wasHidden || current === -1
+      ? event.shiftKey
+        ? focusables.length - 1
+        : 0
+      : (current + step + focusables.length) % focusables.length;
+  // Controls lose `inert` on the next render; focus after it.
+  void nextTick(() => focusables[next]?.focus());
+}
+
 // --- Lifecycle -------------------------------------------------------------------
 
 function close() {
@@ -181,8 +214,13 @@ function close() {
 }
 
 onMounted(async () => {
-  previousHtmlOverflow = document.documentElement.style.overflow;
-  document.documentElement.style.overflow = "hidden";
+  previouslyFocused =
+    document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const html = document.documentElement;
+  previousHtmlOverflow = html.style.overflow;
+  previousHtmlBackground = html.style.backgroundColor;
+  html.style.overflow = "hidden";
+  html.style.backgroundColor = color.value;
   window.addEventListener("keydown", onKeydown);
   document.addEventListener("fullscreenchange", onFullscreenChange);
   document.addEventListener("webkitfullscreenchange", onFullscreenChange);
@@ -202,9 +240,12 @@ onBeforeUnmount(() => {
   document.removeEventListener("webkitfullscreenchange", onFullscreenChange);
   document.removeEventListener("visibilitychange", onVisibilityChange);
   document.documentElement.style.overflow = previousHtmlOverflow;
+  document.documentElement.style.backgroundColor = previousHtmlBackground;
   if (wakeLock && !wakeLock.released) void wakeLock.release();
   wakeLock = null;
-  void exitFullscreen();
+  // Leaving fullscreen resets focus, so restore it once that has settled.
+  const restoreTarget = previouslyFocused;
+  void exitFullscreen().then(() => restoreTarget?.focus({ preventScroll: true }));
 });
 </script>
 
@@ -218,7 +259,7 @@ onBeforeUnmount(() => {
       aria-label="Backlight mode"
       data-testid="backlight-overlay"
       :data-controls-visible="controlsVisible"
-      class="fixed inset-0 z-[100] overflow-hidden outline-none select-none touch-manipulation"
+      class="fixed inset-0 z-[100] overflow-hidden overscroll-none outline-none select-none touch-manipulation"
       :class="{ 'cursor-none': !controlsVisible }"
       :style="{ backgroundColor: color }"
       @pointermove="revealControls"
@@ -226,11 +267,12 @@ onBeforeUnmount(() => {
     >
       <div
         data-testid="backlight-controls"
-        :aria-hidden="!controlsVisible"
+        :inert="!controlsVisible"
         class="absolute inset-x-0 bottom-0 flex justify-center p-4 pb-[max(1rem,env(safe-area-inset-bottom))] transition-opacity duration-300"
         :class="controlsVisible ? 'opacity-100' : 'opacity-0 pointer-events-none'"
       >
         <div
+          ref="controlsPanel"
           class="flex flex-wrap items-center justify-center gap-2 rounded-xl border border-border bg-card/95 text-card-foreground shadow-2xl px-3 py-2 backdrop-blur max-w-full"
           @pointerenter="onControlsEnter"
           @pointerleave="onControlsLeave"
