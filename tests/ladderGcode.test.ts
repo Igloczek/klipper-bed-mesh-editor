@@ -102,6 +102,7 @@ function assertSafe(gcode: string, l: LadderLayout) {
   let movedAway = true;
   let inWipe = false;
   let wipeOk = false;
+  let wipe1 = false; // first wipe after an extrusion, end label or not: it ends over what was printed
   let patchSeen = false;
   let lowered = 0;
   let ended = false;
@@ -138,7 +139,10 @@ function assertSafe(gcode: string, l: LadderLayout) {
     }
     if (/^;\s*WIPE_START/.test(line)) inWipe = true;
     if (/^;\s*WIPE_END/.test(line)) {
-      if (inWipe) wipeOk = false;
+      if (inWipe) {
+        wipeOk = false;
+        wipe1 = false;
+      }
       inWipe = false;
     }
     const zStart = cls.z;
@@ -160,20 +164,25 @@ function assertSafe(gcode: string, l: LadderLayout) {
       else otherTop = Math.max(otherTop, Math.round(cls.z! * 1000));
       movedAway = false;
       wipeOk = true;
+      wipe1 = true;
       if (inside) patchSeen = true;
     } else if (k === "travel") {
+      if (!(inWipe && wipe1)) {
+        movedAway = true;
+        wipe1 = false;
+      }
       if (inWipe && wipeOk) {
         if (cur !== lastV && cur !== lift) throw new Error(`wipe at ${cur} µm instead of ${lastV}: ${line}`);
         continue;
       }
       wipeOk = false;
-      movedAway = true;
       const samePatch = inside !== null && inside.occ === lastOcc;
       if (patchSeen && !samePatch && cur !== lift && !travelClear) throw new Error(`travel at ${cur} µm instead of the lift ${lift}: ${line}`);
       // If the object whose label came first is excluded, a lift inside its block does not move: it must be in force at the label.
       if (patchSeen && !samePatch && labelSince && curAtLabel !== lift) throw new Error(`lift only inside an object's block (${curAtLabel} µm at its label): ${line}`);
     } else if (k === "other") {
       wipeOk = false;
+      wipe1 = false;
       // Commands after a patch: at the lift, or where the nozzle clears everything at a non-negative offset.
       if (patchSeen && !ended && cur !== lift && !(cur >= 0 && clear)) throw new Error(`command at ${cur} µm instead of the lift ${lift}: ${line}`);
       if (patchSeen && !ended && labelSince && !(cur >= 0 && clear) && curAtLabel !== lift) throw new Error(`command lifted only inside an object's block (${curAtLabel} µm at its label): ${line}`);
@@ -580,6 +589,34 @@ describe("prepare_ladder_gcode: z-hop, slope lift and macros (council review v1.
       const lines = r.gcode.split("\n");
       // No lift line sits between a label and its M201.
       for (let i = 1; i < lines.length; i++) if (lines[i] === "M201 X5000 Y5000") expect(lines[i - 1]).not.toMatch(/lift/);
+    }
+  });
+
+  it("no travel after the wipe (the wipe ends over the patch just printed): lowering is refused in both formats", () => {
+    const real = validateLayout(JSON.parse(fixtureText("ladder-small-layout.json")));
+    const lift = Math.round(Math.max(0, ...real.patches.map((p) => p.offset)) * 1000);
+    // Drop the plain X/Y travels between the wipe after L_z0_1_r2c1_p04 (+0.04) and the next extrusion (L_z0_1_r1c1_p00, 0).
+    const dropTravels = (text: string) => {
+      const lines = text.split("\n");
+      const stop = lines.findIndex((l) => l.startsWith("; stop printing object L_z0_1_r2c1_p04 "));
+      expect(stop).toBeGreaterThan(0);
+      const wipeEnd = lines.findIndex((l, i) => i > stop && l === ";WIPE_END");
+      let dropped = 0;
+      for (let i = wipeEnd + 1; i < lines.length && !/^G1 [^;]*E[.\d]/.test(lines[i]); )
+        if (/^G1 X\S+ Y\S+( F\d+)?$/.test(lines[i])) {
+          lines.splice(i, 1);
+          dropped++;
+        } else i++;
+      expect(dropped).toBeGreaterThan(0);
+      return lines.join("\n");
+    };
+    for (const [file, fmt] of [["ladder-small-orca-labels.gcode", "comment"], ["ladder-small-orca-exclude.gcode", "exclude_object"]] as const) {
+      // Planner.
+      expect(() => prepareLadderGcode(dropTravels(fixtureText(file)), real)).toThrow(/no travel move before this extrusion/);
+      // Checker and the test-side check, on an output whose travels were removed after planning.
+      const out = dropTravels(prepareLadderGcode(fixtureText(file), real).gcode);
+      expect(() => checkSimulation(out, real, fmt, lift)).toThrow(/lowered in place/);
+      expect(() => assertSafe(out, real)).toThrow(/lowered in place/);
     }
   });
 

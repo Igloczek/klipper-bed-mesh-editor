@@ -461,7 +461,16 @@ export function prepareLadderGcode(gcode: string, layout: LadderLayout): Prepare
     let wipeDone = !prevIsExtrusion;
     let firstFree = -1;
     let lastTravel = -1;
+    // The first wipe block after an extrusion ends where it was printed, end label or not: it does not move away.
+    let wipe1 = false;
+    let wipe1Done = !prevIsExtrusion;
+    let movedAway = -1;
     for (let i = prev.i + 1; i < c.i; i++) {
+      if (!wipe1Done) {
+        if (WIPE_START.test(lines[i])) wipe1 = true;
+        else if (WIPE_END.test(lines[i]) && wipe1) wipe1Done = true;
+      }
+      if (kinds[i] === "travel" && movedAway < 0 && (wipe1Done || !wipe1)) movedAway = i;
       // A wipe after the object's end label runs outside its block (Moonraker can
       // turn comment labels into EXCLUDE_OBJECT): it is an ordinary travel then.
       if (!wipeDone && endSinceExtrusion[i]) wipeDone = true;
@@ -492,7 +501,7 @@ export function prepareLadderGcode(gcode: string, layout: LadderLayout): Prepare
     const at = lastTravel >= 0 ? lastTravel + 1 : c.i;
     // Never lower the nozzle in place below what it has just printed: a
     // downward change needs a travel away first.
-    if (c.i < lines.length && c.value !== OTHER && c.value < cur && c.value < lastPrinted && firstFree < 0 && prev.i >= 0) {
+    if (c.i < lines.length && c.value !== OTHER && c.value < cur && c.value < lastPrinted && movedAway < 0 && prev.i >= 0) {
       throw new Error(
         `Line ${c.i + 1}: no travel move before this extrusion, so lowering the nozzle to ${fmtUm(c.value)} mm would happen on top of what was just printed; refusing`,
       );
@@ -609,6 +618,7 @@ export function checkSimulation(gcode: string, layout: LadderLayout, format: Lab
   let last: { value: number; occ: number; extrusion: boolean } = { value: 0, occ: -1, extrusion: false };
   let inWipe = false;
   let wipeOpen = false; // still in the wipe right after an extrusion
+  let wipe1Open = false; // same, but not closed by an end label: that wipe still ends where it was printed
   let patchSeen = false;
   let movedAway = true;
   let lastPrinted = -Infinity;
@@ -662,7 +672,10 @@ export function checkSimulation(gcode: string, layout: LadderLayout, format: Lab
     }
     if (WIPE_START.test(l)) inWipe = true;
     else if (WIPE_END.test(l)) {
-      if (inWipe) wipeOpen = false; // only the first wipe block after an extrusion
+      if (inWipe) {
+        wipeOpen = false; // only the first wipe block after an extrusion
+        wipe1Open = false;
+      }
       inWipe = false;
     }
     const zStart = cls.z;
@@ -689,6 +702,7 @@ export function checkSimulation(gcode: string, layout: LadderLayout, format: Lab
       last = { value: want, occ: inside ? inside.occ : -1, extrusion: true };
       if (inside) patchSeen = true;
       wipeOpen = true;
+      wipe1Open = true;
       movedAway = false;
       lastPrinted = want;
     } else if (kind === "other") {
@@ -699,14 +713,19 @@ export function checkSimulation(gcode: string, layout: LadderLayout, format: Lab
       if (patchSeen && !skipped && labelSinceExtrusion && curAtLabel !== liftUm) fail(`lift for this command after an object label, not before it (${fmtUm(curAtLabel)} mm at the label; an excluded object would not move)`, l);
       last = { value: want, occ: -1, extrusion: false };
       wipeOpen = false;
+      wipe1Open = false;
     } else if (kind === "travel") {
+      // The first wipe ends over what was just printed: it never counts as moving away.
+      if (!(wipe1Open && inWipe)) {
+        movedAway = true;
+        wipe1Open = false;
+      }
       if (wipeOpen && inWipe) {
         // At the height just printed, or already lifted (never lower).
         if (cur !== last.value && cur !== liftUm) fail(`wipe at ${fmtUm(cur)} mm instead of ${fmtUm(last.value)} mm`, l);
         continue;
       }
       wipeOpen = false;
-      movedAway = true;
       const inPatch = inside !== null && last.occ === inside.occ;
       if (inPatch) {
         if (cur !== inside!.value && cur !== liftUm) fail(`travel inside a patch at ${fmtUm(cur)} mm`, l);
