@@ -47,7 +47,8 @@ writeFileSync(entryPath, entry);
 mkdirSync(join(root, "release"), { recursive: true });
 for (const target of targets) {
   const name = target ? `klipper-bed-mesh-${target.replace(/^bun-/, "")}` : "klipper-bed-mesh";
-  const out = join(root, "release", name + (target?.includes("windows") ? ".exe" : ""));
+  const windows = target ? target.includes("windows") : process.platform === "win32";
+  const out = join(root, "release", name + (windows ? ".exe" : ""));
   const targetArgs = target ? [`--target=${target}`] : [];
   console.log(`compiling ${out}`);
   await $`bun build ${entryPath} --compile --minify ${targetArgs} --outfile ${out}`.cwd(root);

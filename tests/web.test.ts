@@ -55,6 +55,10 @@ describe("local web API", () => {
     expect(body2.session.iteration).toBe(2);
     expect(body2.comparison.previousIteration).toBe(1);
 
+    // re-running the same photo on the same mesh replaces iteration 2, not appends
+    const res3 = await post("/api/correct", photoForm({ mesh: body.mesh, session: "web" }));
+    expect((await res3.json()).session.iteration).toBe(2);
+
     const hist = await handleApi(new Request("http://x/api/history?session=web"), new URL("http://x/api/history?session=web"));
     const s = await hist.json();
     expect(s.iterations.length).toBe(2);
@@ -65,6 +69,14 @@ describe("local web API", () => {
     const res = await post("/api/correct", photoForm({ mesh: "garbage" }));
     expect(res.status).toBe(400);
     expect((await res.json()).error).toMatch(/No bed mesh/);
+  });
+
+  it("rejects options that would defeat the safety clamp", async () => {
+    for (const [k, v] of [["maxDelta", "-1"], ["maxDelta", "0.5"], ["mmPerUnit", "0"]]) {
+      const res = await post("/api/correct", photoForm({ mesh: fixtureText("mesh-test7.cfg"), [k]: v }));
+      expect(res.status).toBe(400);
+      expect((await res.json()).error).toContain(k);
+    }
   });
 
   it("serves the UI with SPA fallback and only on loopback", async () => {
@@ -80,6 +92,12 @@ describe("local web API", () => {
       expect(await (await fetch(base + "/some/route")).text()).toBe("<html>ui</html>");
       expect((await fetch(base + "/assets/missing.js")).status).toBe(404);
       expect((await fetch(base + "/api/info")).status).toBe(200);
+      expect((await fetch(base + "/%E0%A4%A")).status).toBe(400);
+      // cross-site pages and DNS-rebinding hosts cannot use the API
+      expect((await fetch(base + "/api/info", { headers: { origin: "https://evil.example" } })).status).toBe(403);
+      expect((await fetch(base + "/api/info", { headers: { origin: "http://localhost:5173" } })).status).toBe(200);
+      expect((await fetch(base + "/api/info", { headers: { host: "evil.example" } })).status).toBe(403);
+      expect((await fetch(base + "/api/info", { headers: { "sec-fetch-site": "cross-site" } })).status).toBe(403);
     } finally {
       server.stop(true);
     }

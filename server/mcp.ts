@@ -39,7 +39,7 @@ export function createMcpServer(env: Record<string, string | undefined> = proces
       description: [
         "Analyse a photo of a single-layer bed-levelling test print and return a corrected Klipper bed mesh.",
         "Row 0 of the mesh is the bed FRONT, column 0 the LEFT; a positive delta raises the nozzle.",
-        "mode 'backlit': sheet peeled off and held against a white screen (most reliable); 'on-bed': photo of the sheet on the PEI plate.",
+        "mode 'backlit': sheet peeled off and held against a white screen (most reliable, what the classifier is tuned on); 'on-bed': photo of the sheet on the PEI plate (less reliable; low-resolution webcam shots are a hint only, confirm with a backlit photo before applying).",
         "rotation: clockwise degrees (0/90/180/270) that put the bed's front edge at the bottom of the photo; flip mirrors left/right.",
         "Returns the corrected [bed_mesh] block, the delta grid, per-cell class/confidence and the path of an annotated PNG (also attached).",
         "Pass `session` to keep an iteration history; later runs compare against it and calibrate mm per badness unit.",
@@ -162,7 +162,7 @@ export function createMcpServer(env: Record<string, string | undefined> = proces
       "capture_bed",
       {
         title: "Photograph the bed with the printer webcam",
-        description: `Only when the printer is idle. Runs the fixed parking sequence (${CAPTURE_GCODE.join(", ")}) and saves a webcam snapshot. Use the returned path with correct_mesh (mode 'on-bed').`,
+        description: `Only when the printer is idle. Runs the fixed parking sequence (${CAPTURE_GCODE.join(", ")}) and saves a webcam snapshot. Use the returned path with correct_mesh (mode 'on-bed'). Webcam results are the least reliable: confirm with a backlit phone photo before apply_mesh.`,
         inputSchema: {},
       },
       async () => {
@@ -190,8 +190,8 @@ export function createMcpServer(env: Record<string, string | undefined> = proces
       {
         title: "Apply a corrected mesh to the printer",
         description:
-          "Only when the printer is idle. Backs up printer.cfg, replaces ONLY the [bed_mesh <profile>] section with mesh_text, uploads it, runs FIRMWARE_RESTART, then G28 (so idle_timeout works again), and verifies the loaded profile matches.",
-        inputSchema: { mesh_text: z.string().describe("The corrected `#*# [bed_mesh <profile>]` block.") },
+          "Only when the printer is idle. Only [bed_mesh auto] may be written, and no point may move more than ±0.10 mm from the mesh currently in printer.cfg. Backs up printer.cfg, replaces ONLY the point rows of [bed_mesh auto] (all other lines are kept from the printer copy), uploads it, runs FIRMWARE_RESTART, then G28 (so idle_timeout works again), and verifies the stored auto profile matches. The active profile is reported separately (Klipper may not load one until a print starts).",
+        inputSchema: { mesh_text: z.string().describe("The corrected `#*# [bed_mesh auto]` block.") },
       },
       async ({ mesh_text }) => {
         try {

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { createImage, decodeImage, encodeImagePng, readExifOrientation, transformImage, base64ToBytes, bytesToBase64 } from "@/core/image";
+import { encode as encodePng } from "fast-png";
 import { fixtureBytes } from "./helpers/fixtures";
 
 describe("image I/O", () => {
@@ -17,6 +18,11 @@ describe("image I/O", () => {
     const back = decodeImage(encodeImagePng(img));
     expect(back.width).toBe(5);
     expect(Array.from(back.data)).toEqual(Array.from(img.data));
+  });
+
+  it("expands palette and low-bit greyscale PNGs", () => {
+    const pal = encodePng({ width: 2, height: 1, data: new Uint8Array([0, 1]), depth: 8, channels: 1, palette: [[255, 0, 0], [0, 0, 255]] });
+    expect(Array.from(decodeImage(pal).data)).toEqual([255, 0, 0, 255, 0, 0, 255, 255]);
   });
 
   it("rotates and flips", () => {

@@ -84,6 +84,40 @@ describe("Moonraker client (mocked)", () => {
   });
 });
 
+describe("apply_mesh guard rails (mocked)", () => {
+  it("refuses any profile other than auto, even if it exists in printer.cfg", async () => {
+    mock = startMockMoonraker(fakePrinterCfg(block), new Uint8Array([1]));
+    const other = "#*# [bed_mesh other]\n#*# version = 1\n#*# points =\n#*# \t0, 0, 0\n#*# \t0, 0, 0\n#*# \t0, 0, 0\n#*# x_count = 3\n#*# y_count = 3";
+    await expect(client(mock.url).applyMesh(other)).rejects.toThrow(/only \[bed_mesh auto\]/);
+    expect(mock.state.uploads).toEqual([]);
+    expect(mock.state.copies).toEqual([]);
+  });
+
+  it("refuses a change larger than ±0.10 mm per point", async () => {
+    mock = startMockMoonraker(fakePrinterCfg(block), new Uint8Array([1]));
+    const m = parseMeshText(block);
+    m.points[3][4] += 0.15;
+    await expect(client(mock.url).applyMesh(serializeMesh(m))).rejects.toThrow(/±0.1/);
+    expect(mock.state.uploads).toEqual([]);
+  });
+
+  it("keeps every non-point line of the printer copy (geometry is never defaulted)", async () => {
+    const original = fakePrinterCfg(block);
+    mock = startMockMoonraker(original, new Uint8Array([1]));
+    // A mesh text with deliberately wrong geometry: only its points may be used.
+    const m = parseMeshText(block);
+    m.points = m.points.map((row) => row.map((v) => Number((v - 0.02).toFixed(6))));
+    const tampered = serializeMesh(m).replace(/min_x = [^\n]+/, "min_x = 99").replace(/algo = [^\n]+/, "algo = lagrange");
+    const r = await client(mock.url).applyMesh(tampered);
+    expect(r.verified).toBe(true);
+    const a = original.split("\n");
+    const b = mock.state.cfg.split("\n");
+    expect(b.length).toBe(a.length);
+    expect(b.filter((l, i) => l !== a[i]).every((l) => l.startsWith("#*# \t"))).toBe(true);
+    expect(mock.state.cfg).not.toContain("min_x = 99");
+  });
+});
+
 describe("MCP tool surface", () => {
   async function connect(env: Record<string, string | undefined>) {
     const server = createMcpServer(env);

@@ -25,7 +25,8 @@ export const GROUND_TRUTH: Record<string, { mode: "backlit" | "on-bed"; regions:
     regions: [
       { name: "front band ploughed", expect: "too_close", rows: [0, 4], cols: [0, 15] },
       { name: "back-right peeling", expect: "too_high", rows: [13, 15], cols: [12, 15] },
-      // Grey translucent areas (centre and left), read off the rectified photo.
+      // Grey translucent areas (centre and left), read off the rectified photo by the
+      // implementer (not part of the owner labels; the owner only said "grey centre/left = OK").
       { name: "centre grey OK", expect: "ok", rows: [6, 12], cols: [4, 11] },
       { name: "left grey OK", expect: "ok", rows: [5, 13], cols: [0, 3] },
     ],

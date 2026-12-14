@@ -68,6 +68,27 @@ export async function handleApi(req: Request, url: URL): Promise<Response> {
   }
 }
 
+/**
+ * The API is for the UI served from this same origin. Refuse cross-site
+ * requests (a web page POSTing to 127.0.0.1) and DNS-rebinding hosts.
+ */
+const LOCAL_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
+
+export function isLocalRequest(req: Request, url: URL): boolean {
+  const host = req.headers.get("host") ?? url.host;
+  if (!LOCAL_HOSTS.has(host.replace(/:\d+$/, ""))) return false;
+  const origin = req.headers.get("origin");
+  if (origin !== null) {
+    try {
+      if (!LOCAL_HOSTS.has(new URL(origin).hostname)) return false;
+    } catch {
+      return false; // includes the opaque "null" origin
+    }
+  }
+  const site = req.headers.get("sec-fetch-site");
+  return !site || site === "same-origin" || site === "none";
+}
+
 export function startWebServer(assets: AssetMap, port: number) {
   return Bun.serve({
     hostname: "127.0.0.1",
@@ -75,8 +96,16 @@ export function startWebServer(assets: AssetMap, port: number) {
     maxRequestBodySize: 64 * 1024 * 1024,
     async fetch(req) {
       const url = new URL(req.url);
-      if (url.pathname.startsWith("/api/")) return handleApi(req, url);
-      const path = url.pathname === "/" ? "/index.html" : decodeURIComponent(url.pathname);
+      if (url.pathname.startsWith("/api/")) {
+        if (!isLocalRequest(req, url)) return json({ error: "Forbidden: cross-origin request" }, 403);
+        return handleApi(req, url);
+      }
+      let path: string;
+      try {
+        path = url.pathname === "/" ? "/index.html" : decodeURIComponent(url.pathname);
+      } catch {
+        return new Response("Bad request", { status: 400 });
+      }
       const file = assets.get(path) ?? (path.includes(".") ? undefined : assets.get("/index.html"));
       if (!file) return new Response("Not found", { status: 404 });
       return new Response(file);

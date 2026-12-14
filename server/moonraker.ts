@@ -5,7 +5,7 @@
  *  - replace the `[bed_mesh <profile>]` section of printer.cfg and FIRMWARE_RESTART.
  * There is no way to start a print or send arbitrary G-code through it.
  */
-import { extractMeshBlock, parseMesh, replaceMeshBlock, serializeMesh } from "@/utils/meshParser";
+import { extractMeshBlock, parseMesh, replaceMeshBlock, replaceMeshPoints } from "@/utils/meshParser";
 import { parseMeshText } from "@/core/correct";
 
 /** Fixed parking sequence before a webcam snapshot (head out of frame, bed level). */
@@ -15,6 +15,11 @@ export const CAPTURE_GCODE = ["G28", "G90", "G1 Z150 F600", "G1 X-3 Y135 F6000",
  * (so the printer is never powered off) until some motion happens: home once.
  */
 export const POST_RESTART_GCODE = ["G28"] as const;
+
+/** The only profile apply_mesh may write. */
+export const APPLY_PROFILE = "auto";
+/** Max |change| per point that apply_mesh accepts vs the printer.cfg mesh (mm). */
+export const APPLY_MAX_STEP = 0.1;
 
 const BUSY_STATES = new Set(["printing", "paused"]);
 
@@ -109,23 +114,36 @@ export class Moonraker {
   }
 
   /**
-   * Replace ONLY the `[bed_mesh <profile>]` section of printer.cfg, restart the
-   * firmware, home once, and verify the loaded profile matches.
+   * Replace ONLY the point rows of `[bed_mesh auto]` in printer.cfg (every
+   * other line of the section is kept from the printer's own copy), restart the
+   * firmware, home once, and verify the stored profile matches.
    */
-  async applyMesh(meshText: string) {
-    await this.assertIdle("apply a mesh");
+  async applyMesh(meshText: string, maxStep = APPLY_MAX_STEP) {
     const mesh = parseMeshText(meshText);
-    const block = serializeMesh(mesh);
+    if (mesh.name !== APPLY_PROFILE) {
+      throw new Error(`Refusing to apply: only [bed_mesh ${APPLY_PROFILE}] may be changed (got [bed_mesh ${mesh.name}])`);
+    }
+    await this.assertIdle("apply a mesh");
     const original = await this.readConfig();
-    const oldBlock = extractMeshBlock(original, mesh.name);
-    if (!oldBlock) throw new Error(`printer.cfg has no [bed_mesh ${mesh.name}] section to replace`);
-    const oldMesh = parseMesh(oldBlock);
-    if (!oldMesh || oldMesh.points.length !== mesh.points.length || oldMesh.points[0].length !== mesh.points[0].length) {
+    const oldBlock = extractMeshBlock(original, APPLY_PROFILE);
+    const oldMesh = oldBlock ? parseMesh(oldBlock) : null;
+    if (!oldBlock || !oldMesh) throw new Error(`printer.cfg has no [bed_mesh ${APPLY_PROFILE}] section to replace`);
+    if (oldMesh.points.length !== mesh.points.length || oldMesh.points.some((row, r) => row.length !== mesh.points[r].length)) {
       throw new Error("New mesh size does not match the mesh in printer.cfg");
     }
-    const updated = replaceMeshBlock(original, mesh.name, block);
+    let maxChange = 0;
+    for (let r = 0; r < mesh.points.length; r++)
+      for (let c = 0; c < mesh.points[r].length; c++)
+        maxChange = Math.max(maxChange, Math.abs(mesh.points[r][c] - oldMesh.points[r][c]));
+    if (!(maxChange <= maxStep + 1e-6)) {
+      throw new Error(
+        `Refusing to apply: a point changes by ${maxChange.toFixed(4)} mm (limit ±${maxStep} mm per iteration vs printer.cfg)`,
+      );
+    }
+    const block = replaceMeshPoints(oldBlock, mesh.points);
+    const updated = replaceMeshBlock(original, APPLY_PROFILE, block);
     // Safety net: putting the old block back must reproduce the original byte-for-byte.
-    if (replaceMeshBlock(updated, mesh.name, oldBlock) !== original) {
+    if (replaceMeshBlock(updated, APPLY_PROFILE, oldBlock) !== original) {
       throw new Error("Refusing to upload: the edit would touch more than the bed_mesh section");
     }
 
@@ -147,21 +165,33 @@ export class Moonraker {
 
     const q = await this.json<{ status: any }>("/printer/objects/query?bed_mesh");
     const bm = q.status.bed_mesh ?? {};
-    const loaded = bm.profiles?.[mesh.name]?.points as number[][] | undefined;
+    const stored = bm.profiles?.[APPLY_PROFILE]?.points as number[][] | undefined;
     let maxDiff = Infinity;
-    if (loaded && loaded.length === mesh.points.length) {
+    if (stored && stored.length === mesh.points.length) {
       maxDiff = 0;
-      for (let r = 0; r < loaded.length; r++)
-        for (let c = 0; c < loaded[r].length; c++) maxDiff = Math.max(maxDiff, Math.abs(loaded[r][c] - mesh.points[r][c]));
+      for (let r = 0; r < stored.length; r++)
+        for (let c = 0; c < stored[r].length; c++) maxDiff = Math.max(maxDiff, Math.abs(stored[r][c] - mesh.points[r][c]));
     }
-    const verified = maxDiff < 1e-5 && bm.profile_name === mesh.name;
-    return { backup, profile: mesh.name, activeProfile: bm.profile_name ?? "", maxDiff, verified };
+    // Klipper may not activate any profile after a restart (print-start macros
+    // usually do), so "verified" means the stored profile matches.
+    const verified = maxDiff < 1e-5;
+    return { backup, profile: APPLY_PROFILE, activeProfile: bm.profile_name ?? "", maxDiff, maxChange, verified };
   }
 
   private async waitReady() {
     const deadline = Date.now() + (this.opts.restartTimeoutMs ?? 90_000);
     const poll = this.opts.pollMs ?? 1000;
-    await new Promise((r) => setTimeout(r, poll));
+    // First see Klipper leave "ready" (or give it a few polls), so we don't
+    // talk to the instance that is still shutting down.
+    let sawRestart = false;
+    for (let i = 0; i < 5 && !sawRestart; i++) {
+      await new Promise((r) => setTimeout(r, poll));
+      try {
+        sawRestart = (await this.json<{ state: string }>("/printer/info")).state !== "ready";
+      } catch {
+        sawRestart = true; // Moonraker reports errors while Klippy reconnects
+      }
+    }
     while (Date.now() < deadline) {
       try {
         const info = await this.json<{ state: string }>("/printer/info");

@@ -100,9 +100,11 @@ Claude Desktop, Cursor, or any client with a JSON config:
 | `printer_status` * | Read-only Klipper state, print state and loaded mesh profile |
 | `get_mesh(profile?)` * | Read-only: the `[bed_mesh]` block from `printer.cfg` via the Moonraker file API |
 | `capture_bed` * | Only when idle. Runs `G28`, `G90`, `G1 Z150 F600`, `G1 X-3 Y135 F6000`, `M400`, then saves a webcam snapshot |
-| `apply_mesh(mesh_text)` * | Only when idle. Backs up `printer.cfg`, replaces **only** the `[bed_mesh <profile>]` section, uploads it, runs `FIRMWARE_RESTART`, then `G28` (so `idle_timeout` keeps working), and verifies the loaded profile |
+| `apply_mesh(mesh_text)` * | Only when idle, only `[bed_mesh auto]`, and no point may move more than ±0.10 mm from the mesh in `printer.cfg`. Backs up `printer.cfg`, replaces **only** the point rows of `[bed_mesh auto]` (every other line is kept from the printer copy), uploads it, runs `FIRMWARE_RESTART`, then `G28` (so `idle_timeout` keeps working), and verifies the stored `auto` profile. The active profile is reported separately, since Klipper may not load one until a print starts |
 
-\* Available only when `MOONRAKER_URL` is set. No tool can start a print, send arbitrary G-code, or change anything in `printer.cfg` outside the bed mesh section.
+\* Available only when `MOONRAKER_URL` is set. No tool can start a print, send arbitrary G-code, or change anything in `printer.cfg` outside the point rows of `[bed_mesh auto]`.
+
+**Reliability.** Backlit photos (peeled sheet on a white screen, see Backlight mode) are what the classifier is tuned and tested on. On-bed photos work for strong defects but are less reliable, and low-resolution printer-webcam shots taken by `capture_bed` are the least reliable: treat their result as a hint and confirm with a backlit photo before applying.
 
 ### Environment
 

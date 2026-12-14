@@ -62,7 +62,14 @@ onBeforeUnmount(() => {
   if (photoUrl.value) URL.revokeObjectURL(photoUrl.value);
 });
 function onKey(e: KeyboardEvent) {
-  if (e.key === "Escape") emit("close");
+  if (e.key !== "Escape") return;
+  // Esc in a text field only leaves the field, it does not discard the dialog.
+  const t = e.target as HTMLElement | null;
+  if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) {
+    t.blur();
+    return;
+  }
+  emit("close");
 }
 
 const parsedMesh = computed(() => {
@@ -93,21 +100,29 @@ function onDrop(e: DragEvent) {
   if (f) setPhoto(f);
 }
 
+let detectSeq = 0;
 async function runDetect() {
   if (!photo.value) return;
+  const seq = ++detectSeq;
   busy.value = "detect";
   error.value = null;
   try {
     const r = await detectCorners({ image: photo.value, mode: mode.value, rotation: rotation.value, flip: flip.value });
+    if (seq !== detectSeq) return; // a newer photo/mode/orientation superseded this request
     corners.value = r.corners;
     imgSize.value = { width: r.width, height: r.height };
     result.value = null;
   } catch (e) {
-    error.value = e instanceof Error ? e.message : String(e);
+    if (seq === detectSeq) error.value = e instanceof Error ? e.message : String(e);
   } finally {
-    busy.value = "";
+    if (seq === detectSeq) busy.value = "";
   }
 }
+
+// A result belongs to the mesh it was computed from.
+watch(meshText, () => {
+  result.value = null;
+});
 
 async function runCorrect() {
   if (!photo.value || !parsedMesh.value) return;
@@ -133,15 +148,17 @@ async function runCorrect() {
 }
 
 function rotate() {
+  if (busy.value) return;
   rotation.value = (rotation.value + 90) % 360;
   runDetect();
 }
 function toggleFlip() {
+  if (busy.value) return;
   flip.value = !flip.value;
   runDetect();
 }
 function setMode(m: PhotoMode) {
-  if (mode.value === m) return;
+  if (mode.value === m || busy.value) return;
   mode.value = m;
   runDetect();
 }
@@ -304,11 +321,12 @@ function downloadMesh() {
                     :variant="mode === m ? 'secondary' : 'outline'"
                     size="sm"
                     class="h-auto py-1.5 flex-col items-start gap-0 text-left whitespace-normal"
+                    :disabled="!!busy"
                     @click="setMode(m)"
                   >
                     <span class="text-xs font-medium">{{ m === "backlit" ? "Backlit" : "On bed" }}</span>
                     <span class="text-[10px] font-normal text-muted-foreground leading-tight">
-                      {{ m === "backlit" ? "Peeled sheet on a white screen (most reliable)" : "Sheet still on the PEI plate" }}
+                      {{ m === "backlit" ? "Peeled sheet on a white screen (most reliable)" : "Sheet still on the PEI plate (less reliable)" }}
                     </span>
                   </Button>
                 </div>

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { extractMeshBlock, parseMesh, replaceMeshBlock, serializeMesh } from "@/utils/meshParser";
+import { extractMeshBlock, parseMesh, replaceMeshBlock, replaceMeshPoints, serializeMesh } from "@/utils/meshParser";
 import { parseMeshText } from "@/core/correct";
 import { fakePrinterCfg, fixtureText } from "./helpers/fixtures";
 
@@ -47,6 +47,22 @@ describe("mesh parsing", () => {
     // the other profile is untouched
     expect(extractMeshBlock(updated, "other")).toBe(extractMeshBlock(cfg, "other"));
     expect(() => replaceMeshBlock(cfg, "nope", block)).toThrow();
+  });
+
+  it("keeps hyphenated/spaced profile names", () => {
+    expect(parseMesh(block.replace("[bed_mesh auto]", "[bed_mesh pei-sheet 2]"))!.name).toBe("pei-sheet 2");
+  });
+
+  it("replaceMeshPoints swaps only the point rows", () => {
+    const m = parseMesh(block)!;
+    const pts = m.points.map((r) => r.map((v) => v + 0.005));
+    const out = replaceMeshPoints(block, pts);
+    const a = block.split("\n");
+    const b = out.split("\n");
+    expect(b.length).toBe(a.length);
+    expect(b.filter((l, i) => l !== a[i]).length).toBe(16);
+    expect(parseMesh(out)!.points[5][5]).toBeCloseTo(pts[5][5], 6);
+    expect({ ...parseMesh(out)!, points: [] }).toEqual({ ...m, points: [] });
   });
 
   it("rejects text without a mesh", () => {

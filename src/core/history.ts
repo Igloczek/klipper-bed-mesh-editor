@@ -22,6 +22,10 @@ export interface IterationRecord {
   deltas: number[][];
   outputMesh: string;
   mmPerUnit: number;
+  /** Where mmPerUnit came from; only "calibrated" values are reused by later runs. */
+  mmPerUnitSource?: "default" | "user" | "calibrated";
+  /** SHA-256 of the photo bytes; a re-run on the same photo + mesh replaces the iteration. */
+  photoHash?: string;
 }
 
 export interface Session {
@@ -32,7 +36,16 @@ export interface Session {
 
 export function makeIteration(
   session: Session,
-  args: { timestamp: string; inputMesh: string; photo: string; rotation: number; flip: boolean; result: CorrectResult },
+  args: {
+    timestamp: string;
+    inputMesh: string;
+    photo: string;
+    rotation: number;
+    flip: boolean;
+    result: CorrectResult;
+    mmPerUnitSource?: IterationRecord["mmPerUnitSource"];
+    photoHash?: string;
+  },
 ): IterationRecord {
   const { result } = args;
   return {
@@ -50,6 +63,8 @@ export function makeIteration(
     deltas: result.deltas,
     outputMesh: result.mesh,
     mmPerUnit: result.options.mmPerUnit,
+    mmPerUnitSource: args.mmPerUnitSource,
+    photoHash: args.photoHash,
   };
 }
 

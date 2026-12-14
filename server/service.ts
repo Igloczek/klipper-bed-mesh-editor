@@ -33,12 +33,36 @@ export interface CorrectionResponse {
   session?: { name: string; iteration: number; file: string };
 }
 
+/** Reject options that would defeat the conservative limits (e.g. a negative maxDelta breaks the clamp). */
+export function sanitizeOptions(o: Partial<CorrectionOptions> = {}): Partial<CorrectionOptions> {
+  const out: Partial<CorrectionOptions> = {};
+  const check = (k: keyof CorrectionOptions, lo: number, hi: number, loInclusive = false) => {
+    const val = o[k];
+    if (val === undefined || val === null) return;
+    if (typeof val !== "number" || !Number.isFinite(val) || (loInclusive ? val < lo : val <= lo) || val > hi) {
+      throw new Error(`${k} must be a number in ${loInclusive ? "[" : "("}${lo}, ${hi}]`);
+    }
+    out[k] = val;
+  };
+  check("maxDelta", 0, DEFAULT_CORRECTION.maxDelta);
+  check("mmPerUnit", 0, 0.2);
+  check("step", 0, 0.05);
+  check("smoothing", 0, 1, true);
+  return out;
+}
+
+function sha256(bytes: Uint8Array) {
+  return new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
+}
+
 function imageExt(bytes: Uint8Array) {
   return bytes[0] === 0x89 ? "png" : "jpg";
 }
 
 export async function runCorrection(req: CorrectionRequest): Promise<CorrectionResponse> {
   const mesh = parseMeshText(req.meshText);
+  const userOpts = sanitizeOptions(req.options);
+  const photoHash = sha256(req.image);
   const img = decodeImage(req.image);
   const rotation = req.rotation ?? 0;
   const flip = req.flip ?? false;
@@ -58,6 +82,10 @@ export async function runCorrection(req: CorrectionRequest): Promise<CorrectionR
   let comparison: Comparison | null = null;
   if (sessionName) {
     session = (await loadSession(sessionName)) ?? { name: sessionName, created: new Date().toISOString(), iterations: [] };
+    // Re-analysing the same photo of the same mesh (e.g. after fixing corners)
+    // replaces that iteration instead of adding a new one.
+    const last = session.iterations.at(-1);
+    if (last && last.photoHash === photoHash && last.inputMesh === req.meshText) session.iterations.pop();
     const prev = session.iterations.at(-1);
     if (prev) {
       const scores = classification.cells.map((r) => r.map((c) => c.score));
@@ -65,12 +93,11 @@ export async function runCorrection(req: CorrectionRequest): Promise<CorrectionR
     }
   }
 
-  const userOpts = Object.fromEntries(Object.entries(req.options ?? {}).filter(([, v]) => v !== undefined));
   const opts: CorrectionOptions = { ...DEFAULT_CORRECTION, ...userOpts };
   let mmPerUnitSource: CorrectionResponse["mmPerUnitSource"] = userOpts.mmPerUnit !== undefined ? "user" : "default";
   if (mmPerUnitSource === "default") {
     // Prefer this comparison's calibration, else the last calibrated value in the session.
-    const calibrated = comparison?.mmPerUnit ?? session?.iterations.findLast((i) => i.mmPerUnit !== DEFAULT_CORRECTION.mmPerUnit)?.mmPerUnit;
+    const calibrated = comparison?.mmPerUnit ?? session?.iterations.findLast((i) => i.mmPerUnitSource === "calibrated")?.mmPerUnit;
     if (calibrated) {
       opts.mmPerUnit = calibrated;
       mmPerUnitSource = "calibrated";
@@ -91,7 +118,16 @@ export async function runCorrection(req: CorrectionRequest): Promise<CorrectionR
     await writeSessionFile(sessionName, photo, req.image);
     await writeSessionFile(sessionName, `iter-${String(index).padStart(3, "0")}-annotated.png`, result.annotatedPng);
     session.iterations.push(
-      makeIteration(session, { timestamp: new Date().toISOString(), inputMesh: req.meshText, photo, rotation, flip, result }),
+      makeIteration(session, {
+        timestamp: new Date().toISOString(),
+        inputMesh: req.meshText,
+        photo,
+        rotation,
+        flip,
+        result,
+        mmPerUnitSource,
+        photoHash,
+      }),
     );
     const file = await saveSession(session);
     sessionInfo = { name: sessionName, iteration: index, file };

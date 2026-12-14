@@ -7,7 +7,7 @@ export function parseMesh(input: string): BedMesh | null {
   const lines = input.split("\n");
 
   // Find mesh name from [bed_mesh XXX] header
-  const meshNameMatch = input.match(/\[bed_mesh\s+(\w+)\]/);
+  const meshNameMatch = input.match(/\[bed_mesh\s+([^\]]+?)\s*\]/);
   const name = meshNameMatch ? meshNameMatch[1] : "default";
 
   // Parse key-value pairs
@@ -138,4 +138,18 @@ export function replaceMeshBlock(cfg: string, name: string, block: string): stri
   if (!s) throw new Error(`Section [bed_mesh ${name}] not found in printer.cfg`);
   const out = [...s.lines.slice(0, s.start), ...block.replace(/\n+$/, "").split("\n"), ...s.lines.slice(s.end)];
   return out.join("\n");
+}
+
+/**
+ * Replace only the point rows of a `#*# [bed_mesh …]` block, keeping every
+ * other line (geometry, algo, counts) byte-for-byte.
+ */
+export function replaceMeshPoints(block: string, points: number[][]): string {
+  const lines = block.split("\n");
+  const start = lines.findIndex((l) => /^#\*#\s*points\s*=/.test(l));
+  if (start < 0) throw new Error("Mesh block has no `points =` line");
+  let end = start + 1;
+  while (end < lines.length && /^#\*#\s+-?\d/.test(lines[end]) && !/^#\*#\s*\w+\s*=/.test(lines[end])) end++;
+  const rows = points.map((row) => `#*# \t${row.map((v) => v.toFixed(6)).join(", ")}`);
+  return [...lines.slice(0, start + 1), ...rows, ...lines.slice(end)].join("\n");
 }

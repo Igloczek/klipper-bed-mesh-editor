@@ -4,7 +4,7 @@
  * and inside a `bun build --compile` binary.
  */
 import * as jpeg from "jpeg-js";
-import { decode as decodePng, encode as encodePng } from "fast-png";
+import { convertIndexedToRgb, decode as decodePng, encode as encodePng } from "fast-png";
 
 export interface RgbaImage {
   width: number;
@@ -38,11 +38,15 @@ export function decodeImage(bytes: Uint8Array): RgbaImage {
   }
   if (isPng(bytes)) {
     const png = decodePng(bytes);
-    const { width, height, channels } = png;
-    const src = png.data;
+    const { width, height } = png;
+    // Palette images: expand to RGB(A). Low-bit greyscale: scale to 0..255.
+    const indexed = !!png.palette;
+    const src = indexed ? convertIndexedToRgb(png) : png.data;
+    const channels = indexed ? png.palette!.some((c) => c.length === 4) ? 4 : 3 : png.channels;
     const out = createImage(width, height);
     const n = width * height;
-    const shift = png.depth === 16 ? 8 : 0;
+    const shift = !indexed && png.depth === 16 ? 8 : 0;
+    const scale = !indexed && png.depth < 8 ? 255 / ((1 << png.depth) - 1) : 1;
     for (let i = 0; i < n; i++) {
       const s = i * channels;
       const o = i * 4;
@@ -52,7 +56,7 @@ export function decodeImage(bytes: Uint8Array): RgbaImage {
         out.data[o + 2] = src[s + 2] >> shift;
         out.data[o + 3] = channels === 4 ? src[s + 3] >> shift : 255;
       } else {
-        const g = src[s] >> shift;
+        const g = Math.round((src[s] >> shift) * scale);
         out.data[o] = out.data[o + 1] = out.data[o + 2] = g;
         out.data[o + 3] = channels === 2 ? src[s + 1] >> shift : 255;
       }
