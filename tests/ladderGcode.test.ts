@@ -328,6 +328,7 @@ describe("prepare_ladder_gcode: council round 2", () => {
     expect(lines.at(-2)).toMatch(/final reset \(no move\)$/);
     expect(r.resetBeforeEndGcode).toBe(false);
     expect(lines[0]).toMatch(/PRINT_END sets an absolute SET_GCODE_OFFSET/);
+    expect(lines[0]).toMatch(/an absolute Z move below the highest patch's Z \+ the lift follows/);
     // The floor is the ladder's top (highest patch Z + lift), not the first layer: a two-layer slice raises it.
     const base2 = noTrailingBrim(fakeGcode(layout, "exclude"));
     const k = base2.lastIndexOf(";TYPE:Outer wall");
@@ -346,6 +347,7 @@ describe("prepare_ladder_gcode: council round 2", () => {
     const r = prepareLadderGcode(g, layout);
     const lines = r.gcode.split("\n");
     expect(r.resetBeforeEndGcode).toBe(false);
+    expect(lines[0]).toMatch(/no command follows the last patch/);
     expect(lines.at(-3)).toMatch(/^SET_GCODE_OFFSET Z_ADJUST=0\.120 MOVE=1 ; klipper-bed-mesh ladder lift before the final reset$/);
     expect(lines.at(-2)).toMatch(/^SET_GCODE_OFFSET Z_ADJUST=-0\.080 ; klipper-bed-mesh ladder final reset \(no move\)$/);
     assertSafe(r.gcode, layout);

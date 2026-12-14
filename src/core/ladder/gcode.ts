@@ -362,6 +362,7 @@ export function prepareLadderGcode(gcode: string, layout: LadderLayout): Prepare
     }
   }
   const tailFloor = um(Number.isFinite(maxPatchZ) ? maxPatchZ : (firstLayerZ ?? layout.params.layerHeight)) + lift;
+  const endCmdFound = endReset >= 0;
   if (endReset >= 0) {
     for (let i = endReset; i < lines.length; i++) {
       if (!Number.isNaN(zAt[i]) && um(zAt[i]) < tailFloor) {
@@ -474,7 +475,7 @@ export function prepareLadderGcode(gcode: string, layout: LadderLayout): Prepare
   // Header: what was done, and what to do after a cancelled print.
   const head = inserts.get(0) ?? [];
   head.unshift(
-    `${LADDER_TAG}: per-patch SET_GCODE_OFFSET Z_ADJUST lines (relative, sum 0). If this print is cancelled, the adjustment in effect stays active: run SET_GCODE_OFFSET Z=<your usual offset> (normally 0) or FIRMWARE_RESTART before the next print. ${endReset >= 0 ? "The adjustment is back to 0 (no move) before the end G-code." : "The end G-code runs at the lift and the final reset is the last line (an absolute Z move below the ladder's top follows the last patch): if your end G-code/PRINT_END sets an absolute SET_GCODE_OFFSET Z=, run SET_GCODE_OFFSET Z=<your usual offset> after the print."}`,
+    `${LADDER_TAG}: per-patch SET_GCODE_OFFSET Z_ADJUST lines (relative, sum 0). If this print is cancelled, the adjustment in effect stays active: run SET_GCODE_OFFSET Z=<your usual offset> (normally 0) or FIRMWARE_RESTART before the next print. ${endReset >= 0 ? "The adjustment is back to 0 (no move) before the end G-code." : "The end G-code runs at the lift and the final reset is the last line (" + (endCmdFound ? "an absolute Z move below the highest patch's Z + the lift follows the last patch" : "no command follows the last patch") + "): if your end G-code/PRINT_END sets an absolute SET_GCODE_OFFSET Z=, run SET_GCODE_OFFSET Z=<your usual offset> after the print."}`,
   );
   inserts.set(0, head);
 
