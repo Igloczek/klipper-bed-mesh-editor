@@ -18,8 +18,10 @@ export const POST_RESTART_GCODE = ["G28"] as const;
 
 /** The only profile apply_mesh may write. */
 export const APPLY_PROFILE = "auto";
-/** Max |change| per point that apply_mesh accepts vs the printer.cfg mesh (mm). */
+/** Default max |change| per point that apply_mesh accepts vs the printer.cfg mesh (mm). */
 export const APPLY_MAX_STEP = 0.1;
+/** Hard cap for an explicit max_delta (ladder corrections), mm. */
+export const APPLY_MAX_STEP_CAP = 0.2;
 
 const BUSY_STATES = new Set(["printing", "paused"]);
 
@@ -120,6 +122,9 @@ export class Moonraker {
    * firmware, home once, and verify the stored profile matches.
    */
   async applyMesh(meshText: string, maxStep = APPLY_MAX_STEP) {
+    if (typeof maxStep !== "number" || !Number.isFinite(maxStep) || maxStep <= 0 || maxStep > APPLY_MAX_STEP_CAP) {
+      throw new Error(`Refusing to apply: max_delta must be in (0, ${APPLY_MAX_STEP_CAP}] mm`);
+    }
     const mesh = parseMeshText(meshText);
     if (mesh.name !== APPLY_PROFILE) {
       throw new Error(`Refusing to apply: only [bed_mesh ${APPLY_PROFILE}] may be changed (got [bed_mesh ${mesh.name}])`);

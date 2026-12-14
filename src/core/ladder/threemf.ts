@@ -1,0 +1,162 @@
+/**
+ * Minimal 3MF writer for the ladder test: one named object per patch, each a
+ * 12-triangle box at its bed position (Z = 0..layerHeight). The archive is a
+ * stored (uncompressed) ZIP, so there are no dependencies.
+ */
+import type { LadderLayout, Rect } from "./layout";
+
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    t[n] = c >>> 0;
+  }
+  return t;
+})();
+
+export function crc32(data: Uint8Array): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < data.length; i++) c = CRC_TABLE[(c ^ data[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+/** Stored (method 0) ZIP archive. */
+export function zipStore(files: { name: string; data: Uint8Array }[]): Uint8Array {
+  const enc = new TextEncoder();
+  const chunks: Uint8Array[] = [];
+  const central: Uint8Array[] = [];
+  let offset = 0;
+  for (const f of files) {
+    const name = enc.encode(f.name);
+    const crc = crc32(f.data);
+    const local = new Uint8Array(30 + name.length);
+    const dv = new DataView(local.buffer);
+    dv.setUint32(0, 0x04034b50, true);
+    dv.setUint16(4, 20, true);
+    dv.setUint16(6, 0x0800, true); // UTF-8 names
+    dv.setUint16(8, 0, true);
+    dv.setUint16(10, 0, true);
+    dv.setUint16(12, 0x21, true); // 1980-01-01
+    dv.setUint32(14, crc, true);
+    dv.setUint32(18, f.data.length, true);
+    dv.setUint32(22, f.data.length, true);
+    dv.setUint16(26, name.length, true);
+    local.set(name, 30);
+    const cd = new Uint8Array(46 + name.length);
+    const cv = new DataView(cd.buffer);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint16(8, 0x0800, true);
+    cv.setUint16(12, 0, true);
+    cv.setUint16(14, 0x21, true);
+    cv.setUint32(16, crc, true);
+    cv.setUint32(20, f.data.length, true);
+    cv.setUint32(24, f.data.length, true);
+    cv.setUint16(28, name.length, true);
+    cv.setUint32(42, offset, true);
+    cd.set(name, 46);
+    chunks.push(local, f.data);
+    central.push(cd);
+    offset += local.length + f.data.length;
+  }
+  const cdSize = central.reduce((s, c) => s + c.length, 0);
+  const end = new Uint8Array(22);
+  const ev = new DataView(end.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(8, files.length, true);
+  ev.setUint16(10, files.length, true);
+  ev.setUint32(12, cdSize, true);
+  ev.setUint32(16, offset, true);
+  const all = [...chunks, ...central, end];
+  const out = new Uint8Array(all.reduce((s, c) => s + c.length, 0));
+  let p = 0;
+  for (const c of all) {
+    out.set(c, p);
+    p += c.length;
+  }
+  return out;
+}
+
+/** Read the entries of a stored ZIP written by `zipStore` (for tests and round trips). */
+export function unzipStore(zip: Uint8Array): Map<string, Uint8Array> {
+  const dv = new DataView(zip.buffer, zip.byteOffset, zip.byteLength);
+  const out = new Map<string, Uint8Array>();
+  const dec = new TextDecoder();
+  let p = 0;
+  while (p + 30 <= zip.length && dv.getUint32(p, true) === 0x04034b50) {
+    const size = dv.getUint32(p + 18, true);
+    const nameLen = dv.getUint16(p + 26, true);
+    const extra = dv.getUint16(p + 28, true);
+    const name = dec.decode(zip.subarray(p + 30, p + 30 + nameLen));
+    const start = p + 30 + nameLen + extra;
+    out.set(name, zip.subarray(start, start + size));
+    p = start + size;
+  }
+  return out;
+}
+
+const fmt = (v: number) => String(Number(v.toFixed(4)));
+
+function boxMesh(r: Rect, h: number, cx: number, cy: number): string {
+  // Vertices relative to the object's centre; the build item places it.
+  const xs = [r.x0 - cx, r.x1 - cx];
+  const ys = [r.y0 - cy, r.y1 - cy];
+  const v: string[] = [];
+  for (const z of [0, h]) for (const y of ys) for (const x of xs) v.push(`<vertex x="${fmt(x)}" y="${fmt(y)}" z="${fmt(z)}"/>`);
+  // 0:(x0,y0,0) 1:(x1,y0,0) 2:(x0,y1,0) 3:(x1,y1,0) 4..7 same at z=h. Outward normals.
+  const t = [
+    [0, 2, 3], [0, 3, 1], // bottom
+    [4, 5, 7], [4, 7, 6], // top
+    [0, 1, 5], [0, 5, 4], // front (y0)
+    [2, 6, 7], [2, 7, 3], // back (y1)
+    [0, 4, 6], [0, 6, 2], // left (x0)
+    [1, 3, 7], [1, 7, 5], // right (x1)
+  ];
+  return `<mesh><vertices>${v.join("")}</vertices><triangles>${t
+    .map(([a, b, c]) => `<triangle v1="${a}" v2="${b}" v3="${c}"/>`)
+    .join("")}</triangles></mesh>`;
+}
+
+const xmlEsc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
+
+export function ladderModelXml(layout: LadderLayout): string {
+  const h = layout.params.layerHeight;
+  const objects: string[] = [];
+  const items: string[] = [];
+  layout.patches.forEach((s, i) => {
+    const id = i + 1;
+    const cx = (s.rect.x0 + s.rect.x1) / 2;
+    const cy = (s.rect.y0 + s.rect.y1) / 2;
+    objects.push(`<object id="${id}" name="${xmlEsc(s.name)}" type="model">${boxMesh(s.rect, h, cx, cy)}</object>`);
+    items.push(`<item objectid="${id}" transform="1 0 0 0 1 0 0 0 1 ${fmt(cx)} ${fmt(cy)} 0" printable="1"/>`);
+  });
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">',
+    '<metadata name="Application">klipper-bed-mesh</metadata>',
+    `<metadata name="Title">Bed mesh ladder ${layout.params.zonesX}x${layout.params.zonesY} zones, ${layout.params.offsets.length}x${layout.params.offsets.length} Latin squares</metadata>`,
+    `<resources>${objects.join("")}</resources>`,
+    `<build>${items.join("")}</build>`,
+    "</model>",
+  ].join("\n");
+}
+
+export function ladder3mf(layout: LadderLayout): Uint8Array {
+  const enc = new TextEncoder();
+  const contentTypes =
+    '<?xml version="1.0" encoding="UTF-8"?>\n<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+    '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+    '<Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>' +
+    '<Default Extension="json" ContentType="application/json"/></Types>';
+  const rels =
+    '<?xml version="1.0" encoding="UTF-8"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+    '<Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>';
+  return zipStore([
+    { name: "[Content_Types].xml", data: enc.encode(contentTypes) },
+    { name: "_rels/.rels", data: enc.encode(rels) },
+    { name: "3D/3dmodel.model", data: enc.encode(ladderModelXml(layout)) },
+    { name: "Metadata/ladder_layout.json", data: enc.encode(JSON.stringify(layout)) },
+  ]);
+}

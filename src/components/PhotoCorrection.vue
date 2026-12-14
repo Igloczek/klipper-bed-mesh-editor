@@ -4,7 +4,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Textarea } from "@/components/ui/textarea";
-import { Camera, Check, Copy, Download, FlipHorizontal, Loader2, RotateCw, ScanSearch, Upload, X } from "lucide-vue-next";
+import { Camera, Check, Copy, Download, FlipHorizontal, Layers, Loader2, RotateCw, ScanSearch, Upload, X } from "lucide-vue-next";
 import type { SheetCorners, Point } from "@/core/geometry";
 import type { PhotoMode } from "@/core/types";
 import { applyDeltas } from "@/core/deltas";
@@ -12,7 +12,7 @@ import { extractMeshBlock, parseMesh, serializeMesh } from "@/utils/meshParser";
 import { correct, detectCorners, localApiAvailable, type CorrectionResponse } from "@/utils/localApi";
 
 const props = defineProps<{ initialMesh: string }>();
-const emit = defineEmits<{ close: []; load: [mesh: string] }>();
+const emit = defineEmits<{ close: []; load: [mesh: string]; ladder: [] }>();
 
 const SESSION_KEY = "bed-mesh-session";
 const MODE_KEY = "bed-mesh-photo-mode";
@@ -276,15 +276,29 @@ function downloadMesh() {
                 Row 0 is the bed front (logo edge), column 0 the left; + raises the nozzle.
               </CardDescription>
             </div>
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              aria-label="Close photo correction"
-              class="shrink-0 text-muted-foreground hover:text-foreground"
-              @click="emit('close')"
-            >
-              <X class="h-4 w-4" />
-            </Button>
+            <div class="flex shrink-0 items-center gap-1">
+              <Button
+                variant="outline"
+                size="sm"
+                class="h-7 gap-1.5 px-2.5 text-xs"
+                data-testid="open-ladder"
+                title="Measure the Z error per zone in one print (ladder test)"
+                aria-label="Ladder test"
+                @click="emit('ladder')"
+              >
+                <Layers class="h-3.5 w-3.5" />
+                <span>Ladder test</span>
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-label="Close photo correction"
+                class="shrink-0 text-muted-foreground hover:text-foreground"
+                @click="emit('close')"
+              >
+                <X class="h-4 w-4" />
+              </Button>
+            </div>
           </div>
         </CardHeader>
 

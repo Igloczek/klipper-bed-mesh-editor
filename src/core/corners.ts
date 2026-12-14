@@ -88,7 +88,20 @@ export function largestComponent(mask: Uint8Array, w: number, h: number): Uint8A
   return out;
 }
 
-function foregroundMask(img: RgbaImage, mode: PhotoMode): Uint8Array {
+/** Morphological closing (dilate then erode) with a square of radius r, via box sums. */
+export function closeMask(mask: Uint8Array, w: number, h: number, r: number): Uint8Array {
+  if (r <= 0) return mask;
+  const f = Float32Array.from(mask);
+  const dil = boxBlur(f, w, h, r);
+  const d = new Float32Array(w * h);
+  for (let i = 0; i < w * h; i++) d[i] = dil[i] > 1e-6 ? 1 : 0;
+  const ero = boxBlur(d, w, h, r);
+  const out = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) out[i] = ero[i] > 1 - 1e-6 ? 1 : 0;
+  return out;
+}
+
+function foregroundMask(img: RgbaImage, mode: PhotoMode, closeRadius = 0): Uint8Array {
   const { width: w, height: h, data } = img;
   const n = w * h;
   const mask = new Uint8Array(n);
@@ -101,6 +114,8 @@ function foregroundMask(img: RgbaImage, mode: PhotoMode): Uint8Array {
     const wb = boxBlur(warm, w, h, 2);
     const lb = boxBlur(L, w, h, 2);
     for (let i = 0; i < n; i++) mask[i] = wb[i] > 4 && lb[i] > 90 && lb[i] < 235 ? 1 : 0;
+    // A ladder sheet is many strips with thin gaps: close them into one blob.
+    if (closeRadius > 0) return largestComponent(closeMask(mask, w, h, closeRadius), w, h);
   } else {
     // Bed plate + sheet are much brighter than the dark printer frame.
     const L = luma(img);
@@ -226,11 +241,11 @@ function intersect(l1: Line, l2: Line): Point {
 }
 
 /** Detect the sheet quad in image pixel coordinates (TL, TR, BR, BL as seen in the image). */
-export function detectQuad(img: RgbaImage, mode: PhotoMode): QuadTLTRBRBL {
+export function detectQuad(img: RgbaImage, mode: PhotoMode, opts: { closeRadius?: number } = {}): QuadTLTRBRBL {
   const { image: small, scale } = downscale(img, WORK_SIZE);
   const w = small.width;
   const h = small.height;
-  const mask = foregroundMask(small, mode);
+  const mask = foregroundMask(small, mode, opts.closeRadius ?? 0);
   const coarse = diagonalExtremes(mask, w, h);
   const L = boxBlur(luma(small), w, h, 1);
   const c = {

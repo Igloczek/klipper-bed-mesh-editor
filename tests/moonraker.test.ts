@@ -145,14 +145,24 @@ describe("MCP tool surface", () => {
   it("hides printer tools without MOONRAKER_URL", async () => {
     const c = await connect({});
     const names = (await c.listTools()).tools.map((t) => t.name).sort();
-    expect(names).toEqual(["correct_mesh", "get_history"]);
+    expect(names).toEqual(["analyze_ladder", "correct_mesh", "generate_ladder_test", "get_history", "prepare_ladder_gcode"]);
   });
 
   it("exposes exactly the safe printer tools with MOONRAKER_URL", async () => {
     mock = startMockMoonraker(fakePrinterCfg(block), new Uint8Array([1]));
     const c = await connect({ MOONRAKER_URL: mock.url });
     const names = (await c.listTools()).tools.map((t) => t.name).sort();
-    expect(names).toEqual(["apply_mesh", "capture_bed", "correct_mesh", "get_history", "get_mesh", "printer_status"]);
+    expect(names).toEqual([
+      "analyze_ladder",
+      "apply_mesh",
+      "capture_bed",
+      "correct_mesh",
+      "generate_ladder_test",
+      "get_history",
+      "get_mesh",
+      "prepare_ladder_gcode",
+      "printer_status",
+    ]);
     const res = (await c.callTool({ name: "get_mesh", arguments: {} })) as { content: { text: string }[] };
     expect(res.content[0].text).toContain("[bed_mesh auto]");
     const st = (await c.callTool({ name: "printer_status", arguments: {} })) as { content: { text: string }[] };

@@ -7,6 +7,8 @@ import { bytesToBase64, decodeImage } from "@/core/image";
 import type { PhotoMode } from "@/core/types";
 import { loadSession, sanitizeSessionName } from "./historyStore";
 import { describeCorrection, runCorrection } from "./service";
+import { describeLadder, generateLadder, loadLayout, runLadderAnalysis } from "./ladder";
+import { prepareLadderGcode } from "@/core/ladder/gcode";
 import { VERSION } from "./version";
 
 /** URL path ("/index.html", "/assets/x.js") -> file to serve. */
@@ -57,6 +59,44 @@ export async function handleApi(req: Request, url: URL): Promise<Response> {
         options: { maxDelta: num(form.get("maxDelta")), mmPerUnit: num(form.get("mmPerUnit")) },
       });
       return json({ ...describeCorrection(res), annotatedPng: bytesToBase64(res.result.annotatedPng) });
+    }
+    if (url.pathname === "/api/ladder/generate" && req.method === "POST") {
+      const p = (await req.json()) as Record<string, unknown>;
+      const n = (k: string) => (p[k] === undefined || p[k] === null || p[k] === "" ? undefined : Number(p[k]));
+      const offsets = Array.isArray(p.offsets) ? p.offsets.map(Number) : undefined;
+      const r = await generateLadder({
+        bedX: Number(p.bedX),
+        bedY: Number(p.bedY),
+        zonesX: n("zonesX"),
+        zonesY: n("zonesY"),
+        offsets,
+        layerHeight: n("layerHeight"),
+        patchSize: n("patchSize"),
+        gap: n("gap"),
+        margin: n("margin"),
+      });
+      return json({ layout: r.layout, threemf: bytesToBase64(r.threemf) });
+    }
+    if (url.pathname === "/api/ladder/prepare" && req.method === "POST") {
+      // In-memory only: the browser uploads the G-code and downloads the result.
+      const form = await req.formData();
+      const layout = await loadLayout(JSON.parse(String(form.get("layout") ?? "null")));
+      const gcode = new TextDecoder().decode(await fileBytes(form, "gcode"));
+      const { gcode: out, ...summary } = prepareLadderGcode(gcode, layout);
+      return json({ ...summary, gcode: out });
+    }
+    if (url.pathname === "/api/ladder/analyze" && req.method === "POST") {
+      const form = await req.formData();
+      const cornersRaw = form.get("corners");
+      const res = await runLadderAnalysis({
+        image: await fileBytes(form, "image"),
+        layout: JSON.parse(String(form.get("layout") ?? "null")),
+        meshText: String(form.get("mesh") ?? ""),
+        corners: typeof cornersRaw === "string" && cornersRaw ? JSON.parse(cornersRaw) : undefined,
+        maxDelta: num(form.get("maxDelta")),
+        session: (form.get("session") as string | null) || undefined,
+      });
+      return json({ ...describeLadder(res), annotatedPng: bytesToBase64(res.result.annotatedPng!) });
     }
     if (url.pathname === "/api/history" && req.method === "GET") {
       const name = url.searchParams.get("session") ?? "";

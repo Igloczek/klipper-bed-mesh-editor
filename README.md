@@ -8,6 +8,8 @@ A local app for tuning a Klipper bed mesh by hand when the probe can't be truste
 
 It runs as a **local web UI** and as an **MCP server**, so an AI agent can run the same loop. Everything stays on your machine. Nothing is hosted.
 
+**New in 1.1: the ladder test.** One print measures the Z error of every bed zone in millimetres, so a full tuning takes at most three prints (see [Ladder test](#ladder-test-three-print-workflow)).
+
 ## What the classifier looks for
 
 | Class | Appearance | Correction |
@@ -63,6 +65,36 @@ Open the app and click **Photo fix** (or *Analyse a Test Print Photo*), then:
 
 The existing grid editor, image overlay, Backlight mode and STL generator are all still there.
 
+## Ladder test (three-print workflow)
+
+The uniform sheet tells you *which way* each point is off, not *by how much*. The ladder test measures the amount:
+
+1. **Ladder print.** The bed is split into zones (default 4×4, about 60 mm each). Each zone is one solid square of touching 12 mm patches, a 5×5 [Latin square](https://en.wikipedia.org/wiki/Latin_square) of Z offsets `-0.08, -0.04, 0, +0.04, +0.08` mm: every offset appears once in every row and every column, so a tilt inside the zone cancels out, and every zone uses a different square. In each zone some patches come out too close (ridges), some too high (gaps), and the error is where they cross. Fitting a plane `e0 + gx·x + gy·y` per zone also recovers the slope inside the zone. The zone planes are blended continuously onto the mesh points (clamped to ±0.15 mm by default) to give the corrected mesh.
+2. **Uniform sheet** with that mesh, analysed with **Photo fix** for the remaining small errors. The ladder's own patches also calibrate mm per badness unit for this step when you use the same session.
+3. **Final uniform sheet** to confirm.
+
+How the offsets get into the print: every patch is a separate named object (`L_z<zx>_<zy>_r<i>c<j>_<offset>`, e.g. `L_z1_2_r3c0_p04`). You slice the 3MF with your normal OrcaSlicer profiles (no saved profile changes, no post-processing scripts), and `prepare_ladder_gcode` inserts `SET_GCODE_OFFSET Z_ADJUST=<delta> MOVE=1` lines around each object's G-code:
+
+- **Patch:** set to the patch's offset just before its first extrusion, after the travel to it.
+- **Travel:** lift to `max(0, largest offset)` after the patch's wipe, so the nozzle never drags through a patch that was printed higher. This matters when z-hop is off in the profile.
+- **Anything else:** return to 0 before it runs (brim ears, skirt, end G-code, any other command).
+
+`Z_ADJUST` is relative, so a base offset from you or a macro is kept. The cumulative adjustment ends at exactly 0. Every original line is kept byte for byte, and the result is re-simulated line by line before it is written. Labels can be Klipper `EXCLUDE_OBJECT_START/END` (Orca "Exclude objects") or Orca's `; printing object …` comments (Orca "Label objects", on by default for Klipper printers).
+
+Practicality of the default (400 objects), checked with OrcaSlicer on a 245×245 bed:
+
+- **Slicing:** import about 2 s, slice about 3 s; estimated print 51 min, 14 g.
+- **G-code:** about 1.5 MB, with 400 `EXCLUDE_OBJECT_DEFINE` lines (63 KB).
+- **Offset lines:** `prepare_ladder_gcode` takes about 40 ms and adds 896 `SET_GCODE_OFFSET … MOVE=1` lines.
+
+Each of those lines is a small Z move, so the result depends on your Z axis repeating 0.04 mm steps. Choose the offsets to match: a wider ladder (e.g. `[-0.16, -0.08, 0, 0.08, 0.16]`) needs coarser steps, and analysis suggests one when a zone is out of range.
+
+**Photo:** peel the sheet and photograph it **backlit** (Backlight mode), front edge at the bottom if possible. Rotation and mirroring are found from the fiducial, a missing back corner of one patch in the front-left zone.
+
+**Sign convention:** if the patch printed at offset `o` looks right, the nozzle there is too close by `o`, so the mesh delta is `+o` (a positive delta raises the nozzle).
+
+In the web UI: **Photo fix → Ladder test**, then (1) download the 3MF and layout, (2) choose the sliced G-code to get the prepared file, (3) analyse the photo.
+
 ## MCP server
 
 ```sh
@@ -96,11 +128,14 @@ Claude Desktop, Cursor, or any client with a JSON config:
 | Tool | What it does |
 |---|---|
 | `correct_mesh(mesh_text, image_path \| image_base64, mode, corners?, rotation?, flip?, session?, max_delta?, mm_per_unit?)` | Corrected `[bed_mesh]` block, delta grid, per-cell class and confidence, and the path of an annotated PNG (also attached as an image) |
-| `get_history(session)` | Stored iterations of a session |
+| `get_history(session)` | Stored iterations (and ladder analyses) of a session |
+| `generate_ladder_test(bed_x, bed_y, zones_x?, zones_y?, offsets?, patch_size?, layer_height?, gap?, margin?, out_dir?)` | Writes the ladder 3MF (one named object per patch) and its layout JSON |
+| `prepare_ladder_gcode(gcode_path, layout, out_path?)` | Writes a **new** G-code file with per-patch `SET_GCODE_OFFSET Z_ADJUST=… MOVE=1` lines. Fails and writes nothing when labels are missing, an object is unknown, the layout does not match, the offsets would not return to 0, or any \|offset\| > 0.20 mm. Does not upload or start anything |
+| `analyze_ladder(image_path \| image_base64, layout, mesh_text, corners?, max_delta?, session?)` | Per-zone error (plane fit, confidence, out-of-range direction), mesh delta grid, corrected mesh and annotated PNG; clamp ±0.15 mm by default (max 0.20) |
 | `printer_status` * | Read-only Klipper state, print state and loaded mesh profile |
 | `get_mesh(profile?)` * | Read-only: the `[bed_mesh]` block from `printer.cfg` via the Moonraker file API |
 | `capture_bed` * | Only when idle. Runs `G28`, `G90`, `G1 Z150 F600`, `G1 X-3 Y135 F6000`, `M400`, then saves a webcam snapshot |
-| `apply_mesh(mesh_text)` * | Only when idle, only `[bed_mesh auto]`, and no point may move more than ±0.10 mm from the mesh in `printer.cfg`. Backs up `printer.cfg`, replaces **only** the point rows of `[bed_mesh auto]` (every other line is kept from the printer copy), uploads it, runs `FIRMWARE_RESTART`, then `G28` (so `idle_timeout` keeps working), and verifies the stored `auto` profile. The active profile is reported separately, since Klipper may not load one until a print starts |
+| `apply_mesh(mesh_text, max_delta?)` * | Only when idle, only `[bed_mesh auto]`, and no point may move more than ±`max_delta` (default 0.10 mm, hard cap 0.20 mm; pass more only for a ladder correction) from the mesh in `printer.cfg`. Backs up `printer.cfg`, replaces **only** the point rows of `[bed_mesh auto]` (every other line is kept from the printer copy), uploads it, runs `FIRMWARE_RESTART`, then `G28` (so `idle_timeout` keeps working), and verifies the stored `auto` profile. The active profile is reported separately, since Klipper may not load one until a print starts |
 
 \* Available only when `MOONRAKER_URL` is set. No tool can start a print, send arbitrary G-code, or change anything in `printer.cfg` outside the point rows of `[bed_mesh auto]`.
 
@@ -122,7 +157,7 @@ bun install
 bun test                      # unit tests, including classifier vs. labelled fixtures
 bun run typecheck             # vue-tsc -b (app + server + tests)
 bun run dev:server & bun run dev   # Vite UI with /api proxied to the local server
-bun scripts/mcp-smoke.ts      # spawn the MCP server, call correct_mesh on a fixture
+bun scripts/mcp-smoke.ts      # spawn the MCP server, call correct_mesh and the three ladder tools on fixtures
 bun run compile               # binary for this machine -> release/
 bun run compile:all           # darwin-arm64, darwin-x64, linux-x64, windows-x64
 ```

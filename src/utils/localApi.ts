@@ -68,3 +68,89 @@ export function correct(p: PhotoParams & { mesh: string; corners: SheetCorners |
   if (p.maxDelta !== undefined) form.append("maxDelta", String(p.maxDelta));
   return call<CorrectionResponse>("/api/correct", form);
 }
+
+// ---- ladder test (types are structural copies; the UI must not import src/core/ladder/analyze)
+
+/** The layout JSON from generate (opaque to the UI apart from a few fields). */
+export interface LadderLayoutJson {
+  kind: "klipper-bed-mesh-ladder";
+  version: number;
+  params: { bedX: number; bedY: number; zonesX: number; zonesY: number; offsets: number[]; layerHeight: number };
+  patch: number;
+  patches: unknown[];
+  [k: string]: unknown;
+}
+
+export interface LadderGenerateParams {
+  bedX: number;
+  bedY: number;
+  zonesX?: number;
+  zonesY?: number;
+  offsets?: number[];
+  patchSize?: number;
+}
+
+export async function ladderGenerate(p: LadderGenerateParams): Promise<{ layout: LadderLayoutJson; threemf: string }> {
+  const res = await fetch("/api/ladder/generate", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(p),
+  });
+  const body = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+  if (!res.ok) throw new Error(body.error ?? `HTTP ${res.status}`);
+  return body;
+}
+
+export interface LadderPrepareResponse {
+  gcode: string;
+  format: "exclude_object" | "comment";
+  objects: { name: string; offset: number; segments: number }[];
+  inserted: number;
+  lift: number;
+  maxAbsOffset: number;
+}
+
+export function ladderPrepare(gcode: File, layout: LadderLayoutJson) {
+  const form = new FormData();
+  form.append("gcode", gcode);
+  form.append("layout", JSON.stringify(layout));
+  return call<LadderPrepareResponse>("/api/ladder/prepare", form);
+}
+
+export interface LadderZoneJson {
+  zx: number;
+  zy: number;
+  delta: number;
+  status: "ok" | "out_of_range" | "uncertain";
+  direction?: "raise" | "lower";
+  edge?: "raise" | "lower";
+  confidence: number;
+  residual: number;
+  gx: number;
+  gy: number;
+  gradientFitted: boolean;
+}
+
+export interface LadderAnalyzeResponse {
+  mesh: string;
+  meshName: string;
+  deltas: number[][];
+  summary: { zones: number; ok: number; outOfRange: number; uncertain: number; maxRaise: number; maxLower: number };
+  suggestion: string | null;
+  mmPerUnit: number | null;
+  orientation: { score: number; margin: number; agreesWithCorners: boolean };
+  options: { maxDelta: number };
+  session?: { name: string; ladder: number; file: string };
+  zones: LadderZoneJson[];
+  annotatedPng: string;
+}
+
+export function ladderAnalyze(p: { image: File; layout: LadderLayoutJson; mesh: string; session: string; maxDelta?: number }) {
+  const form = new FormData();
+  form.append("image", p.image);
+  form.append("layout", JSON.stringify(p.layout));
+  form.append("mesh", p.mesh);
+  if (p.session) form.append("session", p.session);
+  if (p.maxDelta !== undefined) form.append("maxDelta", String(p.maxDelta));
+  return call<LadderAnalyzeResponse>("/api/ladder/analyze", form);
+}
