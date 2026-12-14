@@ -157,10 +157,12 @@ function meanIn(L: Float32Array, S: number, t: (u: number, w: number) => [number
  * Score each of the 8 orientations by how much brighter (= empty, the screen
  * shows through) the fiducial window is than the strip next to it.
  */
-function orientationScores(rect: RgbaImage, layout: LadderLayout): number[] {
+function orientationScores(rect: RgbaImage, layout: LadderLayout, shift: ShiftField | null = null): number[] {
   const S = rect.width;
   const L = luma(rect);
-  const f = layout.fiducial;
+  // Where the lattice registration puts the fiducial (the shift is ~0 on a rotated/mirrored sheet: the lattice is symmetric).
+  const d = shift ? shift((layout.fiducial.x0 + layout.fiducial.x1) / 2, (layout.fiducial.y0 + layout.fiducial.y1) / 2) : { dx: 0, dy: 0 };
+  const f = { x0: layout.fiducial.x0 + d.dx, x1: layout.fiducial.x1 + d.dx, y0: layout.fiducial.y0 + d.dy, y1: layout.fiducial.y1 + d.dy };
   const a = bedToUW(layout, f.x0, f.y1);
   const b = bedToUW(layout, f.x1, f.y0);
   const du = (b.u - a.u) * 0.25;
@@ -295,13 +297,15 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
   const rowsY = [...new Set(layout.patches.map((p) => `${p.cell.y0},${p.cell.y1}`))].map((k) => k.split(",").map(Number));
   const rib = layout.params.rib;
   const step = 1 / Math.max(pxX, pxY);
-  // A rib shifted by more than half a cell would be mistaken for its neighbour: stay well inside that.
-  const search = Math.min(LATTICE_SEARCH, layout.patch / 2 - rib / 2 - 0.3);
+  // Profile window: up to (nearly) the midpoint between ribs. A rib counts only if its whole dark run lies
+  // inside it, so its centre is within `search` = window − rib/2; a neighbouring rib (a cell away) cannot be.
+  const window = Math.min(LATTICE_SEARCH + rib / 2, layout.patch / 2 - 0.3);
+  const search = window - rib / 2;
   // One seam segment: profile across it, averaged along the segment.
   const measure = (pos: number, a0: number, a1: number, vertical: boolean) => {
     const prof: number[] = [];
     const ts: number[] = [];
-    for (let t = -search; t <= search + 1e-9; t += step) {
+    for (let t = -window; t <= window + 1e-9; t += step) {
       let sum = 0;
       let n = 0;
       for (let a = a0 + rib; a <= a1 - rib; a += step * 2) {
@@ -315,7 +319,7 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
       prof.push(sum / n);
       ts.push(t);
     }
-    // Smooth over about a third of the rib width, then the darkest point.
+    // Smooth over about a third of the rib width, then the dark run around the darkest point.
     const r = Math.max(1, Math.round((rib / 3) * Math.max(pxX, pxY)));
     const sm = prof.map((_, i) => {
       let s2 = 0;
@@ -329,11 +333,20 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
     let best = 0;
     for (let i = 1; i < sm.length; i++) if (sm[i] < sm[best]) best = i;
     const sorted = [...sm].sort((p, q) => p - q);
-    const median = sorted[sorted.length >> 1];
-    // The rib must be clearly darker than the patches either side, and not at the search edge.
-    if (median <= 0 || (median - sm[best]) / median < LATTICE_MIN_CONTRAST) return null;
-    if (best < r || best > sm.length - 1 - r) return null;
-    return ts[best];
+    // Patch level: the 75th percentile (a wide rib can fill most of the profile, pulling the median down).
+    const patchLevel = sorted[Math.floor(sorted.length * 0.75)];
+    // The rib must be clearly darker than the patches either side.
+    if (patchLevel <= 0 || (patchLevel - sm[best]) / patchLevel < LATTICE_MIN_CONTRAST) return null;
+    // Its run (darker than halfway to the patch level) must end inside the window on both sides;
+    // its centre (not the darkest point: a wide rib is a flat plateau) is the rib's position.
+    const thr = (sm[best] + patchLevel) / 2;
+    let lo = best;
+    let hi = best;
+    while (lo > 0 && sm[lo - 1] < thr) lo--;
+    while (hi < sm.length - 1 && sm[hi + 1] < thr) hi++;
+    if (lo === 0 || hi === sm.length - 1) return null;
+    const centre = (ts[lo] + ts[hi]) / 2;
+    return Math.abs(centre) <= search ? centre : null;
   };
   const mx: { x: number; y: number; v: number }[] = [];
   const my: { x: number; y: number; v: number }[] = [];
@@ -912,10 +925,7 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
   if (input.corners) {
     corners = input.corners;
     cornersSource = "manual";
-    const scores = orientationScores(rectify(image, corners, 384), layout);
-    const best = scores.indexOf(Math.max(...scores));
-    const sorted = [...scores].sort((a, b) => b - a);
-    orientation = { score: round3(scores[0]), margin: round3(scores[0] - sorted[1]), agreesWithCorners: best === 0 };
+    orientation = { score: 0, margin: 0, agreesWithCorners: true }; // set after the lattice registration below
   } else {
     const loc = locateLadder(image, layout);
     corners = loc.corners;
@@ -925,6 +935,14 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
 
   const rect = rectify(image, corners, LADDER_ANALYSIS_SIZE);
   const reg = registerLattice(rect, layout);
+  if (cornersSource === "manual") {
+    // Manual corners: check them against the fiducial, where the lattice registration puts it.
+    const scores = orientationScores(rect, layout, reg.field);
+    const best = scores.indexOf(Math.max(...scores));
+    const sorted = [...scores].sort((a, b) => b - a);
+    orientation = { score: round3(scores[0]), margin: round3(scores[0] - sorted[1]), agreesWithCorners: best === 0 };
+  }
+  const orientationRefused = cornersSource === "manual" && !orientation.agreesWithCorners;
   const scores = patchScores(rect, layout, reg.field);
   const { offsets } = layout.params;
   const offsetStep = (offsets[offsets.length - 1] - offsets[0]) / (offsets.length - 1);
@@ -941,8 +959,9 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
       };
     });
     const fit0 = fitZone(samples, offsetStep, gMax);
-    // With the frame, scores from windows that may sit on the ribs are not trusted.
-    const fit = layout.frame && !reg.info.applied ? { ...fit0, status: "uncertain" as const, confidence: 0 } : fit0;
+    // With the frame, scores from windows that may sit on the ribs are not trusted; nor any score
+    // when manual corners disagree with the fiducial (rotated/mirrored: the lattice is symmetric).
+    const fit = (layout.frame && !reg.info.applied) || orientationRefused ? { ...fit0, status: "uncertain" as const, confidence: 0 } : fit0;
     return {
       zx: zone.zx,
       zy: zone.zy,
@@ -999,6 +1018,11 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
           (!layout.frame && wider[wider.length - 1] > frameCeil + 1e-9 ? ` with frame: false again (with the frame the highest offset is limited to ${frameCeil} mm)` : "")
         : "") +
       (limits.length ? `; this ladder ${limits.join("; and ")}.` : ".");
+  }
+  if (orientationRefused) {
+    suggestion =
+      (suggestion ? suggestion + " " : "") +
+      "The fiducial (the notch in the front-left zone) says the given corners are rotated or mirrored, so every zone is reported uncertain: check which corner is which (front-left = the bed's front-left), or omit corners to detect them.";
   }
   if (layout.frame && (!reg.info.applied || reg.info.note)) {
     suggestion =

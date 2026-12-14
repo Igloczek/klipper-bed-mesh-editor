@@ -218,7 +218,8 @@ export function validateParams(p: LadderParams): LadderParams {
   num("gap", 0, 3);
   num("margin", 0, 50);
   if (typeof p.frame !== "boolean") throw new Error(`frame must be true or false (got ${p.frame})`);
-  num("band", 1, 20);
+  // At least 3 mm: the analysis anchors the (periodic) lattice on the band, which must be wider than a rib.
+  num("band", 3, 20);
   num("strip", 0.4, 5);
   num("rib", 0.8, 6);
   if (p.frame) {
