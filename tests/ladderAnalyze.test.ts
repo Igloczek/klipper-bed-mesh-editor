@@ -283,6 +283,8 @@ describe("analyze_ladder on a synthetic backlit photo", () => {
       const dy = my * ppm;
       const corners = { frontLeft: { x: 260 + dx, y: 1400 + dy }, frontRight: { x: 1560 + dx, y: 1380 + dy }, backRight: { x: 1500 + dx, y: 110 + dy }, backLeft: { x: 300 + dx, y: 90 + dy } };
       const r = analyzeLadder({ image: img, layout: narrow, mesh, corners, annotate: false });
+      // Refused by the lattice registration itself (the band check), not only by the fiducial.
+      expect(r.registration?.applied).toBe(false);
       expect(r.summary.uncertain).toBe(r.zones.length);
       expect(r.deltas.flat().every((v) => v === 0)).toBe(true);
     }
@@ -308,6 +310,8 @@ describe("analyze_ladder on a synthetic backlit photo", () => {
       const dy = my * ppm;
       const corners = { frontLeft: { x: 260 + dx, y: 1400 + dy }, frontRight: { x: 1560 + dx, y: 1380 + dy }, backRight: { x: 1500 + dx, y: 110 + dy }, backLeft: { x: 300 + dx, y: 90 + dy } };
       const r = analyzeLadder({ image: img, layout: wide, mesh, corners, annotate: false });
+      expect(r.registration?.applied).toBe(false);
+      expect(r.registration?.note ?? "").toMatch(/outer band is not where/);
       expect(r.summary.uncertain).toBe(r.zones.length);
       expect(r.deltas.flat().every((v) => v === 0)).toBe(true);
       expect(r.zones.every((z) => z.edge === undefined && z.direction === undefined)).toBe(true);

@@ -906,11 +906,11 @@ export interface LadderAnalyzeInput {
   annotate?: boolean;
 }
 
-/** Largest in-zone gradient the fit considers, mm/mm: 3/4 of the ladder's span across one zone, at most 0.004. */
 /** Manual corners: the fiducial must score at least this, and beat every other orientation by this much. */
 const MANUAL_FIDUCIAL_MIN_SCORE = 0.15;
 const MANUAL_FIDUCIAL_MIN_MARGIN = 0.1;
 
+/** Largest in-zone gradient the fit considers, mm/mm: 3/4 of the ladder's span across one zone, at most 0.004. */
 export function maxZoneGradient(layout: LadderLayout) {
   const o = layout.params.offsets;
   const zoneSize = layout.patch * o.length;

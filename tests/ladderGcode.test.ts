@@ -181,8 +181,7 @@ function assertSafe(gcode: string, l: LadderLayout) {
       // If the object whose label came first is excluded, a lift inside its block does not move: it must be in force at the label.
       if (patchSeen && !samePatch && labelSince && curAtLabel !== lift) throw new Error(`lift only inside an object's block (${curAtLabel} µm at its label): ${line}`);
     } else if (k === "other") {
-      wipeOk = false;
-      wipe1 = false;
+      wipeOk = false; // wipe1 stays: a command does not move the nozzle
       // Commands after a patch: at the lift, or where the nozzle clears everything at a non-negative offset.
       if (patchSeen && !ended && cur !== lift && !(cur >= 0 && clear)) throw new Error(`command at ${cur} µm instead of the lift ${lift}: ${line}`);
       if (patchSeen && !ended && labelSince && !(cur >= 0 && clear) && curAtLabel !== lift) throw new Error(`command lifted only inside an object's block (${curAtLabel} µm at its label): ${line}`);
@@ -592,15 +591,25 @@ describe("prepare_ladder_gcode: z-hop, slope lift and macros (council review v1.
     }
   });
 
-  it("no travel after the wipe (the wipe ends over the patch just printed): lowering is refused in both formats", () => {
+  it("no travel after the wipe (the wipe ends over the patch just printed): lowering is refused in both formats, also with a command before the wipe", () => {
     const real = validateLayout(JSON.parse(fixtureText("ladder-small-layout.json")));
     const lift = Math.round(Math.max(0, ...real.patches.map((p) => p.offset)) * 1000);
-    // Drop the plain X/Y travels between the wipe after L_z0_1_r2c1_p04 (+0.04) and the next extrusion (L_z0_1_r1c1_p00, 0).
-    const dropTravels = (text: string) => {
-      const lines = text.split("\n");
+    const stopOf = (lines: string[]) => {
       const stop = lines.findIndex((l) => l.startsWith("; stop printing object L_z0_1_r2c1_p04 "));
       expect(stop).toBeGreaterThan(0);
-      const wipeEnd = lines.findIndex((l, i) => i > stop && l === ";WIPE_END");
+      return stop;
+    };
+    // A command (it does not move the nozzle) between L_z0_1_r2c1_p04 (+0.04) and its wipe.
+    const insertCommand = (text: string) => {
+      const lines = text.split("\n");
+      const stop = stopOf(lines);
+      lines.splice(lines.findIndex((l, i) => i > stop && l === ";WIPE_START"), 0, "SET_RETRACTION RETRACT_LENGTH=0.8");
+      return lines.join("\n");
+    };
+    // Drop the plain X/Y travels between that wipe and the next extrusion (L_z0_1_r1c1_p00, 0).
+    const dropTravels = (text: string) => {
+      const lines = text.split("\n");
+      const wipeEnd = lines.findIndex((l, i) => i > stopOf(lines) && l === ";WIPE_END");
       let dropped = 0;
       for (let i = wipeEnd + 1; i < lines.length && !/^G1 [^;]*E[.\d]/.test(lines[i]); )
         if (/^G1 X\S+ Y\S+( F\d+)?$/.test(lines[i])) {
@@ -610,14 +619,16 @@ describe("prepare_ladder_gcode: z-hop, slope lift and macros (council review v1.
       expect(dropped).toBeGreaterThan(0);
       return lines.join("\n");
     };
-    for (const [file, fmt] of [["ladder-small-orca-labels.gcode", "comment"], ["ladder-small-orca-exclude.gcode", "exclude_object"]] as const) {
-      // Planner.
-      expect(() => prepareLadderGcode(dropTravels(fixtureText(file)), real)).toThrow(/no travel move before this extrusion/);
-      // Checker and the test-side check, on an output whose travels were removed after planning.
-      const out = dropTravels(prepareLadderGcode(fixtureText(file), real).gcode);
-      expect(() => checkSimulation(out, real, fmt, lift)).toThrow(/lowered in place/);
-      expect(() => assertSafe(out, real)).toThrow(/lowered in place/);
-    }
+    for (const [file, fmt] of [["ladder-small-orca-labels.gcode", "comment"], ["ladder-small-orca-exclude.gcode", "exclude_object"]] as const)
+      for (const command of [false, true]) {
+        const src = command ? insertCommand(fixtureText(file)) : fixtureText(file);
+        // Planner.
+        expect(() => prepareLadderGcode(dropTravels(src), real)).toThrow(/no travel move before this extrusion/);
+        // Checker and the test-side check, on an output whose travels were removed after planning.
+        const out = dropTravels(prepareLadderGcode(src, real).gcode);
+        expect(() => checkSimulation(out, real, fmt, lift)).toThrow(/lowered in place/);
+        expect(() => assertSafe(out, real)).toThrow(/lowered in place/);
+      }
   });
 
   it("comment format: the wipe after '; stop printing object' runs at the lift (outside the block, if Moonraker converts the labels)", () => {

@@ -454,6 +454,12 @@ export function prepareLadderGcode(gcode: string, layout: LadderLayout): Prepare
   /** Height of the last thing printed (nothing yet: -Infinity). */
   let lastPrinted = -Infinity;
   let endDone = false;
+  // Moved away from the last extrusion: by a travel outside the first wipe block after it (end label
+  // or not: that wipe ends over what was printed). Kept across commands, which do not move the nozzle.
+  // Only the first wipe block counts as staying put (Orca emits one).
+  let wipe1 = false;
+  let wipe1Done = true;
+  let moved = true;
   for (const c of constraints) {
     // Lines strictly between prev and c are travel or quiet.
     const prevIsExtrusion = prev.i >= 0 && kinds[prev.i] === "extrude";
@@ -461,16 +467,17 @@ export function prepareLadderGcode(gcode: string, layout: LadderLayout): Prepare
     let wipeDone = !prevIsExtrusion;
     let firstFree = -1;
     let lastTravel = -1;
-    // The first wipe block after an extrusion ends where it was printed, end label or not: it does not move away.
-    let wipe1 = false;
-    let wipe1Done = !prevIsExtrusion;
-    let movedAway = -1;
+    if (prevIsExtrusion) {
+      wipe1 = false;
+      wipe1Done = false;
+      moved = false;
+    }
     for (let i = prev.i + 1; i < c.i; i++) {
       if (!wipe1Done) {
         if (WIPE_START.test(lines[i])) wipe1 = true;
         else if (WIPE_END.test(lines[i]) && wipe1) wipe1Done = true;
       }
-      if (kinds[i] === "travel" && movedAway < 0 && (wipe1Done || !wipe1)) movedAway = i;
+      if (kinds[i] === "travel" && (wipe1Done || !wipe1)) moved = true;
       // A wipe after the object's end label runs outside its block (Moonraker can
       // turn comment labels into EXCLUDE_OBJECT): it is an ordinary travel then.
       if (!wipeDone && endSinceExtrusion[i]) wipeDone = true;
@@ -501,7 +508,7 @@ export function prepareLadderGcode(gcode: string, layout: LadderLayout): Prepare
     const at = lastTravel >= 0 ? lastTravel + 1 : c.i;
     // Never lower the nozzle in place below what it has just printed: a
     // downward change needs a travel away first.
-    if (c.i < lines.length && c.value !== OTHER && c.value < cur && c.value < lastPrinted && movedAway < 0 && prev.i >= 0) {
+    if (c.i < lines.length && c.value !== OTHER && c.value < cur && c.value < lastPrinted && !moved && prev.i >= 0) {
       throw new Error(
         `Line ${c.i + 1}: no travel move before this extrusion, so lowering the nozzle to ${fmtUm(c.value)} mm would happen on top of what was just printed; refusing`,
       );
@@ -712,8 +719,7 @@ export function checkSimulation(gcode: string, layout: LadderLayout, format: Lab
       if (cur !== want && !skipped) fail(`command at ${fmtUm(cur)} mm instead of ${fmtUm(want)} mm`, l);
       if (patchSeen && !skipped && labelSinceExtrusion && curAtLabel !== liftUm) fail(`lift for this command after an object label, not before it (${fmtUm(curAtLabel)} mm at the label; an excluded object would not move)`, l);
       last = { value: want, occ: -1, extrusion: false };
-      wipeOpen = false;
-      wipe1Open = false;
+      wipeOpen = false; // a command does not move the nozzle: wipe1Open stays
     } else if (kind === "travel") {
       // The first wipe ends over what was just printed: it never counts as moving away.
       if (!(wipe1Open && inWipe)) {

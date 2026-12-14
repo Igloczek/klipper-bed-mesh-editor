@@ -285,7 +285,7 @@ export function createMcpServer(
         corners: z
           .object({ frontLeft: point, frontRight: point, backRight: point, backLeft: point })
           .optional()
-          .describe("Manual sheet corners in image pixels, named by bed position. Skips auto-detection and the fiducial search."),
+          .describe("Manual sheet corners in image pixels, named by bed position. Skips auto-detection; they are still checked against the fiducial, and if it is not clearly where they put it (rotated, mirrored or shifted corners) every zone is reported uncertain."),
         max_delta: z.number().positive().max(LADDER_MAX_DELTA_CAP).optional().describe(`Clamp, mm (default ${LADDER_DEFAULT_MAX_DELTA}).`),
         session: z.string().optional().describe("History session name; also stores the ladder's mm-per-unit calibration, which correct_mesh uses for later BACKLIT photos in this session."),
       },
@@ -307,13 +307,13 @@ export function createMcpServer(
         const head = [
           `Corrected mesh [bed_mesh ${d.meshName}] — ${s.ok}/${s.zones} zones OK, ${s.outOfRange} out of range, ${s.uncertain} uncertain.`,
           `Max raise +${s.maxRaise.toFixed(3)} mm, max lower ${s.maxLower.toFixed(3)} mm (clamp ±${d.options.maxDelta}).`,
-          `Corners (${d.cornersSource}): ${JSON.stringify(d.corners)}; fiducial score ${d.orientation.score}, margin ${d.orientation.margin}${d.orientation.agreesWithCorners ? "" : " — WARNING: the fiducial suggests these corners are rotated/mirrored"}.`,
+          `Corners (${d.cornersSource}): ${JSON.stringify(d.corners)}; fiducial score ${d.orientation.score}, margin ${d.orientation.margin}${d.orientation.agreesWithCorners ? "" : " — WARNING: the fiducial is not where these corners put it (rotated, mirrored or shifted?)"}.`,
           d.registration
             ? d.registration.applied
               ? `Frame lattice: ${d.registration.found}/${d.registration.expected} ribs found; scoring windows re-registered (corners were off by up to ${d.registration.maxShiftMm} mm, fit residual ${d.registration.residualMm} mm).`
               : `WARNING: frame lattice not found (${d.registration.note}).`
             : "",
-          d.orientation.margin < 0.05 ? "WARNING: orientation is ambiguous (fiducial not clearly visible); check the annotated image or pass corners." : "",
+          d.cornersSource === "auto" && d.orientation.margin < 0.05 ? "WARNING: orientation is ambiguous (fiducial not clearly visible); check the annotated image or pass corners." : "",
           d.suggestion ? `Suggestion: ${d.suggestion}` : "",
           d.mmPerUnit ? `Measured mm per uniform-sheet badness unit: ${d.mmPerUnit}${d.session ? " (stored in the session for correct_mesh)" : ""}.` : "",
           `Annotated image: ${d.annotatedImagePath}`,
