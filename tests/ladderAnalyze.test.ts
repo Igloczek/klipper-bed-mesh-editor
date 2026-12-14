@@ -229,15 +229,27 @@ describe("analyze_ladder on a synthetic backlit photo", () => {
     }
   });
 
-  it("corners too far off to find the lattice: every zone uncertain (no silent wrong correction)", () => {
+  it("corners too far off, or a whole patch off (the lattice repeats): every zone uncertain, no silent wrong correction", () => {
     const img = renderLadderPhoto(layout, field);
-    const d = 4.5 * (1250 / (layout.sheet.x1 - layout.sheet.x0));
-    const shifted = { frontLeft: { x: 260 + d, y: 1400 + d }, frontRight: { x: 1560 + d, y: 1380 + d }, backRight: { x: 1500 + d, y: 110 + d }, backLeft: { x: 300 + d, y: 90 + d } };
-    const r = analyzeLadder({ image: img, layout, mesh, corners: shifted, annotate: false });
-    expect(r.registration?.applied).toBe(false);
-    expect(r.summary.uncertain).toBe(r.zones.length);
-    expect(r.deltas.flat().every((v) => v === 0)).toBe(true);
-    expect(r.suggestion).toMatch(/Lattice registration: only \d+ of \d+ frame ribs found/);
+    const ppm = 1250 / (layout.sheet.x1 - layout.sheet.x0);
+    const shift = (mx: number, my: number) => {
+      const dx = mx * ppm;
+      const dy = my * ppm;
+      return { frontLeft: { x: 260 + dx, y: 1400 + dy }, frontRight: { x: 1560 + dx, y: 1380 + dy }, backRight: { x: 1500 + dx, y: 110 + dy }, backLeft: { x: 300 + dx, y: 90 + dy } };
+    };
+    for (const [mx, my, why] of [
+      [4.5, 4.5, /only \d+ of \d+ frame ribs found/],
+      [8, 0, /only \d+ of \d+ frame ribs found/],
+      [0, 8, /only \d+ of \d+ frame ribs found/],
+      [layout.patch, 0, /outer band is not where/],
+      [0, layout.patch, /outer band is not where/],
+    ] as const) {
+      const r = analyzeLadder({ image: img, layout, mesh, corners: shift(mx, my), annotate: false });
+      expect(r.registration?.applied).toBe(false);
+      expect(r.summary.uncertain).toBe(r.zones.length);
+      expect(r.deltas.flat().every((v) => v === 0)).toBe(true);
+      expect(r.suggestion).toMatch(why);
+    }
   });
 
   it("without the frame (v1.1 geometry) the field is recovered too", () => {

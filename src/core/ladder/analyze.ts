@@ -210,6 +210,10 @@ export function locateLadder(img: RgbaImage, layout: LadderLayout) {
 
 /** Search range (mm) for a rib around its expected position (less on small cells: never reach the next rib). */
 export const LATTICE_SEARCH = 4.5;
+/** A rib must be this much darker (relative) than the median of its profile. */
+const LATTICE_MIN_CONTRAST = 0.1;
+/** Share of each axis's seams where a rib must be found. */
+const LATTICE_MIN_FOUND = 0.85;
 
 export interface LatticeRegistration {
   /** Seam segments where a rib was found / looked for. */
@@ -292,7 +296,7 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
   const rib = layout.params.rib;
   const step = 1 / Math.max(pxX, pxY);
   // A rib shifted by more than half a cell would be mistaken for its neighbour: stay well inside that.
-  const search = Math.min(LATTICE_SEARCH, layout.patch / 2 - rib);
+  const search = Math.min(LATTICE_SEARCH, layout.patch / 2 - rib / 2 - 0.3);
   // One seam segment: profile across it, averaged along the segment.
   const measure = (pos: number, a0: number, a1: number, vertical: boolean) => {
     const prof: number[] = [];
@@ -327,7 +331,7 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
     const sorted = [...sm].sort((p, q) => p - q);
     const median = sorted[sorted.length >> 1];
     // The rib must be clearly darker than the patches either side, and not at the search edge.
-    if (median <= 0 || (median - sm[best]) / median < 0.06) return null;
+    if (median <= 0 || (median - sm[best]) / median < LATTICE_MIN_CONTRAST) return null;
     if (best < r || best > sm.length - 1 - r) return null;
     return ts[best];
   };
@@ -343,7 +347,9 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
   }
   const expected = xs.length * rowsY.length + ys.length * colsX.length;
   const found = mx.length + my.length;
-  if (found < Math.max(6, expected * 0.5) || mx.length < 4 || my.length < 4) {
+  // Per axis: corners off by more than the search range on one axis still find
+  // every rib on the other one (and some neighbouring ribs on the shifted axis).
+  if (mx.length < Math.max(4, LATTICE_MIN_FOUND * xs.length * rowsY.length) || my.length < Math.max(4, LATTICE_MIN_FOUND * ys.length * colsX.length)) {
     return none(`only ${found} of ${expected} frame ribs found where the corners put them (corners off by more than ${search.toFixed(1)} mm, or a blurry/low-contrast photo), so every zone is reported uncertain`, found, expected);
   }
   const cx = (b.x0 + b.x1) / 2;
@@ -366,6 +372,62 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
   for (const p of layout.patches) {
     const c = { x: (p.cell.x0 + p.cell.x1) / 2, y: (p.cell.y0 + p.cell.y1) / 2 };
     maxShiftMm = Math.max(maxShiftMm, Math.hypot(fx(c.x, c.y), fy(c.x, c.y)));
+  }
+  if (maxShiftMm > search + 0.5) return none(`the fitted lattice shift (${maxShiftMm.toFixed(1)} mm) exceeds the search range (${search.toFixed(1)} mm): the corners are too far off, so every zone is reported uncertain`, found, expected);
+  // Absolute anchor: the lattice repeats every cell, so a whole-cell error
+  // would also register. The band does not repeat: just outside each block
+  // edge (band) must be darker than just inside (the first patches).
+  const band = layout.params.band;
+  const outerA = band - 0.3;
+  const outerB = Math.min(1.2, band / 2);
+  if (outerA > outerB + 0.2) {
+    let good = 0;
+    let tested = 0;
+    const edges: [number, number, boolean, number][] = [
+      [b.x0, -1, true, 0],
+      [b.x1, 1, true, 0],
+      [b.y0, -1, false, 0],
+      [b.y1, 1, false, 0],
+    ];
+    for (const [pos, out, vertical] of edges) {
+      let bandSum = 0;
+      let inSum = 0;
+      let nb = 0;
+      let ni = 0;
+      let tb = 0;
+      let ti = 0;
+      const a0 = vertical ? b.y0 : b.x0;
+      const a1 = vertical ? b.y1 : b.x1;
+      for (let a = a0 + 0.1 * (a1 - a0); a <= a1 - 0.1 * (a1 - a0); a += 1) {
+        const ex = vertical ? pos : a;
+        const ey = vertical ? a : pos;
+        const d = { dx: fx(ex, ey), dy: fy(ex, ey) };
+        for (let t = outerB; t <= outerA; t += step) {
+          const v = vertical ? at(pos + out * t + d.dx, a + d.dy) : at(a + d.dx, pos + out * t + d.dy);
+          tb++;
+          if (!Number.isNaN(v)) {
+            bandSum += v;
+            nb++;
+          }
+        }
+        for (let t = rib + 0.5; t <= rib + 3; t += step) {
+          const v = vertical ? at(pos - out * t + d.dx, a + d.dy) : at(a + d.dx, pos - out * t + d.dy);
+          ti++;
+          if (!Number.isNaN(v)) {
+            inSum += v;
+            ni++;
+          }
+        }
+      }
+      // A side whose band lies (mostly) outside the rectified image cannot be checked.
+      if (nb < tb / 2 || ni < ti / 2) continue;
+      tested++;
+      if (bandSum / nb < (1 - LATTICE_MIN_CONTRAST) * (inSum / ni)) good++;
+    }
+    // Every side in view: past a misplaced edge the sheet may end, and the dark surround would pass for the band.
+    if (tested < 2 || good < tested) {
+      return none(`the frame's outer band is not where the lattice fit puts it (${good} of ${tested} sides): the corners are probably off by a whole patch or more, so every zone is reported uncertain`, found, expected);
+    }
   }
   const info: LatticeRegistration = { found, expected, maxShiftMm: round3(maxShiftMm), residualMm: round3(residualMm), applied: true, note: null };
   if (residualMm > 1) info.note = `frame ribs deviate up to ${residualMm.toFixed(1)} mm from a smooth fit (lens distortion or a warped sheet?): check the annotated image`;
