@@ -4,6 +4,7 @@
  */
 import type { BedMesh } from "@/types/mesh";
 import type { SheetCorners } from "./geometry";
+import type { LadderParams } from "./ladder/layout";
 import type { CellClass, CorrectResult, PhotoMode } from "./types";
 
 export interface IterationRecord {
@@ -22,16 +23,50 @@ export interface IterationRecord {
   deltas: number[][];
   outputMesh: string;
   mmPerUnit: number;
-  /** Where mmPerUnit came from; only "calibrated" values are reused by later runs. */
-  mmPerUnitSource?: "default" | "user" | "calibrated";
+  /** Where mmPerUnit came from; only "calibrated" values are reused by later runs ("ladder": measured by a ladder print). */
+  mmPerUnitSource?: "default" | "user" | "calibrated" | "ladder";
   /** SHA-256 of the photo bytes; a re-run on the same photo + mesh replaces the iteration. */
   photoHash?: string;
+}
+
+/** One analysed ladder photo (see src/core/ladder). */
+export interface LadderRecord {
+  index: number;
+  timestamp: string;
+  /** Mesh loaded when the ladder was printed. */
+  inputMesh: string;
+  outputMesh: string;
+  photo: string;
+  photoHash: string;
+  corners: SheetCorners;
+  params: LadderParams;
+  /** Per zone: delta at the centre, in-zone gradient (mm/mm) and the patch scores (layout order). */
+  zones: { zx: number; zy: number; delta: number; gx: number; gy: number; status: string; direction?: string; confidence: number; scores: number[] }[];
+  deltas: number[][];
+  /** mm per uniform-sheet badness unit measured from the ladder's strips, or null. */
+  mmPerUnit: number | null;
 }
 
 export interface Session {
   name: string;
   created: string;
   iterations: IterationRecord[];
+  /** Ladder-test results (v1.1+). */
+  ladders?: LadderRecord[];
+}
+
+/**
+ * Latest calibrated mm/unit: from a uniform-sheet iteration (as in v1.0), or
+ * from a ladder — ladders are analysed backlit, so their value only applies to
+ * backlit corrections.
+ */
+export function sessionMmPerUnit(session: Session | null, mode: PhotoMode): { value: number; source: "calibrated" | "ladder" } | null {
+  if (!session) return null;
+  const it = [...session.iterations].reverse().find((i) => i.mmPerUnitSource === "calibrated");
+  const ld = mode === "backlit" ? [...(session.ladders ?? [])].reverse().find((l) => l.mmPerUnit !== null) : undefined;
+  if (it && (!ld || it.timestamp >= ld.timestamp)) return { value: it.mmPerUnit, source: "calibrated" };
+  if (ld && ld.mmPerUnit !== null) return { value: ld.mmPerUnit, source: "ladder" };
+  return null;
 }
 
 export function makeIteration(

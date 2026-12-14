@@ -1,0 +1,839 @@
+/**
+ * Ladder photo analysis (pure): backlit photo of a printed ladder sheet ->
+ * per-zone Z error (a plane per zone) -> corrected mesh.
+ *
+ * Sign convention (unit-tested): a patch printed with Z offset `o` (positive
+ * raises the nozzle) that looks perfect means the nozzle there is too close by
+ * `o`, so the mesh delta there is `+o` (a positive mesh delta also raises the
+ * nozzle). Patch scores are signed the other way round from the uniform-sheet
+ * classifier: > 0 = too HIGH (gaps, light leaks), < 0 = too CLOSE (ridges,
+ * ploughing).
+ *
+ * Model per zone: the local Z error is a plane e(x, y) = e0 + gx·dx + gy·dy
+ * (dx, dy = mm from the zone centre) and a patch's score is a monotone
+ * function of (offset − e(x, y)). The gradient (gx, gy) is the one under which
+ * the 25 patch scores are best explained by a single non-decreasing curve
+ * (isotonic least squares, mildly regularised toward 0); e0 is where that
+ * curve crosses zero. Too little contrast -> gradient 0 (zone mean).
+ */
+import type { BedMesh } from "@/types/mesh";
+import { serializeMesh } from "@/utils/meshParser";
+import { drawText, textWidth } from "../annotate";
+import { detectQuad } from "../corners";
+import { roundTo } from "../deltas";
+import type { SheetCorners } from "../geometry";
+import { boxBlur, createImage, luma, type RgbaImage } from "../image";
+import { rectify } from "../rectify";
+import { LADDER_MIN_CLEARANCE, type LadderLayout, type LadderZone, type Rect } from "./layout";
+
+export const LADDER_ANALYSIS_SIZE = 1280;
+export const LADDER_ANNOTATED_SIZE = 768;
+/** Default and hard cap of |mesh delta| for a ladder correction, mm. */
+export const LADDER_DEFAULT_MAX_DELTA = 0.15;
+export const LADDER_MAX_DELTA_CAP = 0.2;
+/** |fitted score| below this counts as "looks right". */
+export const LADDER_DEADBAND = 0.15;
+
+export interface LadderOptions {
+  maxDelta: number;
+  step: number;
+}
+
+export interface PatchScore {
+  name: string;
+  offset: number;
+  /** Row (0 = front) and column (0 = left) in the zone. */
+  i: number;
+  j: number;
+  /** > 0 too high (gaps), < 0 too close (ridges). */
+  score: number;
+  gap: number;
+  ridge: number;
+}
+
+export type ZoneStatus = "ok" | "out_of_range" | "uncertain";
+
+export interface ZoneResult {
+  zx: number;
+  zy: number;
+  /** Mesh delta at the zone centre (mm, + raises the nozzle) = the offset that looks right there. */
+  delta: number;
+  /** Fitted in-zone gradient of the delta, mm per mm (x to the right, y to the back). */
+  gx: number;
+  gy: number;
+  /** false: too little contrast to fit a gradient; the zone is treated as flat. */
+  gradientFitted: boolean;
+  status: ZoneStatus;
+  /** For out_of_range: which way the true value lies beyond the ladder. */
+  direction?: "raise" | "lower";
+  /** In range but at the ladder's end with nothing seen beyond it: the true value may be further out. */
+  edge?: "raise" | "lower";
+  confidence: number;
+  /** RMS of the patch scores around the fitted monotone curve. */
+  residual: number;
+  patches: PatchScore[];
+}
+
+export interface LadderAnalysis {
+  mesh: string;
+  meshName: string;
+  /** [row][col] mesh-point deltas, row 0 = front. */
+  deltas: number[][];
+  zones: ZoneResult[];
+  corners: SheetCorners;
+  cornersSource: "auto" | "manual";
+  orientation: { score: number; margin: number; agreesWithCorners: boolean };
+  annotatedPng?: Uint8Array;
+  /** mm per uniform-sheet badness unit, measured from the ladder's own patches (null if too few). */
+  mmPerUnit: number | null;
+  summary: { zones: number; ok: number; outOfRange: number; uncertain: number; maxRaise: number; maxLower: number };
+  suggestion: string | null;
+  options: LadderOptions;
+}
+
+// ---------------------------------------------------------------- geometry
+
+/** Normalised sheet coordinates: u = 0 left .. 1 right, w = 0 back .. 1 front (rectified image axes). */
+function bedToUW(layout: LadderLayout, x: number, y: number) {
+  const s = layout.sheet;
+  return { u: (x - s.x0) / (s.x1 - s.x0), w: 1 - (y - s.y0) / (s.y1 - s.y0) };
+}
+
+/** Rectified-pixel window of a bed rect, inset by fractions of its own size. */
+function rectPx(layout: LadderLayout, r: Rect, S: number, insetX = 0, insetY = 0) {
+  const a = bedToUW(layout, r.x0, r.y1); // top-left in image (back-left)
+  const b = bedToUW(layout, r.x1, r.y0);
+  const ix = (b.u - a.u) * insetX;
+  const iy = (b.w - a.w) * insetY;
+  return {
+    x0: Math.max(0, Math.round((a.u + ix) * (S - 1))),
+    x1: Math.min(S, Math.round((b.u - ix) * (S - 1))),
+    y0: Math.max(0, Math.round((a.w + iy) * (S - 1))),
+    y1: Math.min(S, Math.round((b.w - iy) * (S - 1))),
+  };
+}
+
+/** The 8 ways canonical (u, w) can sit in an image-aligned rectification (a, b). */
+const DIHEDRAL: ((u: number, w: number) => [number, number])[] = [
+  (u, w) => [u, w],
+  (u, w) => [1 - u, w],
+  (u, w) => [u, 1 - w],
+  (u, w) => [1 - u, 1 - w],
+  (u, w) => [w, u],
+  (u, w) => [1 - w, u],
+  (u, w) => [w, 1 - u],
+  (u, w) => [1 - w, 1 - u],
+];
+
+function meanIn(L: Float32Array, S: number, t: (u: number, w: number) => [number, number], u0: number, u1: number, w0: number, w1: number) {
+  let acc = 0;
+  let n = 0;
+  const N = 12;
+  for (let i = 0; i < N; i++) {
+    for (let j = 0; j < N; j++) {
+      const [a, b] = t(u0 + ((u1 - u0) * (i + 0.5)) / N, w0 + ((w1 - w0) * (j + 0.5)) / N);
+      const x = Math.min(S - 1, Math.max(0, Math.round(a * (S - 1))));
+      const y = Math.min(S - 1, Math.max(0, Math.round(b * (S - 1))));
+      acc += L[y * S + x];
+      n++;
+    }
+  }
+  return acc / n;
+}
+
+/**
+ * Score each of the 8 orientations by how much brighter (= empty, the screen
+ * shows through) the fiducial window is than the strip next to it.
+ */
+function orientationScores(rect: RgbaImage, layout: LadderLayout): number[] {
+  const S = rect.width;
+  const L = luma(rect);
+  const f = layout.fiducial;
+  const a = bedToUW(layout, f.x0, f.y1);
+  const b = bedToUW(layout, f.x1, f.y0);
+  const du = (b.u - a.u) * 0.25;
+  const dw = (b.w - a.w) * 0.2;
+  const [u0, u1, w0, w1] = [a.u + du, b.u - du, a.w + dw, b.w - dw];
+  const h = w1 - w0;
+  // Reference: the same strip just in front of the fiducial (always printed).
+  const sorted = [...L].sort((x, y) => x - y);
+  const med = Math.max(1, sorted[Math.floor(sorted.length / 2)]);
+  return DIHEDRAL.map((t) => {
+    const fid = meanIn(L, S, t, u0, u1, w0, w1);
+    const ref = meanIn(L, S, t, u0, u1, b.w + h * 0.1, b.w + h * 1.1); // starts past the notch's front edge
+    return (fid - ref) / med;
+  });
+}
+
+function cornersFor(t: (u: number, w: number) => [number, number], quad: { tl: P; tr: P; br: P; bl: P }): SheetCorners {
+  const pick = (u: number, w: number): P => {
+    const [a, b] = t(u, w);
+    if (a < 0.5) return b < 0.5 ? quad.tl : quad.bl;
+    return b < 0.5 ? quad.tr : quad.br;
+  };
+  return { backLeft: pick(0, 0), backRight: pick(1, 0), frontRight: pick(1, 1), frontLeft: pick(0, 1) };
+}
+type P = { x: number; y: number };
+
+/** Find the sheet and name its corners by bed position using the fiducial. */
+export function locateLadder(img: RgbaImage, layout: LadderLayout) {
+  // Close gaps between zones (none by default) so the whole ladder is one blob.
+  const sheetMm = Math.max(layout.sheet.x1 - layout.sheet.x0, layout.sheet.y1 - layout.sheet.y0);
+  const pxPerMm = Math.max(img.width, img.height) / sheetMm;
+  const quad = detectQuad(img, "backlit", { closeRadius: 3 + Math.ceil(layout.params.gap * pxPerMm * 0.75) });
+  const base: SheetCorners = { backLeft: quad.tl, backRight: quad.tr, frontRight: quad.br, frontLeft: quad.bl };
+  const small = rectify(img, base, 384);
+  const scores = orientationScores(small, layout);
+  const order = scores.map((s, i) => [s, i] as const).sort((x, y) => y[0] - x[0]);
+  const [best, second] = order;
+  return {
+    corners: cornersFor(DIHEDRAL[best[1]], quad),
+    orientation: { score: round3(best[0]), margin: round3(best[0] - second[0]) },
+  };
+}
+
+// ---------------------------------------------------------------- features
+
+/** Per-patch features on the rectified sheet; background estimates only use patch pixels. */
+export function patchScores(rect: RgbaImage, layout: LadderLayout): PatchScore[] {
+  const S = rect.width;
+  const N = S * S;
+  const L = luma(rect);
+  const mask = new Float32Array(N);
+  const windows = layout.patches.map((s) => rectPx(layout, s.rect, S, 0.15, 0.15));
+  for (const wdw of windows) for (let y = wdw.y0; y < wdw.y1; y++) mask.fill(1, y * S + wdw.x0, y * S + wdw.x1);
+  const pxPerMm = (S - 1) / (layout.sheet.x1 - layout.sheet.x0);
+  const masked = (r: number) => {
+    const LM = new Float32Array(N);
+    for (let i = 0; i < N; i++) LM[i] = L[i] * mask[i];
+    const num = boxBlur(LM, S, S, r);
+    const den = boxBlur(mask, S, S, r);
+    for (let i = 0; i < N; i++) num[i] = den[i] > 1e-6 ? num[i] / den[i] : L[i];
+    return num;
+  };
+  const bg = masked(Math.max(4, Math.round(4.8 * pxPerMm)));
+  const mid = masked(Math.max(2, Math.round(0.6 * pxPerMm)));
+  const sample: number[] = [];
+  for (let i = 0; i < N; i += 7) if (mask[i]) sample.push(L[i]);
+  sample.sort((a, b) => a - b);
+  const med = Math.max(1, sample[Math.floor(sample.length / 2)] ?? 128);
+  const k = med / 100;
+  const raw = layout.patches.map((_, idx) => {
+    const wdw = windows[idx];
+    let n = 0,
+      speck = 0,
+      mid2 = 0;
+    for (let y = wdw.y0; y < wdw.y1; y++) {
+      for (let x = wdw.x0; x < wdw.x1; x++) {
+        const i = y * S + x;
+        n++;
+        // Light leaks are brighter than the clean sheet, not just than a
+        // darker (ridged) neighbourhood: ridge crests must not count.
+        if ((L[i] - Math.max(bg[i], med)) / k > 11) speck++;
+        const dm = (mid[i] - bg[i]) / k;
+        // Ridges are dark bands: only the dark side counts (leaks are bright).
+        if (dm < 0) mid2 += dm * dm;
+      }
+    }
+    n = Math.max(1, n);
+    return { speck: (100 * speck) / n, mid: Math.sqrt(mid2 / n) };
+  });
+  // The ladder is self-calibrating: patches with a few light leaks were
+  // printed a little too high, so they have no ridges; their dark-side texture
+  // is this photo's "no ridge" baseline (the uniform-sheet classifier
+  // hard-codes it as 0.9). Without such patches, fall back to 0.9.
+  const smooth = raw.filter((f) => f.speck >= 0.3 && f.speck <= 5).map((f) => f.mid).sort((x, y) => x - y);
+  const base = smooth.length >= 3 ? Math.min(0.9, smooth[Math.floor(smooth.length / 2)] + 0.1) : 0.9;
+  return layout.patches.map((s, idx) => {
+    const f = raw[idx];
+    // A few stray bright pixels (dust, glare) are not a gap.
+    const gap = Math.max(0, f.speck - 0.3) / 3;
+    const ridge = Math.max(0, f.mid - base) / 0.8;
+    return { name: s.name, offset: s.offset, i: s.i, j: s.j, score: round3(gap - ridge), gap: round3(gap), ridge: round3(ridge) };
+  });
+}
+
+// ---------------------------------------------------------------- zero crossing
+
+/** Pool-adjacent-violators: weighted least-squares non-decreasing fit. */
+export function isotonic(ys: number[], ws?: number[]): number[] {
+  const blocks: { sum: number; w: number; n: number }[] = [];
+  ys.forEach((y, i) => {
+    const w = ws?.[i] ?? 1;
+    blocks.push({ sum: y * w, w, n: 1 });
+    while (blocks.length > 1) {
+      const a = blocks[blocks.length - 2];
+      const b = blocks[blocks.length - 1];
+      if (a.sum / a.w <= b.sum / b.w) break;
+      a.sum += b.sum;
+      a.w += b.w;
+      a.n += b.n;
+      blocks.pop();
+    }
+  });
+  return blocks.flatMap((b) => Array<number>(b.n).fill(b.sum / b.w));
+}
+
+/** Sort by x, merge equal x (mean score, weight = count). */
+function grouped(xs: number[], ys: number[]) {
+  const idx = xs.map((_, i) => i).sort((a, b) => xs[a] - xs[b]);
+  const gx: number[] = [];
+  const gy: number[] = [];
+  const gw: number[] = [];
+  for (const i of idx) {
+    const last = gx.length - 1;
+    if (last >= 0 && Math.abs(xs[i] - gx[last]) < 1e-9) {
+      gy[last] = (gy[last] * gw[last] + ys[i]) / (gw[last] + 1);
+      gw[last]++;
+    } else {
+      gx.push(xs[i]);
+      gy.push(ys[i]);
+      gw.push(1);
+    }
+  }
+  return { xs: gx, ys: gy, ws: gw };
+}
+
+/** Residual sum of squares of the isotonic fit of ys over xs. */
+function isotonicSse(xs: number[], ys: number[]): number {
+  const idx = xs.map((_, i) => i).sort((a, b) => xs[a] - xs[b] || ys[a] - ys[b]);
+  const sorted = idx.map((i) => ys[i]);
+  const f = isotonic(sorted);
+  return sorted.reduce((a, y, i) => a + (y - f[i]) ** 2, 0);
+}
+
+/** Where a piecewise-linear non-decreasing f(x) first reaches `level` (null if never). */
+function firstReach(xs: number[], f: number[], level: number): number | null {
+  if (f[0] >= level) return xs[0];
+  for (let i = 1; i < xs.length; i++) {
+    if (f[i] >= level) return xs[i - 1] + ((level - f[i - 1]) / (f[i] - f[i - 1])) * (xs[i] - xs[i - 1]);
+  }
+  return null;
+}
+/** Where it last is at or below `level`. */
+function lastBelow(xs: number[], f: number[], level: number): number | null {
+  const n = xs.length;
+  if (f[n - 1] <= level) return xs[n - 1];
+  for (let i = n - 2; i >= 0; i--) {
+    if (f[i] <= level) return xs[i] + ((level - f[i]) / (f[i + 1] - f[i])) * (xs[i + 1] - xs[i]);
+  }
+  return null;
+}
+
+export interface Crossing {
+  delta: number;
+  status: ZoneStatus;
+  direction?: "raise" | "lower";
+  edge?: "raise" | "lower";
+  confidence: number;
+  residual: number;
+}
+
+/**
+ * Zero crossing of scores over (effective) offsets. Scores rise with the
+ * offset: < 0 too close, > 0 too high. Returns the offset where the fitted
+ * monotone curve passes through zero (centre of the "looks right" band).
+ * `step` is the ladder's offset spacing.
+ */
+export function zoneCrossing(xsIn: number[], scoresIn: number[], step?: number, deadband = LADDER_DEADBAND): Crossing {
+  const { xs, ys, ws } = grouped(xsIn, scoresIn);
+  const f = isotonic(ys, ws);
+  const lo = xs[0];
+  const hi = xs[xs.length - 1];
+  const st = step ?? (hi - lo) / Math.max(1, xs.length - 1);
+  const n = scoresIn.length;
+  const mean = scoresIn.reduce((a, b) => a + b, 0) / n;
+  const sst = scoresIn.reduce((a, s) => a + (s - mean) ** 2, 0);
+  const sse = isotonicSse(xsIn, scoresIn);
+  const residual = round3(Math.sqrt(sse / n));
+  const monotone = sst > 1e-9 ? Math.max(0, 1 - sse / sst) : 0;
+  const first = f[0];
+  const last = f[f.length - 1];
+  const contrast = Math.min(1, (last - first) / (4 * deadband));
+  if (first > deadband) {
+    return { delta: lo, status: "out_of_range", direction: "lower", confidence: round2(Math.min(1, first / (3 * deadband)) * 0.8), residual };
+  }
+  if (last < -deadband) {
+    return { delta: hi, status: "out_of_range", direction: "raise", confidence: round2(Math.min(1, -last / (3 * deadband)) * 0.8), residual };
+  }
+  const a = lastBelow(xs, f, -deadband) ?? lo; // still too close up to here
+  const b = firstReach(xs, f, deadband) ?? hi; // too high from here
+  const delta = (a + b) / 2;
+  // Narrow, well-bracketed "looks right" band = confident.
+  const bracketed = (first < -deadband ? 0.5 : 0) + (last > deadband ? 0.5 : 0);
+  const width = Math.max(0, b - a) / Math.max(st, 1e-9);
+  const sharp = 1 / (1 + Math.max(0, width - 1) * 0.5);
+  const confidence = round2(Math.max(0.05, Math.min(1, (0.3 + 0.7 * bracketed) * monotone * contrast * sharp)));
+  // Only one side of the "looks right" band was seen and it sits at the end of
+  // the ladder: the true value may lie beyond it.
+  const edge: "raise" | "lower" | undefined =
+    last <= deadband && delta >= hi - st / 2 ? "raise" : first >= -deadband && delta <= lo + st / 2 ? "lower" : undefined;
+  return { delta, status: confidence < 0.25 ? "uncertain" : "ok", confidence, residual, edge };
+}
+
+/** Patches with |score| above this are saturated (clearly too close/high) and only used for the crossing, not the gradient. */
+export const ACTIVE_SCORE = 1.5;
+
+export interface ZoneSample {
+  offset: number;
+  /** mm from the zone centre (x right, y back). */
+  dx: number;
+  dy: number;
+  score: number;
+}
+
+export interface ZoneFit extends Crossing {
+  gx: number;
+  gy: number;
+  gradientFitted: boolean;
+}
+
+/** Solve a small symmetric linear system (Gaussian elimination); null if singular. */
+function solve(A: number[][], b: number[]): number[] | null {
+  const n = b.length;
+  const M = A.map((row, i) => [...row, b[i]]);
+  for (let c = 0; c < n; c++) {
+    let p = c;
+    for (let r = c + 1; r < n; r++) if (Math.abs(M[r][c]) > Math.abs(M[p][c])) p = r;
+    if (Math.abs(M[p][c]) < 1e-12) return null;
+    [M[c], M[p]] = [M[p], M[c]];
+    for (let r = c + 1; r < n; r++) {
+      const f = M[r][c] / M[c][c];
+      for (let k = c; k <= n; k++) M[r][k] -= f * M[c][k];
+    }
+  }
+  const x = new Array<number>(n).fill(0);
+  for (let r = n - 1; r >= 0; r--) {
+    let acc = M[r][n];
+    for (let k = r + 1; k < n; k++) acc -= M[r][k] * x[k];
+    x[r] = acc / M[r][r];
+  }
+  return x;
+}
+
+/**
+ * Fit e(x, y) = e0 + gx·dx + gy·dy for one zone (see the file comment).
+ *
+ * Near the crossing the score is roughly linear in the patch's height error:
+ * s ≈ α·(offset − e(x, y)). Patches with |s| <= ACTIVE_SCORE (not saturated)
+ * each give a local estimate offset − s/α of e at their position; a
+ * least-squares plane through those (lightly regularised toward a flat zone)
+ * gives the gradient, α is re-estimated from the residual slope, and this is
+ * iterated. e0 is then the zero crossing of the monotone fit of all 25 scores
+ * against (offset − gradient part), which is robust to the shape of the curve.
+ * Too few unsaturated patches or no spread in position -> flat zone.
+ */
+export function fitZone(samples: ZoneSample[], step: number, maxGradient: number, deadband = LADDER_DEADBAND): ZoneFit {
+  const s = samples.map((p) => p.score);
+  const flat = zoneCrossing(samples.map((p) => p.offset), s, step, deadband);
+  let gx = 0;
+  let gy = 0;
+  let gradientFitted = false;
+  if (flat.status !== "out_of_range" && maxGradient > 0) {
+    let e0 = flat.delta;
+    // Initial slope: least squares through the origin on the unsaturated patches.
+    const slope = (ex: number, egx: number, egy: number) => {
+      let num = 0;
+      let den = 0;
+      samples.forEach((p, i) => {
+        if (Math.abs(s[i]) > ACTIVE_SCORE) return;
+        const t = p.offset - ex - egx * p.dx - egy * p.dy;
+        num += t * s[i];
+        den += t * t;
+      });
+      return den > 1e-12 ? num / den : 0;
+    };
+    let alpha = slope(e0, 0, 0);
+    const span = Math.max(...samples.map((p) => Math.hypot(p.dx, p.dy))) || 1;
+    for (let it = 0; it < 8 && alpha > 1e-6; it++) {
+      const A = [
+        [0, 0, 0],
+        [0, 0, 0],
+        [0, 0, 0],
+      ];
+      const b = [0, 0, 0];
+      let n = 0;
+      samples.forEach((p, i) => {
+        if (Math.abs(s[i]) > ACTIVE_SCORE) return;
+        const y = p.offset - s[i] / alpha;
+        const row = [1, p.dx, p.dy];
+        for (let r = 0; r < 3; r++) {
+          b[r] += row[r] * y;
+          for (let c = 0; c < 3; c++) A[r][c] += row[r] * row[c];
+        }
+        n++;
+      });
+      if (n < 6) break;
+      // Mild ridge penalty on the height change across the zone (g·span, in mm).
+      const lam = 0.05 * n * span * span;
+      A[1][1] += lam;
+      A[2][2] += lam;
+      const x = solve(A, b);
+      if (!x) break;
+      e0 = x[0];
+      gx = Math.max(-maxGradient, Math.min(maxGradient, x[1]));
+      gy = Math.max(-maxGradient, Math.min(maxGradient, x[2]));
+      const a2 = slope(e0, gx, gy);
+      if (!(a2 > 1e-6)) break;
+      alpha = a2;
+      gradientFitted = true;
+    }
+    if (!gradientFitted) {
+      gx = 0;
+      gy = 0;
+    }
+  }
+  if (!gradientFitted) return { ...flat, gx: 0, gy: 0, gradientFitted: false };
+  const c = zoneCrossing(
+    samples.map((p) => p.offset - gx * p.dx - gy * p.dy),
+    s,
+    step,
+    deadband,
+  );
+  return { ...c, gx, gy, gradientFitted };
+}
+
+// ---------------------------------------------------------------- mesh
+
+function axisInterp(centers: number[], v: number): [number, number, number] {
+  if (v <= centers[0]) return [0, 0, 0];
+  const n = centers.length;
+  if (v >= centers[n - 1]) return [n - 1, n - 1, 0];
+  let i = 0;
+  while (centers[i + 1] < v) i++;
+  return [i, i + 1, (v - centers[i]) / (centers[i + 1] - centers[i])];
+}
+
+export interface ZonePlane {
+  zx: number;
+  zy: number;
+  delta: number;
+  gx: number;
+  gy: number;
+}
+
+/**
+ * A zone's plane at (x, y), with the point clamped into the printed area (no
+ * extrapolation beyond the outermost zones). Between neighbouring zones the
+ * plane extends across the gap, so a bed that is one plane is reproduced exactly.
+ */
+function planeAt(z: LadderZone, p: ZonePlane, x: number, y: number, area: Rect) {
+  const cx = Math.min(area.x1, Math.max(area.x0, x)) - z.cx;
+  const cy = Math.min(area.y1, Math.max(area.y0, y)) - z.cy;
+  return p.delta + p.gx * cx + p.gy * cy;
+}
+
+/**
+ * Mesh-point deltas from the zone planes: bilinear blend (over the zone
+ * centres) of the neighbouring zones' planes, each evaluated at the point.
+ * Continuous across zones; inside a zone near its centre it follows that
+ * zone's plane; beyond the outer zone centres the outer planes take over.
+ */
+export function zonesToMesh(layout: LadderLayout, planes: ZonePlane[], mesh: BedMesh): number[][] {
+  const { zonesX, zonesY } = layout.params;
+  const zoneAt = (zx: number, zy: number) => layout.zones[zy * zonesX + zx];
+  const planeOf = (zx: number, zy: number) => planes.find((p) => p.zx === zx && p.zy === zy)!;
+  const cx = Array.from({ length: zonesX }, (_, i) => zoneAt(i, 0).cx);
+  const cy = Array.from({ length: zonesY }, (_, j) => zoneAt(0, j).cy);
+  const area: Rect = {
+    x0: Math.min(...layout.zones.map((z) => z.rect.x0)),
+    y0: Math.min(...layout.zones.map((z) => z.rect.y0)),
+    x1: Math.max(...layout.zones.map((z) => z.rect.x1)),
+    y1: Math.max(...layout.zones.map((z) => z.rect.y1)),
+  };
+  const rows = mesh.points.length;
+  const cols = mesh.points[0].length;
+  const hasGeom = mesh.maxX > mesh.minX && mesh.maxY > mesh.minY;
+  const x0 = hasGeom ? mesh.minX : layout.sheet.x0;
+  const x1 = hasGeom ? mesh.maxX : layout.sheet.x1;
+  const y0 = hasGeom ? mesh.minY : layout.sheet.y0;
+  const y1 = hasGeom ? mesh.maxY : layout.sheet.y1;
+  return Array.from({ length: rows }, (_, r) =>
+    Array.from({ length: cols }, (_, c) => {
+      const x = x0 + (cols > 1 ? (c / (cols - 1)) * (x1 - x0) : 0);
+      const y = y0 + (rows > 1 ? (r / (rows - 1)) * (y1 - y0) : 0);
+      const [i0, i1, tx] = axisInterp(cx, x);
+      const [j0, j1, ty] = axisInterp(cy, y);
+      const v = (i: number, j: number) => planeAt(zoneAt(i, j), planeOf(i, j), x, y, area);
+      const top = v(i0, j0) * (1 - tx) + v(i1, j0) * tx;
+      const bot = v(i0, j1) * (1 - tx) + v(i1, j1) * tx;
+      return top * (1 - ty) + bot * ty;
+    }),
+  );
+}
+
+// ---------------------------------------------------------------- annotate
+
+type Rgb = [number, number, number];
+const HIGH: Rgb = [40, 110, 235];
+const CLOSE: Rgb = [235, 90, 40];
+const GOOD: Rgb = [60, 190, 90];
+
+function blend(img: RgbaImage, x: number, y: number, c: Rgb, a: number) {
+  if (x < 0 || y < 0 || x >= img.width || y >= img.height) return;
+  const o = (y * img.width + x) * 4;
+  for (let k = 0; k < 3; k++) img.data[o + k] = img.data[o + k] * (1 - a) + c[k] * a;
+}
+
+/** Rectified sheet with patches colour-coded (blue too high, orange too close, green right) and each zone's delta. */
+export function annotateLadder(rect: RgbaImage, layout: LadderLayout, zones: ZoneResult[]): RgbaImage {
+  const S = rect.width;
+  const m = 28;
+  const W = S + 2 * m;
+  const out = createImage(W, W);
+  for (let i = 0; i < W * W; i++) {
+    out.data[i * 4] = out.data[i * 4 + 1] = out.data[i * 4 + 2] = 24;
+    out.data[i * 4 + 3] = 255;
+  }
+  for (let y = 0; y < S; y++)
+    for (let x = 0; x < S; x++) {
+      const s = (y * S + x) * 4;
+      const d = ((y + m) * W + x + m) * 4;
+      out.data[d] = rect.data[s];
+      out.data[d + 1] = rect.data[s + 1];
+      out.data[d + 2] = rect.data[s + 2];
+    }
+  const scoreOf = new Map(zones.flatMap((z) => z.patches.map((p) => [p.name, p.score] as const)));
+  for (const s of layout.patches) {
+    const p = rectPx(layout, s.rect, S, 0.12, 0.12);
+    const sc = scoreOf.get(s.name) ?? 0;
+    const col = Math.abs(sc) < LADDER_DEADBAND ? GOOD : sc > 0 ? HIGH : CLOSE;
+    const a = Math.min(0.5, 0.15 + 0.25 * Math.min(1, Math.abs(sc)));
+    for (let y = p.y0; y < p.y1; y++) for (let x = p.x0; x < p.x1; x++) blend(out, x + m, y + m, col, a);
+  }
+  const scale = S >= 700 ? 2 : 1;
+  for (const z of zones) {
+    const zr = layout.zones.find((q) => q.zx === z.zx && q.zy === z.zy)!;
+    const zp = rectPx(layout, zr.rect, S);
+    const lineCol: Rgb = z.status === "ok" ? [255, 255, 255] : z.status === "out_of_range" ? [255, 60, 60] : [255, 210, 80];
+    // Zone frame.
+    for (let x = zp.x0; x < zp.x1; x++) {
+      blend(out, x + m, zp.y0 + m, lineCol, 0.8);
+      blend(out, x + m, zp.y1 - 1 + m, lineCol, 0.8);
+    }
+    for (let y = zp.y0; y < zp.y1; y++) {
+      blend(out, zp.x0 + m, y + m, lineCol, 0.8);
+      blend(out, zp.x1 - 1 + m, y + m, lineCol, 0.8);
+    }
+    const label =
+      (z.status === "out_of_range" ? (z.direction === "raise" ? ">" : "<") : "") +
+      (z.delta > 0 ? "+" : "") +
+      z.delta.toFixed(3).replace(/^(-?)0\./, "$1.");
+    const tw = textWidth(label, scale);
+    const tx = Math.round((zp.x0 + zp.x1) / 2 - tw / 2) + m;
+    const ty = Math.round((zp.y0 + zp.y1) / 2 - 2.5 * scale) + m;
+    for (let y = ty - 3; y < ty + 5 * scale + 3; y++) for (let x = tx - 3; x < tx + tw + 3; x++) blend(out, x, y, [0, 0, 0], 0.55);
+    drawText(out, label, tx, ty, scale, lineCol);
+  }
+  drawText(out, "FRONT", Math.round(W / 2 - textWidth("FRONT", 2) / 2), W - 12, 2, [255, 210, 80], false);
+  drawText(out, "BACK", Math.round(W / 2 - textWidth("BACK", 2) / 2), 4, 2, [255, 210, 80], false);
+  return out;
+}
+
+// ---------------------------------------------------------------- orchestration
+
+export interface LadderAnalyzeInput {
+  image: RgbaImage;
+  layout: LadderLayout;
+  mesh: BedMesh;
+  corners?: SheetCorners;
+  options?: Partial<LadderOptions>;
+  /** Skip the annotated PNG (tests). */
+  annotate?: boolean;
+}
+
+/** Largest in-zone gradient the fit considers, mm/mm: 3/4 of the ladder's span across one zone, at most 0.004. */
+export function maxZoneGradient(layout: LadderLayout) {
+  const o = layout.params.offsets;
+  const zoneSize = layout.patch * o.length;
+  return Math.min(0.004, (0.75 * (o[o.length - 1] - o[0])) / zoneSize);
+}
+
+export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaImage) => Uint8Array): LadderAnalysis {
+  const { image, layout, mesh } = input;
+  const maxDelta = input.options?.maxDelta ?? LADDER_DEFAULT_MAX_DELTA;
+  const step = input.options?.step ?? 0.005;
+  if (!(maxDelta > 0 && maxDelta <= LADDER_MAX_DELTA_CAP)) throw new Error(`max_delta must be in (0, ${LADDER_MAX_DELTA_CAP}]`);
+  if (!(step > 0 && step <= 0.05)) throw new Error("step must be in (0, 0.05]");
+
+  let corners: SheetCorners;
+  let cornersSource: "auto" | "manual";
+  let orientation: LadderAnalysis["orientation"];
+  if (input.corners) {
+    corners = input.corners;
+    cornersSource = "manual";
+    const scores = orientationScores(rectify(image, corners, 384), layout);
+    const best = scores.indexOf(Math.max(...scores));
+    const sorted = [...scores].sort((a, b) => b - a);
+    orientation = { score: round3(scores[0]), margin: round3(scores[0] - sorted[1]), agreesWithCorners: best === 0 };
+  } else {
+    const loc = locateLadder(image, layout);
+    corners = loc.corners;
+    cornersSource = "auto";
+    orientation = { ...loc.orientation, agreesWithCorners: true };
+  }
+
+  const rect = rectify(image, corners, LADDER_ANALYSIS_SIZE);
+  const scores = patchScores(rect, layout);
+  const { offsets } = layout.params;
+  const offsetStep = (offsets[offsets.length - 1] - offsets[0]) / (offsets.length - 1);
+  const gMax = maxZoneGradient(layout);
+  const zones: ZoneResult[] = layout.zones.map((zone) => {
+    const idx = layout.patches.map((p, i) => (p.zx === zone.zx && p.zy === zone.zy ? i : -1)).filter((i) => i >= 0);
+    const samples = idx.map((i) => {
+      const p = layout.patches[i];
+      return {
+        offset: p.offset,
+        dx: (p.rect.x0 + p.rect.x1) / 2 - zone.cx,
+        dy: (p.rect.y0 + p.rect.y1) / 2 - zone.cy,
+        score: scores[i].score,
+      };
+    });
+    const fit = fitZone(samples, offsetStep, gMax);
+    return {
+      zx: zone.zx,
+      zy: zone.zy,
+      // An unreadable zone gets no correction (not the ladder's midpoint, which
+      // is non-zero on an asymmetric ladder).
+      delta: fit.status === "uncertain" ? 0 : round3(fit.delta),
+      gx: fit.status === "uncertain" ? 0 : round6(fit.gx),
+      gy: fit.status === "uncertain" ? 0 : round6(fit.gy),
+      gradientFitted: fit.gradientFitted,
+      status: fit.status,
+      direction: fit.direction,
+      edge: fit.edge,
+      confidence: fit.confidence,
+      residual: fit.residual,
+      patches: idx.map((i) => scores[i]),
+    };
+  });
+  const raw = zonesToMesh(layout, zones, mesh);
+  const deltas = raw.map((row) => row.map((v) => roundTo(Math.max(-maxDelta, Math.min(maxDelta, v)), step)));
+  const corrected: BedMesh = {
+    ...mesh,
+    points: mesh.points.map((row, r) => row.map((v, c) => Number((v + deltas[r][c]).toFixed(6)))),
+  };
+
+  const mmPerUnit = ladderMmPerUnit(layout, zones);
+  const out = zones.filter((z) => z.status === "out_of_range");
+  const edges = zones.filter((z) => z.status !== "out_of_range" && z.edge);
+  let suggestion: string | null = null;
+  if (out.length || edges.length) {
+    const way = (z: ZoneResult) => z.direction ?? z.edge;
+    const lower = [...out, ...edges].filter((z) => way(z) === "lower").length;
+    const raise = out.length + edges.length - lower;
+    suggestion =
+      `${out.length} zone(s) out of range and ${edges.length} at the ladder's end (${lower} need lowering toward/beyond ${offsets[0]}, ` +
+      `${raise} raising toward/beyond ${offsets[offsets.length - 1]}). Apply this correction (it moves those zones by at most the ladder's limit), ` +
+      `then print a wider ladder, e.g. offsets ${JSON.stringify(widerOffsets(offsets, lower > 0, raise > 0, layout.params.layerHeight))}` +
+      (lower > 0 && offsets[0] <= round3(LADDER_MIN_CLEARANCE - layout.params.layerHeight)
+        ? ` (this ladder already starts at the bed-clearance floor, so it cannot go lower: to test lower, slice with a thicker first layer so that layer height + lowest offset >= ${LADDER_MIN_CLEARANCE} mm).`
+        : lower > 0 ? ` (offsets below ${round3(LADDER_MIN_CLEARANCE - layout.params.layerHeight)} need a thicker first layer: layer height + lowest offset >= ${LADDER_MIN_CLEARANCE} mm).` : ".");
+  }
+  const unread = zones.filter((z) => z.status === "uncertain").length;
+  if (unread) {
+    suggestion =
+      (suggestion ? suggestion + " " : "") +
+      `${unread} zone(s) could not be read (too little contrast) and get no correction; check the annotated image, or rephotograph backlit.`;
+  }
+  const flat = deltas.flat();
+  const result: LadderAnalysis = {
+    mesh: serializeMesh(corrected),
+    meshName: mesh.name,
+    deltas,
+    zones,
+    corners,
+    cornersSource,
+    orientation,
+    mmPerUnit,
+    summary: {
+      zones: zones.length,
+      ok: zones.filter((z) => z.status === "ok").length,
+      outOfRange: out.length,
+      uncertain: zones.filter((z) => z.status === "uncertain").length,
+      maxRaise: Math.max(0, ...flat),
+      maxLower: Math.min(0, ...flat),
+    },
+    suggestion,
+    options: { maxDelta, step },
+  };
+  if (input.annotate !== false && encodePng) {
+    result.annotatedPng = encodePng(annotateLadder(rectify(image, corners, LADDER_ANNOTATED_SIZE), layout, zones));
+  }
+  return result;
+}
+
+/**
+ * A wider ladder (same count, twice the spacing) shifted toward the side that
+ * ran out, kept within ±LADDER_MAX_DELTA_CAP and above the bed: the lowest
+ * offset is at least LADDER_MIN_CLEARANCE − layerHeight (the spacing shrinks
+ * if it must, to fit).
+ */
+export function widerOffsets(offsets: number[], needLower: boolean, needRaise: boolean, layerHeight = 0.2): number[] {
+  const n = offsets.length;
+  const lo = offsets[0];
+  const hi = offsets[n - 1];
+  const floor = Math.max(-LADDER_MAX_DELTA_CAP, round3(LADDER_MIN_CLEARANCE - layerHeight));
+  const ceil = LADDER_MAX_DELTA_CAP;
+  const step = Math.min(((hi - lo) / (n - 1)) * 2, Math.floor(((ceil - floor) / (n - 1)) * 1000) / 1000);
+  const half = (step * (n - 1)) / 2;
+  const center = needLower && !needRaise ? lo : needRaise && !needLower ? hi : (lo + hi) / 2;
+  const c = Math.max(floor + half, Math.min(ceil - half, center));
+  return Array.from({ length: n }, (_, i) => {
+    const v = round3(c - half + i * step);
+    return Math.max(floor, Math.min(ceil, v === 0 ? 0 : v));
+  });
+}
+
+/**
+ * mm per uniform-sheet badness unit, from the ladder itself: in a confident
+ * zone, a patch's true height error is (offset − local delta) and its
+ * uniform-sheet score is −score (that classifier is signed > 0 = too close).
+ */
+export function ladderMmPerUnit(layout: LadderLayout, zones: ZoneResult[]): number | null {
+  let num = 0;
+  let den = 0;
+  let n = 0;
+  for (const z of zones) {
+    if (z.status !== "ok" || z.confidence < 0.5) continue;
+    const zone = layout.zones.find((q) => q.zx === z.zx && q.zy === z.zy)!;
+    for (const s of z.patches) {
+      const p = layout.patches.find((q) => q.name === s.name)!;
+      const local = z.delta + z.gx * ((p.rect.x0 + p.rect.x1) / 2 - zone.cx) + z.gy * ((p.rect.y0 + p.rect.y1) / 2 - zone.cy);
+      const err = s.offset - local; // > 0: nozzle too high
+      if (Math.abs(s.score) < 0.3 || Math.abs(err) < 0.01 || Math.sign(err) !== Math.sign(s.score)) continue;
+      num += err * s.score;
+      den += s.score * s.score;
+      n++;
+    }
+  }
+  if (n < 6 || den <= 0) return null;
+  return round4(Math.min(0.1, Math.max(0.01, num / den)));
+}
+
+/** Text grid of zone deltas (front row at the bottom), with confidence and in-zone gradient. */
+export function formatZoneGrid(layout: LadderLayout, zones: ZoneResult[]): string {
+  const { zonesX, zonesY } = layout.params;
+  const zoneSize = layout.patch * layout.params.offsets.length;
+  const lines: string[] = [];
+  for (let zy = zonesY - 1; zy >= 0; zy--) {
+    const cells: string[] = [];
+    for (let zx = 0; zx < zonesX; zx++) {
+      const z = zones.find((q) => q.zx === zx && q.zy === zy)!;
+      const mark = z.status === "out_of_range" ? (z.direction === "raise" ? ">" : "<") : z.status === "uncertain" ? "?" : z.edge ? "~" : " ";
+      const sgn = (v: number) => (v >= 0 ? "+" : "") + v.toFixed(3);
+      const grad = z.gradientFitted ? `Δx${sgn(z.gx * zoneSize)} Δy${sgn(z.gy * zoneSize)}` : "flat";
+      cells.push(`${mark}${sgn(z.delta)} (${z.confidence.toFixed(2)}) ${grad}`.padEnd(38));
+    }
+    lines.push(`${String(zy).padStart(2)} | ${cells.join(" ")}`);
+  }
+  lines.push(
+    `     (row 0 = front, col 0 = left; delta at zone centre, + raises nozzle; (confidence); Δx/Δy = change across the ${zoneSize.toFixed(0)} mm zone; < > out of range, ~ at the ladder's end, ? uncertain)`,
+  );
+  return lines.join("\n");
+}
+
+const round2 = (v: number) => Math.round(v * 100) / 100;
+const round3 = (v: number) => Math.round(v * 1000) / 1000;
+const round4 = (v: number) => Math.round(v * 10000) / 10000;
+const round6 = (v: number) => Math.round(v * 1e6) / 1e6;

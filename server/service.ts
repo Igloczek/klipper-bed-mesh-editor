@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { analyse, finishCorrection, parseMeshText, validateCorners } from "@/core/correct";
 import { detectCorners } from "@/core/corners";
-import { compareWithPrevious, makeIteration, type Comparison, type Session } from "@/core/history";
+import { compareWithPrevious, makeIteration, sessionMmPerUnit, type Comparison, type Session } from "@/core/history";
 import { decodeImage } from "@/core/image";
 import { DEFAULT_CORRECTION, type CorrectResult, type CorrectionOptions, type PhotoMode } from "@/core/types";
 import type { SheetCorners } from "@/core/geometry";
@@ -28,8 +28,8 @@ export interface CorrectionResponse {
   result: CorrectResult;
   annotatedPath: string;
   comparison: Comparison | null;
-  /** Where mmPerUnit came from. */
-  mmPerUnitSource: "default" | "user" | "calibrated";
+  /** Where mmPerUnit came from ("ladder": measured by a ladder print in this session). */
+  mmPerUnitSource: "default" | "user" | "calibrated" | "ladder";
   session?: { name: string; iteration: number; file: string };
 }
 
@@ -96,11 +96,12 @@ export async function runCorrection(req: CorrectionRequest): Promise<CorrectionR
   const opts: CorrectionOptions = { ...DEFAULT_CORRECTION, ...userOpts };
   let mmPerUnitSource: CorrectionResponse["mmPerUnitSource"] = userOpts.mmPerUnit !== undefined ? "user" : "default";
   if (mmPerUnitSource === "default") {
-    // Prefer this comparison's calibration, else the last calibrated value in the session.
-    const calibrated = comparison?.mmPerUnit ?? session?.iterations.findLast((i) => i.mmPerUnitSource === "calibrated")?.mmPerUnit;
-    if (calibrated) {
-      opts.mmPerUnit = calibrated;
-      mmPerUnitSource = "calibrated";
+    // Prefer this comparison's calibration, else the session's latest
+    // calibration (a calibrated iteration or a ladder measurement).
+    const known = comparison?.mmPerUnit ? { value: comparison.mmPerUnit, source: "calibrated" as const } : sessionMmPerUnit(session, req.mode);
+    if (known) {
+      opts.mmPerUnit = known.value;
+      mmPerUnitSource = known.source;
     }
   }
   const result = finishCorrection(img, mesh, corners, cornersSource, classification, opts);

@@ -1,7 +1,8 @@
 /**
  * MCP server over stdio. Tools:
- *   correct_mesh, get_history                       (always)
- *   printer_status, get_mesh, capture_bed, apply_mesh (only with MOONRAKER_URL)
+ *   correct_mesh, get_history                                     (always)
+ *   generate_ladder_test, prepare_ladder_gcode, analyze_ladder    (always; no printer access)
+ *   printer_status, get_mesh, capture_bed, apply_mesh             (only with MOONRAKER_URL)
  * Nothing here can start a print or send arbitrary G-code.
  */
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -15,6 +16,10 @@ import { base64ToBytes, bytesToBase64 } from "@/core/image";
 import { loadSession, sanitizeSessionName } from "./historyStore";
 import { CAPTURE_GCODE, Moonraker } from "./moonraker";
 import { describeCorrection, runCorrection } from "./service";
+import { describeLadder, generateLadder, prepareLadderFile, runLadderAnalysis } from "./ladder";
+import { formatZoneGrid, LADDER_DEFAULT_MAX_DELTA, LADDER_MAX_DELTA_CAP } from "@/core/ladder/analyze";
+import { DEFAULT_LADDER, LADDER_MAX_OFFSET, LADDER_MIN_CLEARANCE } from "@/core/ladder/layout";
+import { APPLY_MAX_STEP, APPLY_MAX_STEP_CAP } from "./moonraker";
 import { VERSION } from "./version";
 
 const point = z.object({ x: z.number(), y: z.number() });
@@ -29,7 +34,12 @@ function fail(e: unknown) {
   return { content: [{ type: "text" as const, text: `Error: ${e instanceof Error ? e.message : String(e)}` }], isError: true };
 }
 
-export function createMcpServer(env: Record<string, string | undefined> = process.env, fetchImpl: typeof fetch = fetch) {
+export function createMcpServer(
+  env: Record<string, string | undefined> = process.env,
+  fetchImpl: typeof fetch = fetch,
+  /** Restart polling timings (tests use short ones with the mock Moonraker). */
+  moonrakerTiming: { pollMs?: number; restartTimeoutMs?: number } = {},
+) {
   const server = new McpServer({ name: "klipper-bed-mesh", version: VERSION });
 
   server.registerTool(
@@ -125,9 +135,197 @@ export function createMcpServer(env: Record<string, string | undefined> = proces
     },
   );
 
+  server.registerTool(
+    "generate_ladder_test",
+    {
+      title: "Generate a ladder test print (3MF + layout)",
+      description: [
+        "Step 1 of the ladder workflow (measure the Z error per bed zone in ONE print).",
+        "Writes a 3MF of one-layer patches forming ONE solid sheet centred on the bed: zones_x × zones_y touching square zones (default fitted to the bed, ~60 mm each: 4×4 on about 215-270 mm), each an N×N Latin square of touching patches",
+        "(N = number of offsets, default 5 -> 400 objects): every offset appears once in every row and column of a zone, so a tilt inside the zone cancels; every zone uses a different square.",
+        "Patches are named L_z<zx>_<zy>_r<i>c<j>_<p|m><digits> (e.g. L_z1_2_r3c0_p04 = zone column 1, row 2, patch row 3, column 0, +0.04 mm; rows count from the bed FRONT, columns from the LEFT).",
+        "The missing back part of patch r(N-1)c1 in the front-left zone is the orientation fiducial. Also writes the layout JSON (every patch's rectangle in bed mm, zone, position and offset).",
+        "Next: open the 3MF in OrcaSlicer (Orca MCP project_import), slice with the current profiles (no saved profile needs to change; 'Label objects' or 'Exclude objects' must be on, they are by default for Klipper),",
+        "export G-code, then call prepare_ladder_gcode(gcode_path, layout_path).",
+        `Offsets: mm, positive raises the nozzle, |offset| <= ${LADDER_MAX_OFFSET}; choose the step from your Z homing repeatability.`,
+      ].join(" "),
+      inputSchema: {
+        bed_x: z.number().positive().describe("Bed size X in mm (e.g. 245)."),
+        bed_y: z.number().positive().describe("Bed size Y in mm."),
+        zones_x: z.number().int().min(2).max(12).optional().describe("Default: fitted to the bed (~60 mm zones; 4 on a 245 mm bed, 5×3 on 300×200)."),
+        zones_y: z.number().int().min(2).max(12).optional().describe("Default: fitted to the bed, like zones_x."),
+        offsets: z.array(z.number()).min(2).max(9).optional().describe(`Z offsets in mm. Default ${JSON.stringify(DEFAULT_LADDER.offsets)}.`),
+        layer_height: z.number().positive().optional().describe(`Strip thickness = first layer height, mm. Default ${DEFAULT_LADDER.layerHeight}.`),
+        patch_size: z.number().min(0).optional().describe("Patch side, mm. Default 0 = as large as fits (12.2 mm on a 245 mm bed with 4×4 zones of 5×5)."),
+        gap: z.number().min(0).max(3).optional().describe(`Gap between zones, mm. Default ${DEFAULT_LADDER.gap}: zones touch, so the ladder is one solid sheet (recommended; separate pieces must be reassembled exactly for the photo).`),
+        margin: z.number().min(0).optional().describe(`Distance from the bed edge, mm. Default ${DEFAULT_LADDER.margin}.`),
+        out_dir: z.string().optional().describe("Directory for the 3MF and layout JSON (default: a new temp directory)."),
+      },
+    },
+    async (a) => {
+      try {
+        const r = await generateLadder(
+          {
+            bedX: a.bed_x,
+            bedY: a.bed_y,
+            zonesX: a.zones_x,
+            zonesY: a.zones_y,
+            offsets: a.offsets,
+            layerHeight: a.layer_height,
+            patchSize: a.patch_size,
+            gap: a.gap,
+            margin: a.margin,
+          },
+          { outDir: a.out_dir, write: true },
+        );
+        const p = r.layout.params;
+        return text(
+          [
+            `Ladder: ${p.zonesX}×${p.zonesY} zones × ${p.offsets.length}×${p.offsets.length} patches, offsets ${JSON.stringify(p.offsets)} = ${r.layout.patches.length} objects, layer ${p.layerHeight} mm.`,
+            `3MF: ${r.threemfPath}`,
+            `Layout: ${r.layoutPath}`,
+            `Sheet covers X ${r.layout.sheet.x0}–${r.layout.sheet.x1}, Y ${r.layout.sheet.y0}–${r.layout.sheet.y1} mm of the ${p.bedX}×${p.bedY} bed (mesh points outside it get the nearest zone's plane).`,
+            `Patch ${r.layout.patch} mm; zone ${(r.layout.patch * p.offsets.length).toFixed(1)} mm (each zone a ${p.offsets.length}×${p.offsets.length} Latin square: every offset once per row and column). Fiducial (empty): ${JSON.stringify(r.layout.fiducial)}`,
+            "Next: slice the 3MF in OrcaSlicer with the current profiles, export G-code, then prepare_ladder_gcode(gcode_path, layout).",
+            "",
+            "Layout JSON:",
+            JSON.stringify(r.layout),
+          ].join("\n"),
+        );
+      } catch (e) {
+        return fail(e);
+      }
+    },
+  );
+
+  server.registerTool(
+    "prepare_ladder_gcode",
+    {
+      title: "Inject the ladder's per-patch Z offsets into sliced G-code",
+      description: [
+        "Step 2 of the ladder workflow. Reads the slicer's G-code (never modified) and writes a NEW file where every ladder patch is printed at its own Z offset.",
+        "Only `SET_GCODE_OFFSET Z_ADJUST=<delta> MOVE=1` lines are inserted (relative, so a base offset set by the user or a macro is preserved), plus a header comment.",
+        "Each patch's extrusions run at its offset (set after the travel to it); the slicer's wipe right after a patch stays at that height; once a patch exists, every other travel runs at the lift = max(0, largest offset), so the nozzle never drags through a patch printed higher (also patch -> brim ear -> patch);",
+        "other extrusions (brim, skirt, purge) run at 0, set only after the travel to them; unknown commands (macros) between patches run at the lift, so a change is never made downwards in place over a fresh patch.",
+        "Firmware retraction, fan, accel and pressure-advance commands are left alone; relative and absolute extrusion are tracked. The cumulative adjustment ends at exactly 0: right before the end G-code's first command the nozzle is lifted in place (upward only), then the final reset follows without MOVE, so PRINT_END runs at the user's own offset (without MOVE, Klipper applies it only on the next absolute Z move, which may not go below the highest patch's Z + the lift; otherwise the reset stays at the end of the file and a warning is returned), every original line is kept byte for byte, and a second pass re-reads the output and re-checks every extrusion, travel and command before the file is written. Refused: extra copies or duplicates (same name, new id) of a patch, and SET_GCODE_OFFSET/RESTORE_GCODE_STATE/M290/G92 after the first patch.",
+        `Refuses if the lowest patch would print less than ${LADDER_MIN_CLEARANCE} mm above the bed (first-layer Z from the G-code + most negative offset).`,
+        "If the print is CANCELLED, the adjustment in effect stays active in Klipper: run SET_GCODE_OFFSET Z=<usual offset> (normally 0) or FIRMWARE_RESTART before the next print.",
+        "Object labels: Klipper EXCLUDE_OBJECT_START/END (Orca 'Exclude objects') or Orca's '; printing object …' comments (Orca 'Label objects').",
+        `Fails and writes nothing if labels are missing, an object is unknown, the layout does not match, the offsets would not return to 0, or any |offset| > ${LADDER_MAX_OFFSET}.`,
+        "This tool does NOT upload or start anything; uploading and starting the print is up to the caller.",
+      ].join(" "),
+      inputSchema: {
+        gcode_path: z.string().describe("Path of the G-code exported by the slicer."),
+        layout: z
+          .union([z.string(), z.record(z.string(), z.unknown())])
+          .describe("The layout from generate_ladder_test: its JSON object/string, the .layout.json path, or the ladder .3mf path."),
+        out_path: z.string().optional().describe("Output path (default: <gcode>.ladder.gcode next to the input). Must differ from gcode_path."),
+      },
+    },
+    async (a) => {
+      try {
+        const r = await prepareLadderFile(a.gcode_path, a.layout, a.out_path);
+        const byOffset = new Map<number, number>();
+        for (const o of r.objects) byOffset.set(o.offset, (byOffset.get(o.offset) ?? 0) + 1);
+        return text(
+          [
+            `Prepared ${r.outPath}`,
+            `Labels: ${r.format === "exclude_object" ? "EXCLUDE_OBJECT_START/END" : "'; printing object' comments"}. Objects found: ${r.objects.length} (all ladder patches, each labelled ${[...new Set(r.objects.map((o) => o.segments))].join("/")}×).`,
+            `Inserted ${r.inserted} SET_GCODE_OFFSET Z_ADJUST lines (apply per patch, travel lift ${r.lift} mm between patches, base height for other extrusions, final reset without a move ${r.resetBeforeEndGcode ? "before the end G-code" : "at the end of the file"}); cumulative Z_ADJUST returns to 0; max |offset| ${r.maxAbsOffset} mm; first-layer Z ${r.firstLayerZ ?? "not found (layout's layer height used)"}.`,
+            "If the print is cancelled, run SET_GCODE_OFFSET Z=<usual offset> (normally 0) or FIRMWARE_RESTART before the next print.",
+            ...(!r.resetBeforeEndGcode && r.lift > 0 ? [`The end G-code runs at the lift (+${r.lift} mm); the final reset (Z_ADJUST=-${r.lift}, no MOVE) is the file's last line. If the end G-code or PRINT_END macro sets an absolute SET_GCODE_OFFSET Z=, the offset is ${-r.lift} mm off after the print: run SET_GCODE_OFFSET Z=<usual offset> (normally 0) before the next print.`] : []),
+            `Patches per offset: ${[...byOffset].map(([o, n]) => `${o >= 0 ? "+" : ""}${o}: ${n}`).join(", ")}`,
+            "",
+            "JSON:",
+            JSON.stringify(r),
+          ].join("\n"),
+        );
+      } catch (e) {
+        return fail(e);
+      }
+    },
+  );
+
+  server.registerTool(
+    "analyze_ladder",
+    {
+      title: "Analyse a ladder test photo and correct the mesh",
+      description: [
+        "Step 3 of the ladder workflow. Photo of the peeled ladder sheet held BACKLIT against a white screen (Backlight mode). Finds the sheet, uses the fiducial for rotation/mirroring,",
+        "scores every patch (> 0 too high: gaps/light leaks; < 0 too close: ridges/ploughing; ~0 smooth) and fits, per zone, a plane e0 + gx·dx + gy·dy such that every patch's score is one monotone function of (offset − plane):",
+        "e0 is where it crosses 0, (gx, gy) the in-zone gradient (falls back to a flat zone when there is too little contrast).",
+        "Sign convention: if a patch printed at offset o looks right, the nozzle there is too close by o, so the mesh delta is +o (positive raises the nozzle).",
+        "Zones with no crossing inside the ladder are reported 'out_of_range' with a direction (and get the ladder's limit); a wider ladder is then suggested. Zones that cannot be read (too little contrast) are 'uncertain' and get no correction.",
+        `The zone planes are blended continuously onto the mesh points, clamped to ±max_delta (default ${LADDER_DEFAULT_MAX_DELTA}, max ${LADDER_MAX_DELTA_CAP}) and rounded to 0.005 mm.`,
+        "Returns the corrected mesh, the delta grid, per-zone delta/confidence/status and an annotated PNG (also attached). The mesh must be the one that was loaded when the ladder was printed.",
+        "To apply: apply_mesh(mesh_text, max_delta) — ladder corrections can exceed apply_mesh's default 0.10 limit.",
+      ].join(" "),
+      inputSchema: {
+        image_path: z.string().optional().describe("Path to a JPEG/PNG photo."),
+        image_base64: z.string().optional().describe("Base64 JPEG/PNG (data: URL prefix allowed)."),
+        layout: z
+          .union([z.string(), z.record(z.string(), z.unknown())])
+          .describe("The layout from generate_ladder_test: JSON object/string, .layout.json path or ladder .3mf path."),
+        mesh_text: z.string().describe("The `#*# [bed_mesh <profile>]` block (or whole printer.cfg) that was active for the ladder print."),
+        corners: z
+          .object({ frontLeft: point, frontRight: point, backRight: point, backLeft: point })
+          .optional()
+          .describe("Manual sheet corners in image pixels, named by bed position. Skips auto-detection and the fiducial search."),
+        max_delta: z.number().positive().max(LADDER_MAX_DELTA_CAP).optional().describe(`Clamp, mm (default ${LADDER_DEFAULT_MAX_DELTA}).`),
+        session: z.string().optional().describe("History session name; also stores the ladder's mm-per-unit calibration, which correct_mesh uses for later BACKLIT photos in this session."),
+      },
+    },
+    async (a) => {
+      try {
+        if (!a.image_path && !a.image_base64) throw new Error("Provide image_path or image_base64");
+        const image = a.image_path ? new Uint8Array(await readFile(a.image_path)) : base64ToBytes(a.image_base64!);
+        const res = await runLadderAnalysis({
+          image,
+          layout: a.layout,
+          meshText: a.mesh_text,
+          corners: a.corners,
+          maxDelta: a.max_delta,
+          session: a.session,
+        });
+        const d = describeLadder(res);
+        const s = d.summary;
+        const head = [
+          `Corrected mesh [bed_mesh ${d.meshName}] — ${s.ok}/${s.zones} zones OK, ${s.outOfRange} out of range, ${s.uncertain} uncertain.`,
+          `Max raise +${s.maxRaise.toFixed(3)} mm, max lower ${s.maxLower.toFixed(3)} mm (clamp ±${d.options.maxDelta}).`,
+          `Corners (${d.cornersSource}): ${JSON.stringify(d.corners)}; fiducial score ${d.orientation.score}, margin ${d.orientation.margin}${d.orientation.agreesWithCorners ? "" : " — WARNING: the fiducial suggests these corners are rotated/mirrored"}.`,
+          d.orientation.margin < 0.05 ? "WARNING: orientation is ambiguous (fiducial not clearly visible); check the annotated image or pass corners." : "",
+          d.suggestion ? `Suggestion: ${d.suggestion}` : "",
+          d.mmPerUnit ? `Measured mm per uniform-sheet badness unit: ${d.mmPerUnit}${d.session ? " (stored in the session for correct_mesh)" : ""}.` : "",
+          `Annotated image: ${d.annotatedImagePath}`,
+          d.session ? `Session "${d.session.name}" ladder ${d.session.ladder} saved to ${d.session.file}` : "",
+          "",
+          "Zone deltas (mm):",
+          formatZoneGrid(res.layout, res.result.zones),
+          "",
+          "Mesh delta grid (mm):",
+          formatDeltaGrid(d.deltas),
+          "",
+          `Corrected mesh (apply with apply_mesh(mesh_text, max_delta: ${Math.max(Math.abs(s.maxRaise), Math.abs(s.maxLower)) > APPLY_MAX_STEP ? Math.min(APPLY_MAX_STEP_CAP, Math.ceil(Math.max(Math.abs(s.maxRaise), Math.abs(s.maxLower)) * 100) / 100) : APPLY_MAX_STEP})):`,
+          d.mesh,
+          "",
+          "Full JSON:",
+          JSON.stringify(d),
+        ].filter((l, i, arr) => l !== "" || arr[i - 1] !== "");
+        return {
+          content: [
+            { type: "text" as const, text: head.join("\n") },
+            { type: "image" as const, data: bytesToBase64(res.result.annotatedPng!), mimeType: "image/png" },
+          ],
+        };
+      } catch (e) {
+        return fail(e);
+      }
+    },
+  );
+
   const moonrakerUrl = env.MOONRAKER_URL;
   if (moonrakerUrl) {
-    const mr = new Moonraker(moonrakerUrl, fetchImpl, { snapshotUrl: env.MOONRAKER_SNAPSHOT_URL });
+    const mr = new Moonraker(moonrakerUrl, fetchImpl, { snapshotUrl: env.MOONRAKER_SNAPSHOT_URL, ...moonrakerTiming });
 
     server.registerTool(
       "printer_status",
@@ -189,13 +387,20 @@ export function createMcpServer(env: Record<string, string | undefined> = proces
       "apply_mesh",
       {
         title: "Apply a corrected mesh to the printer",
-        description:
-          "Only when the printer is idle. Only [bed_mesh auto] may be written, and no point may move more than ±0.10 mm from the mesh currently in printer.cfg. Backs up printer.cfg, replaces ONLY the point rows of [bed_mesh auto] (all other lines are kept from the printer copy), uploads it, runs FIRMWARE_RESTART, then G28 (so idle_timeout works again), and verifies the stored auto profile matches. The active profile is reported separately (Klipper may not load one until a print starts).",
-        inputSchema: { mesh_text: z.string().describe("The corrected `#*# [bed_mesh auto]` block.") },
+        description: `Only when the printer is idle. Only [bed_mesh auto] may be written, and no point may move more than ±max_delta (default ${APPLY_MAX_STEP} mm, hard cap ${APPLY_MAX_STEP_CAP} mm; pass a larger max_delta only for an analyze_ladder correction) from the mesh currently in printer.cfg. Backs up printer.cfg, replaces ONLY the point rows of [bed_mesh auto] (all other lines are kept from the printer copy), uploads it, runs FIRMWARE_RESTART, then G28 (so idle_timeout works again), and verifies the stored auto profile matches. The active profile is reported separately (Klipper may not load one until a print starts).`,
+        inputSchema: {
+          mesh_text: z.string().describe("The corrected `#*# [bed_mesh auto]` block."),
+          max_delta: z
+            .number()
+            .positive()
+            .max(APPLY_MAX_STEP_CAP)
+            .optional()
+            .describe(`Largest allowed |change| per point vs printer.cfg, mm. Default ${APPLY_MAX_STEP}, hard cap ${APPLY_MAX_STEP_CAP}.`),
+        },
       },
-      async ({ mesh_text }) => {
+      async ({ mesh_text, max_delta }) => {
         try {
-          const r = await mr.applyMesh(mesh_text);
+          const r = await mr.applyMesh(mesh_text, max_delta ?? APPLY_MAX_STEP);
           return text(
             `${r.verified ? "Applied and verified" : "Applied but NOT verified"}: profile "${r.profile}", active "${r.activeProfile}", max point diff ${r.maxDiff}. Backup: config/${r.backup}`,
           );

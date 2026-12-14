@@ -8,6 +8,7 @@ import ImageOverlay from "@/components/ImageOverlay.vue";
 import StlGeneratorModal from "@/components/StlGeneratorModal.vue";
 import BacklightMode from "@/components/BacklightMode.vue";
 import PhotoCorrection from "@/components/PhotoCorrection.vue";
+import LadderTest from "@/components/LadderTest.vue";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -56,10 +57,17 @@ const showOutput = ref(false);
 const showStlGenerator = ref(false);
 const showBacklight = ref(false);
 const showPhotoCorrection = ref(false);
+const showLadder = ref(false);
+
+function openLadder() {
+  showPhotoCorrection.value = false;
+  showLadder.value = true;
+}
 
 function loadCorrectedMesh(text: string) {
   inputText.value = text;
   showPhotoCorrection.value = false;
+  showLadder.value = false;
   handleParse();
 }
 
@@ -338,6 +346,14 @@ initTheme();
       v-if="showPhotoCorrection"
       :initial-mesh="mesh ? outputText : inputText"
       @close="showPhotoCorrection = false"
+      @load="loadCorrectedMesh"
+      @ladder="openLadder"
+    />
+
+    <LadderTest
+      v-if="showLadder"
+      :initial-mesh="mesh ? outputText : inputText"
+      @close="showLadder = false"
       @load="loadCorrectedMesh"
     />
   </div>

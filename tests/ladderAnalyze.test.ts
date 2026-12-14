@@ -1,0 +1,277 @@
+import { describe, expect, it } from "bun:test";
+import { parseMeshText } from "@/core/correct";
+import { analyzeLadder, fitZone, isotonic, widerOffsets, zoneCrossing, zonesToMesh, type ZonePlane, type ZoneSample } from "@/core/ladder/analyze";
+import { latinSquare } from "@/core/ladder/layout";
+import { generateLayout } from "@/core/ladder/layout";
+import { fixtureText } from "./helpers/fixtures";
+import { renderLadderPhoto, type SynthOptions } from "./helpers/ladderSynth";
+
+const OFFSETS = [-0.08, -0.04, 0, 0.04, 0.08];
+const mesh = parseMeshText(fixtureText("mesh-test7.cfg"));
+
+describe("ladder sign convention", () => {
+  it("a patch that looks right at +0.04 means the nozzle is 0.04 too close -> mesh delta +0.04", () => {
+    // Too close (< 0) below +0.04, too high (> 0) above it.
+    const c = zoneCrossing(OFFSETS, [-1.2, -0.8, -0.4, 0, 0.4]);
+    expect(c.status).toBe("ok");
+    expect(c.delta).toBeCloseTo(0.04, 3);
+  });
+
+  it("a patch that looks right at -0.04 -> mesh delta -0.04 (lower the nozzle)", () => {
+    const c = zoneCrossing(OFFSETS, [-0.4, 0, 0.4, 0.9, 1.3]);
+    expect(c.delta).toBeCloseTo(-0.04, 3);
+  });
+
+  it("interpolates between offsets", () => {
+    const c = zoneCrossing(OFFSETS, [-1.5, -1, -0.5, 0.5, 1]);
+    expect(c.delta).toBeCloseTo(0.02, 3);
+    expect(c.confidence).toBeGreaterThan(0.5);
+  });
+
+  it("too high even at the lowest offset -> out of range, lower", () => {
+    const c = zoneCrossing(OFFSETS, [0.6, 0.9, 1.2, 1.5, 2]);
+    expect(c).toMatchObject({ status: "out_of_range", direction: "lower", delta: -0.08 });
+  });
+
+  it("too close even at the highest offset -> out of range, raise", () => {
+    const c = zoneCrossing(OFFSETS, [-2, -1.6, -1.2, -0.9, -0.6]);
+    expect(c).toMatchObject({ status: "out_of_range", direction: "raise", delta: 0.08 });
+  });
+
+  it("flat/noisy scores are not confident", () => {
+    const c = zoneCrossing(OFFSETS, [0.05, -0.05, 0.1, -0.1, 0]);
+    expect(c.status).toBe("uncertain");
+  });
+
+  it("isotonic fit pools violators", () => {
+    expect(isotonic([1, 3, 2, 4])).toEqual([1, 2.5, 2.5, 4]);
+  });
+
+  it("suggests a wider ladder on the side that ran out", () => {
+    const high = widerOffsets(OFFSETS, false, true);
+    expect(high.length).toBe(5);
+    expect(Math.max(...high)).toBeGreaterThan(0.08);
+    expect(high[1] - high[0]).toBeCloseTo(0.08, 6); // twice the spacing
+    const low = widerOffsets(OFFSETS, true, false);
+    expect(Math.min(...low)).toBeLessThan(-0.08);
+    expect([...low, ...high].every((v) => Math.abs(v) <= 0.2)).toBe(true);
+    // Never below the bed: layer height + lowest offset >= 0.08 (council review).
+    const deep = widerOffsets(OFFSETS, true, false, 0.2);
+    expect(Math.min(...deep)).toBeGreaterThanOrEqual(-0.12 - 1e-9);
+    expect(new Set(deep).size).toBe(5);
+    expect(() => generateLayout({ bedX: 245, bedY: 245, offsets: deep })).not.toThrow();
+    const both = widerOffsets(OFFSETS, true, true, 0.2);
+    expect(() => generateLayout({ bedX: 245, bedY: 245, offsets: both })).not.toThrow();
+  });
+});
+
+describe("per-zone plane fit", () => {
+  // A 5x5 Latin square of offsets on 12 mm patches; score ≈ 8·(offset − e(x, y)), clipped like real scores.
+  function samples(e0: number, gx: number, gy: number, noise = 0): ZoneSample[] {
+    const sq = latinSquare(5, 3);
+    const out: ZoneSample[] = [];
+    let seed = 7;
+    const rnd = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648 - 0.5) * 2;
+    for (let i = 0; i < 5; i++)
+      for (let j = 0; j < 5; j++) {
+        const dx = (j - 2) * 12;
+        const dy = (i - 2) * 12;
+        const offset = OFFSETS[sq[i][j]];
+        const t = offset - (e0 + gx * dx + gy * dy);
+        out.push({ offset, dx, dy, score: Math.max(-3, Math.min(3, 25 * t)) + noise * rnd() });
+      }
+    return out;
+  }
+
+  it("recovers the zone-centre error and the in-zone gradient", () => {
+    const f = fitZone(samples(0.013, 0.0006, -0.0004), 0.04, 0.004);
+    expect(f.status).toBe("ok");
+    expect(f.gradientFitted).toBe(true);
+    expect(f.delta).toBeCloseTo(0.013, 2);
+    expect(f.gx).toBeGreaterThan(0.0003);
+    expect(f.gy).toBeLessThan(-0.0001);
+  });
+
+  it("a flat zone gives (near) zero gradient", () => {
+    const f = fitZone(samples(-0.02, 0, 0, 0.1), 0.04, 0.004);
+    expect(f.delta).toBeCloseTo(-0.02, 2);
+    expect(Math.abs(f.gx)).toBeLessThan(0.0003);
+    expect(Math.abs(f.gy)).toBeLessThan(0.0003);
+  });
+
+  it("gradient is clamped to the allowed maximum", () => {
+    const f = fitZone(samples(0, 0.003, 0), 0.04, 0.001);
+    expect(f.gx).toBeLessThanOrEqual(0.001 + 1e-12);
+  });
+});
+
+describe("zone -> mesh interpolation", () => {
+  const layout = generateLayout({ bedX: 245, bedY: 245 });
+  const planes = (f: (zx: number, zy: number) => Partial<ZonePlane>): ZonePlane[] =>
+    layout.zones.map((z) => ({ zx: z.zx, zy: z.zy, delta: 0, gx: 0, gy: 0, ...f(z.zx, z.zy) }));
+  it("constant zones give a constant mesh; sign is preserved", () => {
+    const d = zonesToMesh(layout, planes(() => ({ delta: 0.03 })), mesh);
+    expect(d.length).toBe(16);
+    expect(d.flat().every((v) => Math.abs(v - 0.03) < 1e-9)).toBe(true);
+  });
+  it("front-left zone maps to mesh row 0 col 0, back-right to the last point", () => {
+    const d = zonesToMesh(
+      layout,
+      planes((zx, zy) => ({ delta: zx === 0 && zy === 0 ? 0.05 : zx === 3 && zy === 3 ? -0.05 : 0 })),
+      mesh,
+    );
+    expect(d[0][0]).toBeCloseTo(0.05, 6);
+    expect(d[15][15]).toBeCloseTo(-0.05, 6);
+    expect(d[0][15]).toBeCloseTo(0, 6);
+  });
+  it("one global plane is reproduced exactly (continuous between zones)", () => {
+    const g = (x: number, y: number) => 0.01 + 0.0003 * (x - 120) - 0.0002 * (y - 100);
+    const d = zonesToMesh(
+      layout,
+      layout.zones.map((z) => ({ zx: z.zx, zy: z.zy, delta: g(z.cx, z.cy), gx: 0.0003, gy: -0.0002 })),
+      mesh,
+    );
+    const xs = (c: number) => mesh.minX + (c / 15) * (mesh.maxX - mesh.minX);
+    const ys = (r: number) => mesh.minY + (r / 15) * (mesh.maxY - mesh.minY);
+    // Inside the printed area (outside it the nearest zone edge value is held, no extrapolation).
+    const x0 = Math.min(...layout.zones.map((z) => z.rect.x0));
+    const x1 = Math.max(...layout.zones.map((z) => z.rect.x1));
+    const y0 = Math.min(...layout.zones.map((z) => z.rect.y0));
+    const y1 = Math.max(...layout.zones.map((z) => z.rect.y1));
+    let n = 0;
+    for (let r = 0; r < 16; r++)
+      for (let c = 0; c < 16; c++) {
+        if (xs(c) < x0 || xs(c) > x1 || ys(r) < y0 || ys(r) > y1) continue;
+        expect(d[r][c]).toBeCloseTo(g(xs(c), ys(r)), 6);
+        n++;
+      }
+    expect(n).toBeGreaterThan(150);
+  });
+});
+
+describe("analyze_ladder on a synthetic backlit photo", () => {
+  const layout = generateLayout({ bedX: 245, bedY: 245 });
+  // Smooth field plus a clear within-zone gradient in Y (0.0004 mm/mm = 0.024 mm across a zone).
+  const field = (x: number, y: number) => 0.02 * Math.sin(x / 45) + 0.0004 * (y - 122) + 0.005;
+  const gradX = (x: number) => (0.02 * Math.cos(x / 45)) / 45;
+  const gradY = 0.0004;
+  const step = 0.04;
+
+  function check(corners?: SynthOptions["corners"]) {
+    const img = renderLadderPhoto(layout, field, { corners });
+    const r = analyzeLadder({ image: img, layout, mesh, annotate: false });
+    expect(r.cornersSource).toBe("auto");
+    let maxErr = 0;
+    for (const z of r.zones) {
+      const zr = layout.zones.find((q) => q.zx === z.zx && q.zy === z.zy)!;
+      maxErr = Math.max(maxErr, Math.abs(field(zr.cx, zr.cy) - z.delta));
+    }
+    expect(maxErr).toBeLessThanOrEqual(step / 2);
+    // The within-zone gradient is recovered: on average close, and the Y slope has the right sign overall.
+    const gErr = r.zones.map((z) => {
+      const zr = layout.zones.find((q) => q.zx === z.zx && q.zy === z.zy)!;
+      return (Math.abs(z.gx - gradX(zr.cx)) + Math.abs(z.gy - gradY)) / 2;
+    });
+    expect(gErr.reduce((a, b) => a + b, 0) / gErr.length).toBeLessThan(0.00025);
+    expect(r.zones.filter((z) => z.gy > 0).length).toBeGreaterThanOrEqual(12);
+    expect(r.zones.reduce((a, z) => a + z.gy, 0) / r.zones.length).toBeGreaterThan(0.0002);
+    // Mesh deltas follow the field (sign and size) at the mesh points.
+    const truth = (r: number, c: number) => field((c / 15) * 244.95, (r / 15) * 244.95);
+    expect(r.deltas[0][0]).toBeCloseTo(truth(0, 0), 1);
+    expect(Math.sign(r.deltas[8][4])).toBe(Math.sign(truth(8, 4)));
+    return r;
+  }
+
+  it("recovers the Z error field within step/2 (front at the bottom)", () => {
+    const r = check();
+    expect(r.orientation.margin).toBeGreaterThan(0.1);
+    expect(r.summary.zones).toBe(16);
+    expect(r.mmPerUnit).not.toBeNull();
+    // Corrected mesh = input + delta.
+    const out = parseMeshText(r.mesh);
+    expect(out.points[3][7]).toBeCloseTo(mesh.points[3][7] + r.deltas[3][7], 6);
+  });
+
+  it("finds the orientation from the fiducial when the sheet is rotated 90°", () => {
+    // Bed front on the image's left side.
+    check({
+      frontLeft: { x: 150, y: 140 },
+      frontRight: { x: 170, y: 1380 },
+      backRight: { x: 1450, y: 1350 },
+      backLeft: { x: 1420, y: 160 },
+    });
+  });
+
+  it("finds the orientation when the sheet is photographed upside down (mirrored)", () => {
+    // Underside view: left and right swapped, front still at the bottom.
+    check({
+      frontLeft: { x: 1560, y: 1380 },
+      frontRight: { x: 260, y: 1400 },
+      backRight: { x: 300, y: 90 },
+      backLeft: { x: 1500, y: 110 },
+    });
+  });
+
+  it("reports zones outside the ladder as out of range and suggests a wider ladder", () => {
+    const img = renderLadderPhoto(layout, () => 0.18);
+    const r = analyzeLadder({ image: img, layout, mesh, annotate: false });
+    expect(r.summary.outOfRange).toBe(16);
+    expect(r.zones.every((z) => z.direction === "raise" && z.delta === 0.08)).toBe(true);
+    expect(r.suggestion).toMatch(/wider ladder/);
+    expect(r.summary.maxRaise).toBe(0.08);
+  });
+
+  it("flags zones just past the ladder's end (not bracketed) and still suggests widening", () => {
+    const img = renderLadderPhoto(layout, () => 0.12);
+    const r = analyzeLadder({ image: img, layout, mesh, annotate: false });
+    expect(r.zones.every((z) => z.status === "out_of_range" || z.edge === "raise")).toBe(true);
+    expect(r.zones.every((z) => z.delta >= 0.07)).toBe(true);
+    expect(r.suggestion).toMatch(/wider ladder/);
+  });
+
+  it("lower side: a nozzle too high everywhere", () => {
+    const img = renderLadderPhoto(layout, () => -0.15);
+    const r = analyzeLadder({ image: img, layout, mesh, annotate: false });
+    expect(r.zones.every((z) => (z.direction ?? z.edge) === "lower" && z.delta <= -0.07)).toBe(true);
+    expect(r.summary.maxLower).toBeLessThanOrEqual(-0.07);
+  });
+
+  it("clamps mesh deltas to max_delta and rejects a cap above 0.20", () => {
+    const img = renderLadderPhoto(layout, () => 0.18);
+    const r = analyzeLadder({ image: img, layout, mesh, annotate: false, options: { maxDelta: 0.05 } });
+    expect(Math.max(...r.deltas.flat())).toBeLessThanOrEqual(0.05);
+    expect(() => analyzeLadder({ image: img, layout, mesh, options: { maxDelta: 0.25 } })).toThrow(/max_delta/);
+  });
+});
+
+describe("analyze_ladder: non-square bed and unreadable zones (council review)", () => {
+  it("a 250×210 bed: the sheet is one piece, found whole, and the field is recovered", () => {
+    const layout = generateLayout({ bedX: 250, bedY: 210 });
+    const field = (x: number, y: number) => 0.03 * Math.sin(x / 60) - 0.0002 * (y - 105);
+    const img = renderLadderPhoto(layout, field, {
+      corners: { frontLeft: { x: 200, y: 1380 }, frontRight: { x: 1620, y: 1370 }, backRight: { x: 1580, y: 200 }, backLeft: { x: 230, y: 190 } },
+    });
+    const r = analyzeLadder({ image: img, layout, mesh, annotate: false });
+    expect(r.orientation.margin).toBeGreaterThan(0.1);
+    let maxErr = 0;
+    for (const z of r.zones) {
+      const zr = layout.zones.find((q) => q.zx === z.zx && q.zy === z.zy)!;
+      maxErr = Math.max(maxErr, Math.abs(field(zr.cx, zr.cy) - z.delta));
+    }
+    expect(maxErr).toBeLessThanOrEqual(0.02);
+  });
+
+  it("an unreadable zone gets no correction, even on an asymmetric ladder", () => {
+    const offsets = [-0.2, -0.12, -0.04, 0.04, 0.12];
+    const layout = generateLayout({ bedX: 245, bedY: 245, offsets, layerHeight: 0.3 });
+    const img = renderLadderPhoto(layout, () => -0.05, { blankZones: [[2, 1]] });
+    const r = analyzeLadder({ image: img, layout, mesh, annotate: false });
+    const z = r.zones.find((q) => q.zx === 2 && q.zy === 1)!;
+    expect(z.status).toBe("uncertain");
+    expect(z.delta).toBe(0);
+    expect(r.suggestion).toMatch(/could not be read/);
+    // The others still read about -0.05.
+    const others = r.zones.filter((q) => q !== z);
+    expect(others.every((q) => Math.abs(q.delta + 0.05) <= 0.04)).toBe(true);
+  });
+});
