@@ -1,0 +1,177 @@
+/**
+ * Minimal, deliberately narrow Moonraker client. It can only:
+ *  - read status / printer.cfg / bed_mesh,
+ *  - run two FIXED G-code sequences (camera parking, post-restart homing),
+ *  - replace the `[bed_mesh <profile>]` section of printer.cfg and FIRMWARE_RESTART.
+ * There is no way to start a print or send arbitrary G-code through it.
+ */
+import { extractMeshBlock, parseMesh, replaceMeshBlock, serializeMesh } from "@/utils/meshParser";
+import { parseMeshText } from "@/core/correct";
+
+/** Fixed parking sequence before a webcam snapshot (head out of frame, bed level). */
+export const CAPTURE_GCODE = ["G28", "G90", "G1 Z150 F600", "G1 X-3 Y135 F6000", "M400"] as const;
+/**
+ * After FIRMWARE_RESTART Klipper's idle_timeout stays "Idle" and never fires
+ * (so the printer is never powered off) until some motion happens: home once.
+ */
+export const POST_RESTART_GCODE = ["G28"] as const;
+
+const BUSY_STATES = new Set(["printing", "paused"]);
+
+export interface PrinterStatus {
+  klippy: string;
+  printState: string;
+  idleState: string;
+  homedAxes: string;
+  meshProfile: string;
+  busy: boolean;
+}
+
+export class Moonraker {
+  constructor(
+    readonly baseUrl: string,
+    private readonly fetchImpl: typeof fetch = fetch,
+    private readonly opts: { snapshotUrl?: string; restartTimeoutMs?: number; pollMs?: number } = {},
+  ) {
+    this.baseUrl = baseUrl.replace(/\/+$/, "");
+  }
+
+  private async req(path: string, init?: RequestInit): Promise<Response> {
+    const res = await this.fetchImpl(this.baseUrl + path, { ...init, signal: init?.signal ?? AbortSignal.timeout(30_000) });
+    if (!res.ok) throw new Error(`Moonraker ${init?.method ?? "GET"} ${path} -> HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
+    return res;
+  }
+
+  private async json<T = any>(path: string, init?: RequestInit): Promise<T> {
+    const body = (await (await this.req(path, init)).json()) as { result: T };
+    return body.result;
+  }
+
+  async status(): Promise<PrinterStatus> {
+    const info = await this.json<{ state: string }>("/printer/info");
+    let printState = "unknown",
+      idleState = "unknown",
+      homedAxes = "",
+      meshProfile = "";
+    if (info.state === "ready") {
+      const q = await this.json<{ status: any }>("/printer/objects/query?print_stats&idle_timeout&toolhead&bed_mesh");
+      printState = q.status.print_stats?.state ?? "unknown";
+      idleState = q.status.idle_timeout?.state ?? "unknown";
+      homedAxes = q.status.toolhead?.homed_axes ?? "";
+      meshProfile = q.status.bed_mesh?.profile_name ?? "";
+    }
+    const busy = BUSY_STATES.has(printState) || idleState === "Printing";
+    return { klippy: info.state, printState, idleState, homedAxes, meshProfile, busy };
+  }
+
+  /** Throws unless Klipper is ready and not printing/paused. */
+  async assertIdle(action: string) {
+    const s = await this.status();
+    if (s.klippy !== "ready") throw new Error(`Refusing to ${action}: Klipper is "${s.klippy}", not ready`);
+    if (s.busy) throw new Error(`Refusing to ${action}: printer is busy (print_stats=${s.printState}, idle_timeout=${s.idleState})`);
+    return s;
+  }
+
+  async readConfig(): Promise<string> {
+    return (await this.req("/server/files/config/printer.cfg")).text();
+  }
+
+  async getMesh(profile = "auto"): Promise<{ block: string; loadedProfile: string }> {
+    const cfg = await this.readConfig();
+    const block = extractMeshBlock(cfg, profile);
+    if (!block) throw new Error(`printer.cfg has no [bed_mesh ${profile}] section`);
+    let loadedProfile = "";
+    try {
+      loadedProfile = (await this.status()).meshProfile;
+    } catch {
+      /* status is informational only */
+    }
+    return { block, loadedProfile };
+  }
+
+  private async runFixed(lines: readonly string[]) {
+    await this.json("/printer/gcode/script", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ script: lines.join("\n") }),
+      signal: AbortSignal.timeout(300_000),
+    });
+  }
+
+  /** Park the head with the fixed sequence, then grab one webcam snapshot. */
+  async captureBed(): Promise<Uint8Array> {
+    await this.assertIdle("capture the bed");
+    await this.runFixed(CAPTURE_GCODE);
+    const url = this.opts.snapshotUrl ?? `${this.baseUrl}/webcam/?action=snapshot`;
+    const res = await this.fetchImpl(url, { signal: AbortSignal.timeout(30_000) });
+    if (!res.ok) throw new Error(`Webcam snapshot ${url} -> HTTP ${res.status}`);
+    return new Uint8Array(await res.arrayBuffer());
+  }
+
+  /**
+   * Replace ONLY the `[bed_mesh <profile>]` section of printer.cfg, restart the
+   * firmware, home once, and verify the loaded profile matches.
+   */
+  async applyMesh(meshText: string) {
+    await this.assertIdle("apply a mesh");
+    const mesh = parseMeshText(meshText);
+    const block = serializeMesh(mesh);
+    const original = await this.readConfig();
+    const oldBlock = extractMeshBlock(original, mesh.name);
+    if (!oldBlock) throw new Error(`printer.cfg has no [bed_mesh ${mesh.name}] section to replace`);
+    const oldMesh = parseMesh(oldBlock);
+    if (!oldMesh || oldMesh.points.length !== mesh.points.length || oldMesh.points[0].length !== mesh.points[0].length) {
+      throw new Error("New mesh size does not match the mesh in printer.cfg");
+    }
+    const updated = replaceMeshBlock(original, mesh.name, block);
+    // Safety net: putting the old block back must reproduce the original byte-for-byte.
+    if (replaceMeshBlock(updated, mesh.name, oldBlock) !== original) {
+      throw new Error("Refusing to upload: the edit would touch more than the bed_mesh section");
+    }
+
+    const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\..*/, "").replace("T", "_");
+    const backup = `printer.cfg.bak-${stamp}`;
+    await this.json("/server/files/copy", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ source: "config/printer.cfg", dest: `config/${backup}` }),
+    });
+    const form = new FormData();
+    form.append("root", "config");
+    form.append("file", new Blob([updated], { type: "text/plain" }), "printer.cfg");
+    await this.req("/server/files/upload", { method: "POST", body: form });
+
+    await this.json("/printer/firmware_restart", { method: "POST" });
+    await this.waitReady();
+    await this.runFixed(POST_RESTART_GCODE);
+
+    const q = await this.json<{ status: any }>("/printer/objects/query?bed_mesh");
+    const bm = q.status.bed_mesh ?? {};
+    const loaded = bm.profiles?.[mesh.name]?.points as number[][] | undefined;
+    let maxDiff = Infinity;
+    if (loaded && loaded.length === mesh.points.length) {
+      maxDiff = 0;
+      for (let r = 0; r < loaded.length; r++)
+        for (let c = 0; c < loaded[r].length; c++) maxDiff = Math.max(maxDiff, Math.abs(loaded[r][c] - mesh.points[r][c]));
+    }
+    const verified = maxDiff < 1e-5 && bm.profile_name === mesh.name;
+    return { backup, profile: mesh.name, activeProfile: bm.profile_name ?? "", maxDiff, verified };
+  }
+
+  private async waitReady() {
+    const deadline = Date.now() + (this.opts.restartTimeoutMs ?? 90_000);
+    const poll = this.opts.pollMs ?? 1000;
+    await new Promise((r) => setTimeout(r, poll));
+    while (Date.now() < deadline) {
+      try {
+        const info = await this.json<{ state: string }>("/printer/info");
+        if (info.state === "ready") return;
+        if (info.state === "error" || info.state === "shutdown") throw new Error(`Klipper is in "${info.state}" after restart`);
+      } catch (e) {
+        if (e instanceof Error && /after restart/.test(e.message)) throw e;
+      }
+      await new Promise((r) => setTimeout(r, poll));
+    }
+    throw new Error("Timed out waiting for Klipper to become ready after FIRMWARE_RESTART");
+  }
+}

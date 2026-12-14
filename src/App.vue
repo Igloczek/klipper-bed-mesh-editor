@@ -7,6 +7,7 @@ import MeshGrid from "@/components/MeshGrid.vue";
 import ImageOverlay from "@/components/ImageOverlay.vue";
 import StlGeneratorModal from "@/components/StlGeneratorModal.vue";
 import BacklightMode from "@/components/BacklightMode.vue";
+import PhotoCorrection from "@/components/PhotoCorrection.vue";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -25,6 +26,7 @@ import {
   Check,
   Box,
   Lightbulb,
+  Camera,
 } from "lucide-vue-next";
 
 const inputText = ref(`#*# [bed_mesh default]
@@ -53,6 +55,13 @@ const parseError = ref<string | null>(null);
 const showOutput = ref(false);
 const showStlGenerator = ref(false);
 const showBacklight = ref(false);
+const showPhotoCorrection = ref(false);
+
+function loadCorrectedMesh(text: string) {
+  inputText.value = text;
+  showPhotoCorrection.value = false;
+  handleParse();
+}
 
 function handleParse() {
   parseError.value = null;
@@ -128,7 +137,10 @@ initTheme();
         >
           <Grid3x3 class="h-3.5 w-3.5 text-primary" />
         </div>
-        <span class="text-sm font-medium tracking-tight text-foreground">
+        <span
+          class="text-sm font-medium tracking-tight text-foreground"
+          :class="mesh ? 'hidden sm:inline' : ''"
+        >
           Klipper Bed Mesh Editor
         </span>
         <ChevronRight class="h-3.5 w-3.5 text-muted-foreground/50" />
@@ -139,6 +151,18 @@ initTheme();
         </span>
       </div>
       <div class="flex items-center gap-2">
+        <Button
+          variant="outline"
+          size="sm"
+          @click="showPhotoCorrection = true"
+          data-testid="open-photo-correction"
+          aria-label="Correct from photo"
+          title="Analyse a photo of the test print and correct the mesh"
+          class="font-medium text-xs h-7 px-2.5 gap-1.5"
+        >
+          <Camera class="h-3.5 w-3.5" />
+          <span class="hidden sm:inline">Photo fix</span>
+        </Button>
         <Button
           variant="outline"
           size="sm"
@@ -196,6 +220,36 @@ initTheme();
           <p v-if="parseError" class="text-red-400 text-sm">
             {{ parseError }}
           </p>
+
+          <Card class="border-border/80">
+            <CardHeader class="pb-2">
+              <div class="flex items-center justify-between gap-2">
+                <CardTitle class="text-base flex items-center gap-2">
+                  <Camera class="h-4 w-4 text-primary" />
+                  <span>Correct From a Photo</span>
+                </CardTitle>
+                <Badge variant="secondary" class="text-[10px]">
+                  Local app
+                </Badge>
+              </div>
+              <CardDescription class="text-xs">
+                Photograph the printed test sheet (backlit or on the bed) and get
+                a corrected mesh with per-point deltas.
+              </CardDescription>
+            </CardHeader>
+            <CardContent class="pt-0">
+              <Button
+                variant="outline"
+                size="sm"
+                @click="showPhotoCorrection = true"
+                data-testid="open-photo-correction-card"
+                class="w-full gap-1.5"
+              >
+                <Camera class="h-3.5 w-3.5" />
+                <span>Analyse a Test Print Photo</span>
+              </Button>
+            </CardContent>
+          </Card>
 
           <Card class="border-border/80">
             <CardHeader class="pb-2">
@@ -279,5 +333,12 @@ initTheme();
     />
 
     <BacklightMode v-if="showBacklight" @close="showBacklight = false" />
+
+    <PhotoCorrection
+      v-if="showPhotoCorrection"
+      :initial-mesh="mesh ? outputText : inputText"
+      @close="showPhotoCorrection = false"
+      @load="loadCorrectedMesh"
+    />
   </div>
 </template>

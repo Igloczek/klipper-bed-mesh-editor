@@ -1,0 +1,127 @@
+/**
+ * Shared "correct + remember" service used by both the MCP server and the
+ * local web server. All filesystem side effects live here, not in src/core.
+ */
+import { mkdir, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { analyse, finishCorrection, parseMeshText, validateCorners } from "@/core/correct";
+import { detectCorners } from "@/core/corners";
+import { compareWithPrevious, makeIteration, type Comparison, type Session } from "@/core/history";
+import { decodeImage } from "@/core/image";
+import { DEFAULT_CORRECTION, type CorrectResult, type CorrectionOptions, type PhotoMode } from "@/core/types";
+import type { SheetCorners } from "@/core/geometry";
+import { loadSession, sanitizeSessionName, saveSession, writeSessionFile } from "./historyStore";
+
+export interface CorrectionRequest {
+  meshText: string;
+  image: Uint8Array;
+  mode: PhotoMode;
+  corners?: SheetCorners;
+  rotation?: number;
+  flip?: boolean;
+  session?: string;
+  options?: Partial<CorrectionOptions>;
+}
+
+export interface CorrectionResponse {
+  result: CorrectResult;
+  annotatedPath: string;
+  comparison: Comparison | null;
+  /** Where mmPerUnit came from. */
+  mmPerUnitSource: "default" | "user" | "calibrated";
+  session?: { name: string; iteration: number; file: string };
+}
+
+function imageExt(bytes: Uint8Array) {
+  return bytes[0] === 0x89 ? "png" : "jpg";
+}
+
+export async function runCorrection(req: CorrectionRequest): Promise<CorrectionResponse> {
+  const mesh = parseMeshText(req.meshText);
+  const img = decodeImage(req.image);
+  const rotation = req.rotation ?? 0;
+  const flip = req.flip ?? false;
+  let corners: SheetCorners;
+  let cornersSource: "auto" | "manual" = "auto";
+  if (req.corners) {
+    validateCorners(req.corners, img);
+    corners = req.corners;
+    cornersSource = "manual";
+  } else {
+    corners = detectCorners(img, req.mode, rotation, flip);
+  }
+  const classification = analyse(img, mesh, req.mode, corners);
+
+  const sessionName = req.session ? sanitizeSessionName(req.session) : undefined;
+  let session: Session | null = null;
+  let comparison: Comparison | null = null;
+  if (sessionName) {
+    session = (await loadSession(sessionName)) ?? { name: sessionName, created: new Date().toISOString(), iterations: [] };
+    const prev = session.iterations.at(-1);
+    if (prev) {
+      const scores = classification.cells.map((r) => r.map((c) => c.score));
+      comparison = compareWithPrevious(prev, parseMeshText(prev.inputMesh), mesh, scores, req.mode);
+    }
+  }
+
+  const userOpts = Object.fromEntries(Object.entries(req.options ?? {}).filter(([, v]) => v !== undefined));
+  const opts: CorrectionOptions = { ...DEFAULT_CORRECTION, ...userOpts };
+  let mmPerUnitSource: CorrectionResponse["mmPerUnitSource"] = userOpts.mmPerUnit !== undefined ? "user" : "default";
+  if (mmPerUnitSource === "default") {
+    // Prefer this comparison's calibration, else the last calibrated value in the session.
+    const calibrated = comparison?.mmPerUnit ?? session?.iterations.findLast((i) => i.mmPerUnit !== DEFAULT_CORRECTION.mmPerUnit)?.mmPerUnit;
+    if (calibrated) {
+      opts.mmPerUnit = calibrated;
+      mmPerUnitSource = "calibrated";
+    }
+  }
+  const result = finishCorrection(img, mesh, corners, cornersSource, classification, opts);
+
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const tmp = join(tmpdir(), "klipper-bed-mesh");
+  await mkdir(tmp, { recursive: true });
+  const annotatedPath = join(tmp, `annotated-${stamp}.png`);
+  await writeFile(annotatedPath, result.annotatedPng);
+
+  let sessionInfo: CorrectionResponse["session"];
+  if (session && sessionName) {
+    const index = session.iterations.length + 1;
+    const photo = `iter-${String(index).padStart(3, "0")}-photo.${imageExt(req.image)}`;
+    await writeSessionFile(sessionName, photo, req.image);
+    await writeSessionFile(sessionName, `iter-${String(index).padStart(3, "0")}-annotated.png`, result.annotatedPng);
+    session.iterations.push(
+      makeIteration(session, { timestamp: new Date().toISOString(), inputMesh: req.meshText, photo, rotation, flip, result }),
+    );
+    const file = await saveSession(session);
+    sessionInfo = { name: sessionName, iteration: index, file };
+  }
+  return { result, annotatedPath, comparison, mmPerUnitSource, session: sessionInfo };
+}
+
+/** Compact JSON-friendly view of a correction (no PNG bytes). */
+export function describeCorrection(res: CorrectionResponse) {
+  const { result } = res;
+  return {
+    mesh: result.mesh,
+    meshName: result.meshName,
+    deltas: result.deltas,
+    summary: result.summary,
+    corners: result.corners,
+    cornersSource: result.cornersSource,
+    options: result.options,
+    mmPerUnitSource: res.mmPerUnitSource,
+    annotatedImagePath: res.annotatedPath,
+    session: res.session,
+    comparison: res.comparison && {
+      previousIteration: res.comparison.previousIndex,
+      improved: res.comparison.improved,
+      worsened: res.comparison.worsened,
+      calibratedMmPerUnit: res.comparison.mmPerUnit,
+      samples: res.comparison.samples,
+    },
+    cells: result.classification.cells.map((row) =>
+      row.map((c) => ({ cls: c.cls, confidence: c.confidence, score: c.score })),
+    ),
+  };
+}
