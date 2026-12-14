@@ -143,9 +143,10 @@ export function createMcpServer(
         "Step 1 of the ladder workflow (measure the Z error per bed zone in ONE print).",
         "Writes a 3MF of one-layer patches forming ONE solid sheet centred on the bed: zones_x × zones_y touching square zones (default fitted to the bed, ~60 mm each: 4×4 on about 215-270 mm), each an N×N Latin square of touching patches",
         "(N = number of offsets, default 5 -> 400 objects): every offset appears once in every row and column of a zone, so a tilt inside the zone cancels; every zone uses a different square.",
+        "By default a binding frame object L_frame (printed at offset 0, two layers: an outer band + narrow strips on every seam in layer 1, the band + wider ribs centred on every seam in layer 2) holds the patches together so the sheet peels as one piece; the band is also the photo border. frame=false gives the v1.1 sheet of touching patches.",
         "Patches are named L_z<zx>_<zy>_r<i>c<j>_<p|m><digits> (e.g. L_z1_2_r3c0_p04 = zone column 1, row 2, patch row 3, column 0, +0.04 mm; rows count from the bed FRONT, columns from the LEFT).",
         "The missing back part of patch r(N-1)c1 in the front-left zone is the orientation fiducial. Also writes the layout JSON (every patch's rectangle in bed mm, zone, position and offset).",
-        "Next: open the 3MF in OrcaSlicer (Orca MCP project_import), slice with the current profiles (no saved profile needs to change; 'Label objects' or 'Exclude objects' must be on, they are by default for Klipper),",
+        "Next: open the 3MF in OrcaSlicer (Orca MCP project_import), slice with the current profiles (layer height and first layer height = layer_height; no saved profile needs to change; 'Label objects' or 'Exclude objects' must be on, they are by default for Klipper),",
         "export G-code, then call prepare_ladder_gcode(gcode_path, layout_path).",
         `Offsets: mm, positive raises the nozzle, |offset| <= ${LADDER_MAX_OFFSET}; choose the step from your Z homing repeatability.`,
       ].join(" "),
@@ -156,8 +157,12 @@ export function createMcpServer(
         zones_y: z.number().int().min(2).max(12).optional().describe("Default: fitted to the bed, like zones_x."),
         offsets: z.array(z.number()).min(2).max(9).optional().describe(`Z offsets in mm. Default ${JSON.stringify(DEFAULT_LADDER.offsets)}.`),
         layer_height: z.number().positive().optional().describe(`Strip thickness = first layer height, mm. Default ${DEFAULT_LADDER.layerHeight}.`),
-        patch_size: z.number().min(0).optional().describe("Patch side, mm. Default 0 = as large as fits (12.2 mm on a 245 mm bed with 4×4 zones of 5×5)."),
-        gap: z.number().min(0).max(3).optional().describe(`Gap between zones, mm. Default ${DEFAULT_LADDER.gap}: zones touch, so the ladder is one solid sheet (recommended; separate pieces must be reassembled exactly for the photo).`),
+        patch_size: z.number().min(0).optional().describe("Patch side, mm. Default 0 = as large as fits (11.85 mm on a 245 mm bed with 4×4 zones of 5×5 and the frame; 12.2 mm without)."),
+        gap: z.number().min(0).max(3).optional().describe(`Gap between zones, mm. Default ${DEFAULT_LADDER.gap}: zones touch, so the ladder is one solid sheet (recommended; separate pieces must be reassembled exactly for the photo). Must be 0 with the frame.`),
+        frame: z.boolean().optional().describe("Binding frame (L_frame: band + seam strips + layer-2 ribs at offset 0). Default true; false = v1.1 sheet of touching patches only."),
+        band: z.number().min(1).max(20).optional().describe(`Frame: outer band width, mm. Default ${DEFAULT_LADDER.band}.`),
+        strip: z.number().min(0.4).max(5).optional().describe(`Frame: layer-1 strip width on every seam, mm. Default ${DEFAULT_LADDER.strip}.`),
+        rib: z.number().min(0.8).max(6).optional().describe(`Frame: layer-2 rib width centred on every seam, mm (at least strip + 0.4). Default ${DEFAULT_LADDER.rib}.`),
         margin: z.number().min(0).optional().describe(`Distance from the bed edge, mm. Default ${DEFAULT_LADDER.margin}.`),
         out_dir: z.string().optional().describe("Directory for the 3MF and layout JSON (default: a new temp directory)."),
       },
@@ -175,6 +180,10 @@ export function createMcpServer(
             patchSize: a.patch_size,
             gap: a.gap,
             margin: a.margin,
+            frame: a.frame,
+            band: a.band,
+            strip: a.strip,
+            rib: a.rib,
           },
           { outDir: a.out_dir, write: true },
         );
@@ -185,6 +194,9 @@ export function createMcpServer(
             `3MF: ${r.threemfPath}`,
             `Layout: ${r.layoutPath}`,
             `Sheet covers X ${r.layout.sheet.x0}–${r.layout.sheet.x1}, Y ${r.layout.sheet.y0}–${r.layout.sheet.y1} mm of the ${p.bedX}×${p.bedY} bed (mesh points outside it get the nearest zone's plane).`,
+            r.layout.frame
+              ? `Frame ${r.layout.frame.name} (offset 0, ${r.layout.frame.height} mm = 2 layers): band ${p.band} mm, strips ${p.strip} mm (layer 1), ribs ${p.rib} mm (layer 2) on every seam; each patch keeps a ${(r.layout.patch - p.rib).toFixed(2)} mm clear interior. Slice with layer height ${p.layerHeight} mm (first layer too).`
+              : "No frame (frame=false): touching patches only; the sheet may break apart along the seams when peeled.",
             `Patch ${r.layout.patch} mm; zone ${(r.layout.patch * p.offsets.length).toFixed(1)} mm (each zone a ${p.offsets.length}×${p.offsets.length} Latin square: every offset once per row and column). Fiducial (empty): ${JSON.stringify(r.layout.fiducial)}`,
             "Next: slice the 3MF in OrcaSlicer with the current profiles, export G-code, then prepare_ladder_gcode(gcode_path, layout).",
             "",
@@ -230,9 +242,12 @@ export function createMcpServer(
         return text(
           [
             `Prepared ${r.outPath}`,
-            `Labels: ${r.format === "exclude_object" ? "EXCLUDE_OBJECT_START/END" : "'; printing object' comments"}. Objects found: ${r.objects.length} (all ladder patches, each labelled ${[...new Set(r.objects.map((o) => o.segments))].join("/")}×).`,
+            `Labels: ${r.format === "exclude_object" ? "EXCLUDE_OBJECT_START/END" : "'; printing object' comments"}. Objects found: ${r.objects.length} (all ladder patches, each labelled ${[...new Set(r.objects.map((o) => o.segments))].join("/")}×)${r.frameSegments ? `, plus the binding frame L_frame (${r.frameSegments} labelled segments, printed at offset 0; layer 2 runs without lifts once the nozzle is at least the lift above every patch)` : ""}.`,
             `Inserted ${r.inserted} SET_GCODE_OFFSET Z_ADJUST lines (apply per patch, travel lift ${r.lift} mm between patches, base height for other extrusions, final reset without a move ${r.resetBeforeEndGcode ? "before the end G-code" : "at the end of the file"}); cumulative Z_ADJUST returns to 0; max |offset| ${r.maxAbsOffset} mm; first-layer Z ${r.firstLayerZ ?? "not found (layout's layer height used)"}.`,
             "If the print is cancelled, run SET_GCODE_OFFSET Z=<usual offset> (normally 0) or FIRMWARE_RESTART before the next print.",
+            ...(r.format === "exclude_object"
+              ? ["The file uses EXCLUDE_OBJECT_* commands: if printer.cfg has no [exclude_object] section, Klipper prints harmless 'Unknown command' messages for them (the print and the offsets are unaffected); add an empty [exclude_object] section to printer.cfg to silence them (and to be able to cancel single patches)."]
+              : []),
             ...(!r.resetBeforeEndGcode && r.lift > 0 ? [`The end G-code runs at the lift (+${r.lift} mm); the final reset (Z_ADJUST=-${r.lift}, no MOVE) is the file's last line. If the end G-code or PRINT_END macro sets an absolute SET_GCODE_OFFSET Z=, the offset is ${-r.lift} mm off after the print: run SET_GCODE_OFFSET Z=<usual offset> (normally 0) before the next print.`] : []),
             `Patches per offset: ${[...byOffset].map(([o, n]) => `${o >= 0 ? "+" : ""}${o}: ${n}`).join(", ")}`,
             "",

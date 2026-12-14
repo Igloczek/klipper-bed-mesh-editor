@@ -4,9 +4,13 @@
  *   bun run compile                 # current platform only
  *   bun run compile --all           # darwin-arm64, darwin-x64, linux-x64, windows-x64
  *   bun run compile --target bun-linux-x64
+ *
+ * Every run rewrites release/SHA256SUMS.txt (`<sha256>  <file>`, sha256sum
+ * format) for the binaries it just built; attach it to the GitHub release.
  */
 import { $ } from "bun";
-import { mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 
 const root = resolve(import.meta.dir, "..");
@@ -45,6 +49,9 @@ const entryPath = join(buildDir, "entry.gen.ts");
 writeFileSync(entryPath, entry);
 
 mkdirSync(join(root, "release"), { recursive: true });
+const sumsPath = join(root, "release", "SHA256SUMS.txt");
+rmSync(sumsPath, { force: true });
+const built: string[] = [];
 for (const target of targets) {
   const name = target ? `klipper-bed-mesh-${target.replace(/^bun-/, "")}` : "klipper-bed-mesh";
   const windows = target ? target.includes("windows") : process.platform === "win32";
@@ -52,4 +59,8 @@ for (const target of targets) {
   const targetArgs = target ? [`--target=${target}`] : [];
   console.log(`compiling ${out}`);
   await $`bun build ${entryPath} --compile --minify ${targetArgs} --outfile ${out}`.cwd(root);
+  built.push(out);
 }
+const sums = built.map((f) => `${createHash("sha256").update(readFileSync(f)).digest("hex")}  ${relative(join(root, "release"), f)}`);
+writeFileSync(sumsPath, sums.join("\n") + "\n");
+console.log(`wrote ${sumsPath}`);

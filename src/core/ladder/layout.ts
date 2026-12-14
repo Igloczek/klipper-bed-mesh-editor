@@ -15,6 +15,18 @@
  * `±0.<digits>` mm (e.g. `L_z1_2_r3c0_p04` = zone column 1, row 2, patch row 3,
  * column 0, +0.04 mm).
  *
+ * Binding frame (default on, `frame: false` turns it off): patches printed
+ * at different offsets only bond edge to edge within one thin layer, so a
+ * sheet of touching patches tends to break apart when peeled. The frame is
+ * one more object, `L_frame`, printed at offset 0 and two layers high:
+ *   - layer 1: an outer band around the whole sheet (also the photo border
+ *     for corner detection) and narrow strips on every seam between patches;
+ *     the patches are shrunk to sit between the strips, still touching them;
+ *   - layer 2: the band again plus wider ribs centred on every seam (and on
+ *     the band's inner edge), lying on the patches' edges and bonding them.
+ * Every layer-2 rib stands on its own layer-1 strip, so the slicer prints it
+ * as a normal (slightly overhanging) wall, not as a bridge over air.
+ *
  * Coordinates are bed mm: x to the right, y to the BACK, origin at the
  * front-left corner of the bed (the slicer's plate coordinates).
  */
@@ -40,6 +52,14 @@ export interface LadderParams {
   gap: number;
   /** Distance from the bed edge, mm. */
   margin: number;
+  /** Binding frame (outer band + seam strips + layer-2 ribs), printed at offset 0. */
+  frame: boolean;
+  /** Width of the outer band, mm. */
+  band: number;
+  /** Width of the layer-1 strips on the seams between patches, mm. */
+  strip: number;
+  /** Width of the layer-2 ribs centred on the seams, mm (wider than `strip`: the overhang bonds the patches). */
+  rib: number;
 }
 
 export interface LadderPatch {
@@ -53,7 +73,22 @@ export interface LadderPatch {
   /** Index into `offsets` (ascending). */
   k: number;
   offset: number;
+  /** Printed area (layer 1; minus the frame strips and the fiducial notch). */
   rect: Rect;
+  /** The patch's full cell in the zone grid (its centre is the patch position). */
+  cell: Rect;
+  /** Area clear of the frame on both layers (what the photo analysis may read). */
+  clear: Rect;
+}
+
+export interface LadderFrame {
+  name: typeof FRAME_NAME;
+  /** Layer-1 footprint (outer band + seam strips), union of rects. */
+  layer1: Rect[];
+  /** Layer-2 footprint (outer band + ribs), union of rects; contains layer1. */
+  layer2: Rect[];
+  /** Total height (2 layers), mm. */
+  height: number;
 }
 
 export interface LadderZone {
@@ -68,12 +103,15 @@ export interface LadderZone {
 
 export interface LadderLayout {
   kind: "klipper-bed-mesh-ladder";
-  version: 3;
+  version: 4;
   params: LadderParams;
   /** Patch side actually used, mm. */
   patch: number;
-  /** Bounding box of all patches (the printed sheet). */
+  /** Bounding box of the printed sheet (the outer band's outer edge with a frame). */
   sheet: Rect;
+  /** Bounding box of the patches (the zones). */
+  block: Rect;
+  frame: LadderFrame | null;
   zones: LadderZone[];
   patches: LadderPatch[];
   /**
@@ -95,10 +133,17 @@ export const DEFAULT_LADDER: LadderParams = {
   layerHeight: 0.2,
   gap: 0,
   margin: 0.5,
+  frame: true,
+  band: 3.5,
+  strip: 0.9,
+  rib: 1.8,
 };
 
-/** Current layout format: zones in one centred block with a fixed gap (0 = one solid sheet). */
-export const LADDER_LAYOUT_VERSION = 3;
+/** Name of the frame object in the 3MF and the G-code labels. */
+export const FRAME_NAME = "L_frame";
+
+/** Current layout format: zones in one centred block, optional binding frame (L_frame). */
+export const LADDER_LAYOUT_VERSION = 4;
 const PARAM_KEYS = Object.keys(DEFAULT_LADDER) as (keyof LadderParams)[];
 
 /** Largest |offset| a ladder may use (also enforced again when injecting G-code). */
@@ -168,6 +213,14 @@ export function validateParams(p: LadderParams): LadderParams {
   num("layerHeight", 0.05, 0.6);
   num("gap", 0, 3);
   num("margin", 0, 50);
+  if (typeof p.frame !== "boolean") throw new Error(`frame must be true or false (got ${p.frame})`);
+  num("band", 1, 20);
+  num("strip", 0.4, 5);
+  num("rib", 0.8, 6);
+  if (p.frame) {
+    if (p.gap !== 0) throw new Error("gap must be 0 with the binding frame (the frame strips are the only space between zones)");
+    if (p.rib < p.strip + 0.4) throw new Error(`rib (${p.rib} mm) must be at least 0.4 mm wider than strip (${p.strip} mm), so it lies on the patches' edges`);
+  }
   if (!Array.isArray(p.offsets) || p.offsets.length < 2 || p.offsets.length > 9) {
     throw new Error("offsets must list 2 to 9 values (N offsets -> N×N patches per zone)");
   }
@@ -195,8 +248,9 @@ export function generateLayout(input: Partial<LadderParams> & Pick<LadderParams,
   const params = validateParams(merged as unknown as LadderParams);
   const { bedX, bedY, zonesX, zonesY, offsets, gap, margin } = params;
   const n = offsets.length;
-  const sheetW = bedX - 2 * margin;
-  const sheetH = bedY - 2 * margin;
+  const band = params.frame ? params.band : 0;
+  const sheetW = bedX - 2 * margin - 2 * band;
+  const sheetH = bedY - 2 * margin - 2 * band;
   const fitX = (sheetW - (zonesX - 1) * gap) / zonesX / n;
   const fitY = (sheetH - (zonesY - 1) * gap) / zonesY / n;
   const patch = params.patchSize > 0 ? params.patchSize : Math.floor(Math.min(fitX, fitY) * 100) / 100;
@@ -204,6 +258,9 @@ export function generateLayout(input: Partial<LadderParams> & Pick<LadderParams,
     throw new Error(`${zonesX}×${zonesY} zones of ${n}×${n} patches of ${patch} mm do not fit the bed with ${gap} mm gaps (max patch ${Math.min(fitX, fitY).toFixed(2)} mm)`);
   }
   if (patch < MIN_PATCH) throw new Error(`Patches would be ${patch.toFixed(2)} mm; use fewer zones/offsets (min ${MIN_PATCH} mm)`);
+  if (params.frame && patch - params.rib < MIN_PATCH * 0.75) {
+    throw new Error(`Patches of ${patch} mm leave only ${r3(patch - params.rib)} mm clear of ${params.rib} mm ribs; use fewer zones/offsets or narrower ribs`);
+  }
   const zoneSize = patch * n;
   // One block of zones, `gap` apart (0 by default: the ladder is one solid
   // sheet), centred on the bed. On a non-square bed the spare room goes to the
@@ -229,28 +286,77 @@ export function generateLayout(input: Partial<LadderParams> & Pick<LadderParams,
       for (let i = 0; i < n; i++) {
         for (let j = 0; j < n; j++) {
           const k = square[i][j];
-          const rect: Rect = {
+          const cell: Rect = {
             x0: r3(zr.x0 + j * patch),
             y0: r3(zr.y0 + i * patch),
             x1: j === n - 1 ? zr.x1 : r3(zr.x0 + (j + 1) * patch),
             y1: i === n - 1 ? zr.y1 : r3(zr.y0 + (i + 1) * patch),
           };
+          // With a frame, interior sides give way to the seam strips (layer 1)
+          // and lie under the ribs (layer 2); outer sides touch the band,
+          // whose layer-2 part also reaches over them.
+          const s1 = params.frame ? params.strip / 2 : 0;
+          const s2 = params.frame ? params.rib / 2 : 0;
+          const inset = (v: number, side: number, d: number) => r3(v + side * d);
+          const left = zx === 0 && j === 0;
+          const right = zx === zonesX - 1 && j === n - 1;
+          const front = zy === 0 && i === 0;
+          const back = zy === zonesY - 1 && i === n - 1;
+          const rect: Rect = {
+            x0: inset(cell.x0, 1, left ? 0 : s1),
+            y0: inset(cell.y0, 1, front ? 0 : s1),
+            x1: inset(cell.x1, -1, right ? 0 : s1),
+            y1: inset(cell.y1, -1, back ? 0 : s1),
+          };
+          const clear: Rect = { x0: inset(cell.x0, 1, s2), y0: inset(cell.y0, 1, s2), x1: inset(cell.x1, -1, s2), y1: inset(cell.y1, -1, s2) };
           if (zx === 0 && zy === 0 && i === n - 1 && j === 1) {
             fiducial = { x0: rect.x0, y0: r3(rect.y1 - notch), x1: rect.x1, y1: rect.y1 };
             rect.y1 = fiducial.y0;
+            clear.y1 = Math.min(clear.y1, fiducial.y0);
           }
-          patches.push({ name: patchName(zx, zy, i, j, offsets[k]), zx, zy, i, j, k, offset: offsets[k], rect });
+          patches.push({ name: patchName(zx, zy, i, j, offsets[k]), zx, zy, i, j, k, offset: offsets[k], rect, cell, clear });
         }
       }
     }
   }
-  const sheet: Rect = {
+  const block: Rect = {
     x0: Math.min(...zones.map((z) => z.rect.x0)),
     y0: Math.min(...zones.map((z) => z.rect.y0)),
     x1: Math.max(...zones.map((z) => z.rect.x1)),
     y1: Math.max(...zones.map((z) => z.rect.y1)),
   };
-  return { kind: "klipper-bed-mesh-ladder", version: LADDER_LAYOUT_VERSION, params, patch, sheet, zones, patches, fiducial };
+  const sheet: Rect = params.frame
+    ? { x0: r3(block.x0 - band), y0: r3(block.y0 - band), x1: r3(block.x1 + band), y1: r3(block.y1 + band) }
+    : { ...block };
+  const frame = params.frame ? frameGeometry(params, block, sheet, patches) : null;
+  return { kind: "klipper-bed-mesh-ladder", version: LADDER_LAYOUT_VERSION, params, patch, sheet, block, frame, zones, patches, fiducial };
+}
+
+/** Frame footprints: outer band (both layers), strips (layer 1) and ribs (layer 2) on every seam. */
+function frameGeometry(params: LadderParams, block: Rect, sheet: Rect, patches: LadderPatch[]): LadderFrame {
+  const ring = (inner: Rect): Rect[] => [
+    { x0: sheet.x0, y0: sheet.y0, x1: sheet.x1, y1: inner.y0 }, // front
+    { x0: sheet.x0, y0: inner.y1, x1: sheet.x1, y1: sheet.y1 }, // back
+    { x0: sheet.x0, y0: inner.y0, x1: inner.x0, y1: inner.y1 }, // left
+    { x0: inner.x1, y0: inner.y0, x1: sheet.x1, y1: inner.y1 }, // right
+  ];
+  const seams = (w: number): Rect[] => {
+    const out: Rect[] = [];
+    // Seams exactly where the patch cells meet.
+    const xs = [...new Set(patches.map((p) => p.cell.x0))].filter((x) => x > block.x0).sort((a, b) => a - b);
+    const ys = [...new Set(patches.map((p) => p.cell.y0))].filter((y) => y > block.y0).sort((a, b) => a - b);
+    for (const x of xs) out.push({ x0: r3(x - w / 2), y0: block.y0, x1: r3(x + w / 2), y1: block.y1 });
+    for (const y of ys) out.push({ x0: block.x0, y0: r3(y - w / 2), x1: block.x1, y1: r3(y + w / 2) });
+    return out;
+  };
+  const h2 = r3(params.rib / 2);
+  const inner2: Rect = { x0: r3(block.x0 + h2), y0: r3(block.y0 + h2), x1: r3(block.x1 - h2), y1: r3(block.y1 - h2) };
+  return {
+    name: FRAME_NAME,
+    layer1: [...ring(block), ...seams(params.strip)],
+    layer2: [...ring(inner2), ...seams(params.rib)],
+    height: r3(2 * params.layerHeight),
+  };
 }
 
 /**

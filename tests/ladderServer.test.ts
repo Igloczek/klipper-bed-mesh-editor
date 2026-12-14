@@ -18,8 +18,8 @@ import { renderLadderPhoto } from "./helpers/ladderSynth";
 import { startMockMoonraker } from "./helpers/mockMoonraker";
 
 const block = fixtureText("mesh-test7.cfg");
-const smallLayoutPath = join(FIXTURES, "ladder-small-layout.json");
-const smallLayout = validateLayout(JSON.parse(fixtureText("ladder-small-layout.json")));
+const smallLayoutPath = join(FIXTURES, "ladder-small-noframe-layout.json");
+const smallLayout = validateLayout(JSON.parse(fixtureText("ladder-small-noframe-layout.json")));
 const field = (x: number, y: number) => 0.03 - 0.0003 * x + 0.0002 * y;
 let photoPng: Uint8Array;
 
@@ -95,7 +95,7 @@ describe("MCP ladder tools", () => {
   it("prepare_ladder_gcode on a real Orca slice writes a new file and leaves the input alone", async () => {
     const c = await connect({});
     const input = join(work, "orca.gcode");
-    const original = fixtureText("ladder-small-orca-exclude.gcode");
+    const original = fixtureText("ladder-small-noframe-orca-exclude.gcode");
     writeFileSync(input, original);
     // Layout accepted as a path.
     const r = await call(c, "prepare_ladder_gcode", { gcode_path: input, layout: smallLayoutPath });
@@ -105,6 +105,15 @@ describe("MCP ladder tools", () => {
     expect(textOf(r)).toMatch(/final reset without a move before the end G-code/);
     expect(summary.resetBeforeEndGcode).toBe(true);
     expect(readFileSync(input, "utf8")).toBe(original);
+    expect(summary.frameSegments).toBe(0);
+    expect(textOf(r)).toMatch(/no \[exclude_object\] section.*Unknown command.*add an empty \[exclude_object\]/);
+    // The framed (default) ladder: the frame is reported and printed at 0.
+    const framedIn = join(work, "framed.gcode");
+    writeFileSync(framedIn, fixtureText("ladder-small-orca-exclude.gcode"));
+    const fr = await call(c, "prepare_ladder_gcode", { gcode_path: framedIn, layout: join(FIXTURES, "ladder-small-layout.json") });
+    expect(fr.isError).toBeFalsy();
+    expect(jsonAfter(textOf(fr), "JSON:").frameSegments).toBe(2);
+    expect(textOf(fr)).toMatch(/plus the binding frame L_frame \(2 labelled segments, printed at offset 0/);
     const out = readFileSync(join(work, "orca.ladder.gcode"), "utf8");
     expectAllOffsets(out);
     // Refuses to overwrite its input and writes nothing on failure.
@@ -205,7 +214,7 @@ describe("web API ladder endpoints", () => {
   };
 
   it("generate -> prepare -> analyze", async () => {
-    const g = await post("/api/ladder/generate", JSON.stringify({ bedX: 80, bedY: 80, zonesX: 2, zonesY: 2, offsets: [-0.04, 0, 0.04] }), {
+    const g = await post("/api/ladder/generate", JSON.stringify({ bedX: 80, bedY: 80, zonesX: 2, zonesY: 2, offsets: [-0.04, 0, 0.04], frame: false }), {
       "content-type": "application/json",
     });
     expect(g.status).toBe(200);
@@ -214,7 +223,7 @@ describe("web API ladder endpoints", () => {
     expect(atob(gb.threemf.slice(0, 4)).slice(0, 2)).toBe("PK");
 
     const pf = new FormData();
-    pf.append("gcode", new Blob([fixtureText("ladder-small-orca-labels.gcode")]), "x.gcode");
+    pf.append("gcode", new Blob([fixtureText("ladder-small-noframe-orca-labels.gcode")]), "x.gcode");
     pf.append("layout", JSON.stringify(gb.layout));
     const p = await post("/api/ladder/prepare", pf);
     expect(p.status).toBe(200);

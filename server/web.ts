@@ -74,6 +74,10 @@ export async function handleApi(req: Request, url: URL): Promise<Response> {
         patchSize: n("patchSize"),
         gap: n("gap"),
         margin: n("margin"),
+        frame: p.frame === undefined || p.frame === null ? undefined : p.frame === true || p.frame === "true",
+        band: n("band"),
+        strip: n("strip"),
+        rib: n("rib"),
       });
       return json({ layout: r.layout, threemf: bytesToBase64(r.threemf) });
     }

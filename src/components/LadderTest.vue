@@ -60,6 +60,8 @@ watch(
   { flush: "sync" },
 );
 const offsetsText = ref("-0.08, -0.04, 0, 0.04, 0.08");
+// Binding frame: outer band + a lattice on layer 2 at offset 0 so the ladder peels in one piece.
+const frame = ref(true);
 function storedLayout(): LadderLayoutJson | null {
   try {
     const v = JSON.parse(readStore(LAYOUT_KEY) ?? "null");
@@ -123,7 +125,7 @@ async function run<T>(kind: typeof busy.value, fn: () => Promise<T>): Promise<T 
 
 async function generate() {
   const r = await run("generate", () =>
-    ladderGenerate({ bedX: bedX.value, bedY: bedY.value, zonesX: zonesX.value, zonesY: zonesY.value, offsets: offsets.value }),
+    ladderGenerate({ bedX: bedX.value, bedY: bedY.value, zonesX: zonesX.value, zonesY: zonesY.value, offsets: offsets.value, frame: frame.value }),
   );
   if (!r) return;
   layout.value = r.layout;
@@ -297,6 +299,10 @@ const inputCls =
                 Offsets (mm, + raises the nozzle)
                 <input v-model="offsetsText" :class="inputCls" class="font-mono" />
               </label>
+              <label class="flex items-center gap-2 text-[11px] text-muted-foreground">
+                <input v-model="frame" type="checkbox" class="h-3.5 w-3.5 accent-primary" data-testid="ladder-frame" />
+                Binding frame (2 layers, peels in one piece)
+              </label>
               <Button class="w-full gap-1.5" size="sm" :disabled="!offsetsValid || !!busy || apiOk === false" data-testid="ladder-generate" @click="generate">
                 <Loader2 v-if="busy === 'generate'" class="h-4 w-4 animate-spin" />
                 <Download v-else class="h-4 w-4" />
@@ -304,7 +310,7 @@ const inputCls =
               </Button>
               <div class="flex items-center gap-2 text-[11px] text-muted-foreground">
                 <span v-if="layout" class="min-w-0 truncate">
-                  Layout: {{ layout.params.zonesX }}×{{ layout.params.zonesY }} zones, {{ layout.patches.length }} patches
+                  Layout: {{ layout.params.zonesX }}×{{ layout.params.zonesY }} zones, {{ layout.patches.length }} patches{{ layout.frame ? ", frame" : "" }}
                 </span>
                 <span v-else>No layout yet.</span>
                 <button class="underline shrink-0 ml-auto" @click="layoutInput?.click()">Load .layout.json</button>

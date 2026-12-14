@@ -192,6 +192,23 @@ describe("analyze_ladder on a synthetic backlit photo", () => {
     expect(out.points[3][7]).toBeCloseTo(mesh.points[3][7] + r.deltas[3][7], 6);
   });
 
+  it("the default layout has the binding frame (rendered in the photo, masked out of patch scoring)", () => {
+    expect(layout.frame).not.toBeNull();
+    expect(layout.patches.every((p) => p.clear.x1 - p.clear.x0 >= 10)).toBe(true);
+  });
+
+  it("without the frame (v1.1 geometry) the field is recovered too", () => {
+    const plain = generateLayout({ bedX: 245, bedY: 245, frame: false });
+    const r = analyzeLadder({ image: renderLadderPhoto(plain, field), layout: plain, mesh, annotate: false });
+    expect(r.cornersSource).toBe("auto");
+    let maxErr = 0;
+    for (const z of r.zones) {
+      const zr = plain.zones.find((q) => q.zx === z.zx && q.zy === z.zy)!;
+      maxErr = Math.max(maxErr, Math.abs(field(zr.cx, zr.cy) - z.delta));
+    }
+    expect(maxErr).toBeLessThanOrEqual(step / 2);
+  });
+
   it("finds the orientation from the fiducial when the sheet is rotated 90°", () => {
     // Bed front on the image's left side.
     check({

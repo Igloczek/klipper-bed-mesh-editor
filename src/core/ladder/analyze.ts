@@ -200,7 +200,10 @@ export function patchScores(rect: RgbaImage, layout: LadderLayout): PatchScore[]
   const N = S * S;
   const L = luma(rect);
   const mask = new Float32Array(N);
-  const windows = layout.patches.map((s) => rectPx(layout, s.rect, S, 0.15, 0.15));
+  // Only the part of each patch clear of the frame's band and ribs is read
+  // (with a small margin for blur); without a frame, the central 70%.
+  const inset = layout.frame ? 0.08 : 0.15;
+  const windows = layout.patches.map((s) => rectPx(layout, s.clear, S, inset, inset));
   for (const wdw of windows) for (let y = wdw.y0; y < wdw.y1; y++) mask.fill(1, y * S + wdw.x0, y * S + wdw.x1);
   const pxPerMm = (S - 1) / (layout.sheet.x1 - layout.sheet.x0);
   const masked = (r: number) => {
@@ -595,7 +598,7 @@ export function annotateLadder(rect: RgbaImage, layout: LadderLayout, zones: Zon
     }
   const scoreOf = new Map(zones.flatMap((z) => z.patches.map((p) => [p.name, p.score] as const)));
   for (const s of layout.patches) {
-    const p = rectPx(layout, s.rect, S, 0.12, 0.12);
+    const p = rectPx(layout, s.clear, S, layout.frame ? 0.05 : 0.12, layout.frame ? 0.05 : 0.12);
     const sc = scoreOf.get(s.name) ?? 0;
     const col = Math.abs(sc) < LADDER_DEADBAND ? GOOD : sc > 0 ? HIGH : CLOSE;
     const a = Math.min(0.5, 0.15 + 0.25 * Math.min(1, Math.abs(sc)));
@@ -684,8 +687,8 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
       const p = layout.patches[i];
       return {
         offset: p.offset,
-        dx: (p.rect.x0 + p.rect.x1) / 2 - zone.cx,
-        dy: (p.rect.y0 + p.rect.y1) / 2 - zone.cy,
+        dx: (p.cell.x0 + p.cell.x1) / 2 - zone.cx,
+        dy: (p.cell.y0 + p.cell.y1) / 2 - zone.cy,
         score: scores[i].score,
       };
     });
@@ -799,7 +802,7 @@ export function ladderMmPerUnit(layout: LadderLayout, zones: ZoneResult[]): numb
     const zone = layout.zones.find((q) => q.zx === z.zx && q.zy === z.zy)!;
     for (const s of z.patches) {
       const p = layout.patches.find((q) => q.name === s.name)!;
-      const local = z.delta + z.gx * ((p.rect.x0 + p.rect.x1) / 2 - zone.cx) + z.gy * ((p.rect.y0 + p.rect.y1) / 2 - zone.cy);
+      const local = z.delta + z.gx * ((p.cell.x0 + p.cell.x1) / 2 - zone.cx) + z.gy * ((p.cell.y0 + p.cell.y1) / 2 - zone.cy);
       const err = s.offset - local; // > 0: nozzle too high
       if (Math.abs(s.score) < 0.3 || Math.abs(err) < 0.01 || Math.sign(err) !== Math.sign(s.score)) continue;
       num += err * s.score;
