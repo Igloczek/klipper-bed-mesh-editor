@@ -221,6 +221,12 @@ describe("web API ladder endpoints", () => {
     const gb = await g.json();
     expect(gb.layout).toEqual(smallLayout);
     expect(atob(gb.threemf.slice(0, 4)).slice(0, 2)).toBe("PK");
+    // frame must be a boolean (or "true"/"false"); anything else is refused, not read as false.
+    const badFrame = await post("/api/ladder/generate", JSON.stringify({ bedX: 80, bedY: 80, zonesX: 2, zonesY: 2, offsets: [-0.04, 0, 0.04], frame: "yes" }), {
+      "content-type": "application/json",
+    });
+    expect(badFrame.status).toBe(400);
+    expect((await badFrame.json()).error).toMatch(/frame must be true or false/);
 
     const pf = new FormData();
     pf.append("gcode", new Blob([fixtureText("ladder-small-noframe-orca-labels.gcode")]), "x.gcode");

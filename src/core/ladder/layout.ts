@@ -152,6 +152,10 @@ export const LADDER_MAX_OFFSET = 0.2;
 export const LADDER_MIN_CLEARANCE = 0.08;
 /** Smallest patch side the analyser can read reliably, mm. */
 export const MIN_PATCH = 6;
+/** With the frame: minimum clear interior of a patch (patch − rib), mm. */
+export const MIN_FRAME_CLEAR = 7;
+/** With the frame: the frame's layer 2 (nozzle at 2 × layerHeight) must stay this far above the highest patch, mm. */
+export const FRAME_LAYER2_CLEARANCE = 0.1;
 
 const r3 = (v: number) => Math.round(v * 1000) / 1000;
 
@@ -238,6 +242,11 @@ export function validateParams(p: LadderParams): LadderParams {
   for (let i = 1; i < offsets.length; i++) {
     if (offsets[i] === offsets[i - 1]) throw new Error(`Duplicate offset ${offsets[i]}`);
   }
+  if (p.frame && offsets[offsets.length - 1] > p.layerHeight - FRAME_LAYER2_CLEARANCE + 1e-9) {
+    throw new Error(
+      `With the frame, the highest offset (${offsets[offsets.length - 1]}) must be at most layerHeight - ${FRAME_LAYER2_CLEARANCE} = ${r3(p.layerHeight - FRAME_LAYER2_CLEARANCE)} mm, so the frame's second layer clears every patch; use smaller offsets, a larger layer height or frame: false`,
+    );
+  }
   return { ...p, offsets };
 }
 
@@ -258,8 +267,8 @@ export function generateLayout(input: Partial<LadderParams> & Pick<LadderParams,
     throw new Error(`${zonesX}×${zonesY} zones of ${n}×${n} patches of ${patch} mm do not fit the bed with ${gap} mm gaps (max patch ${Math.min(fitX, fitY).toFixed(2)} mm)`);
   }
   if (patch < MIN_PATCH) throw new Error(`Patches would be ${patch.toFixed(2)} mm; use fewer zones/offsets (min ${MIN_PATCH} mm)`);
-  if (params.frame && patch - params.rib < MIN_PATCH * 0.75) {
-    throw new Error(`Patches of ${patch} mm leave only ${r3(patch - params.rib)} mm clear of ${params.rib} mm ribs; use fewer zones/offsets or narrower ribs`);
+  if (params.frame && patch - params.rib < MIN_FRAME_CLEAR - 1e-9) {
+    throw new Error(`Patches of ${patch} mm leave only ${r3(patch - params.rib)} mm clear of ${params.rib} mm ribs (min ${MIN_FRAME_CLEAR} mm); use fewer zones/offsets or narrower ribs`);
   }
   const zoneSize = patch * n;
   // One block of zones, `gap` apart (0 by default: the ladder is one solid

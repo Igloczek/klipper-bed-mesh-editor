@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { LADDER_TAG, LineClassifier, prepareLadderGcode, verifyLadderOffsets } from "@/core/ladder/gcode";
+import { checkSimulation, LADDER_TAG, LineClassifier, prepareLadderGcode, verifyLadderOffsets } from "@/core/ladder/gcode";
 import { generateLayout, validateLayout, type LadderLayout } from "@/core/ladder/layout";
 import { fixtureText } from "./helpers/fixtures";
 
@@ -104,6 +104,7 @@ function assertSafe(gcode: string, l: LadderLayout) {
   let wipeOk = false;
   let patchSeen = false;
   let lowered = 0;
+  let ended = false;
   let patchTop = -Infinity;
   let otherTop = -Infinity;
   const margin = Math.max(lift, 100);
@@ -118,6 +119,8 @@ function assertSafe(gcode: string, l: LadderLayout) {
         lowered++;
       }
       cur += d;
+      // After the final reset (no MOVE) the nozzle physically stays at the lift until an absolute Z move.
+      if (/final reset/.test(line)) ended = true;
       continue;
     }
     const s = /^; printing object (\S+) id|^EXCLUDE_OBJECT_START NAME=(\S+?)_id_/.exec(line);
@@ -129,7 +132,13 @@ function assertSafe(gcode: string, l: LadderLayout) {
       if (inWipe) wipeOk = false;
       inWipe = false;
     }
+    const zStart = cls.z;
     const k = cls.classify(line);
+    // Lowest point of the move: a move with X/Y climbs at a slant from where it starts.
+    const sideways = /^\s*G0*[0-3](?![0-9])/i.test(line) && /[XY]\s*[-+.\d]/i.test(line.split(";")[0].replace(/^\s*G0*[0-3]/i, ""));
+    const zLow = cls.z === null ? null : sideways ? (zStart === null ? null : Math.min(zStart, cls.z)) : cls.z;
+    const h = zLow === null ? -Infinity : Math.round(zLow * 1000) + cur;
+    const clear = h >= patchTop + margin && h >= otherTop;
     if (k === "extrude") {
       const want = inside ? inside.v : 0;
       if (cur !== want) throw new Error(`extrusion at ${cur} µm instead of ${want}: ${line}`);
@@ -148,10 +157,12 @@ function assertSafe(gcode: string, l: LadderLayout) {
       wipeOk = false;
       movedAway = true;
       const samePatch = inside !== null && inside.occ === lastOcc;
-      const h = cls.z === null ? -Infinity : Math.round(cls.z * 1000) + cur;
-      const clear = h >= patchTop + margin && h >= otherTop;
       if (patchSeen && !samePatch && cur !== lift && !clear) throw new Error(`travel at ${cur} µm instead of the lift ${lift}: ${line}`);
-    } else if (k === "other") wipeOk = false;
+    } else if (k === "other") {
+      wipeOk = false;
+      // Commands after a patch: at the lift, or where the nozzle clears everything at a non-negative offset.
+      if (patchSeen && !ended && cur !== lift && !(cur >= 0 && clear)) throw new Error(`command at ${cur} µm instead of the lift ${lift}: ${line}`);
+    }
   }
   if (cur !== 0) throw new Error(`ends at ${cur} µm`);
   return { lowered };
@@ -491,6 +502,50 @@ describe("prepare_ladder_gcode failures (nothing is produced)", () => {
   it("object without extrusion", () => {
     const g = fakeGcode(layout, "comment").replace(/^G1 X\S+ Y\S+ E\.[24]$/gm, "G1 X1 Y1");
     expect(() => prepareLadderGcode(g, layout)).toThrow(/no extrusion/);
+  });
+});
+
+describe("prepare_ladder_gcode: z-hop, slope lift and macros (council review v1.2)", () => {
+  // Between objects: what Orca emits with z-hop (vertical or slope) and a timelapse macro.
+  const hop = (g: string) => g.replace(/^(G1 X\S+ Y\S+ F30000)$/gm, "G1 Z.6\nTIMELAPSE_TAKE_FRAME\n$1\nG1 Z.2");
+  const slope = (g: string) => g.replace(/^G1 (X\S+ Y\S+) F30000$/gm, "G1 $1 Z.6 F30000\nG1 Z.2");
+  for (const [name, edit] of [["vertical z-hop + macro", hop], ["slope lift (X/Y and Z in one move)", slope]] as const) {
+    for (const l of [layout, framed]) {
+      it(`${name}${l.frame ? " (frame)" : ""}: prepares, passes the checks, and never skips the lift on a slanted climb`, () => {
+        const src = edit(fakeGcode(l, "exclude"));
+        const r = prepareLadderGcode(src, l);
+        expect(stripTagged(r.gcode)).toBe(src);
+        expect(verifyLadderOffsets(r.gcode)).toBe(0);
+        assertSafe(r.gcode, l);
+        const lift = Math.max(...l.patches.map((p) => Math.round(p.offset * 1000)));
+        let patchSeen = false;
+        let layer2 = false;
+        let slanted = 0;
+        for (const { line, offsetUm } of simulate(r.gcode)) {
+          if (line === ";Z:0.4") layer2 = true;
+          if (/^G1 X\S+ Y\S+ E\.[24]$/.test(line)) patchSeen = true;
+          if (patchSeen && !layer2 && /^G1 X\S+ Y\S+ Z\.6 F30000$/.test(line)) slanted++;
+          // A slanted climb from layer 1 starts at the printed height: it must run at the lift
+          // (on layer 2 it starts at 0.4, already clear of every patch).
+          if (patchSeen && !layer2 && /^G1 X\S+ Y\S+ Z\.6 F30000$/.test(line)) expect(offsetUm).toBe(lift);
+          // A macro after a patch never runs below the base.
+          if (patchSeen && line === "TIMELAPSE_TAKE_FRAME") expect(offsetUm).toBeGreaterThanOrEqual(0);
+        }
+        if (edit === slope) expect(slanted).toBeGreaterThan(3);
+      });
+    }
+  }
+  it("the checker rejects a slanted climb from a patch without the lift (a hand-edited output)", () => {
+    const src = slope(fakeGcode(layout, "comment"));
+    const r = prepareLadderGcode(src, layout);
+    // Drop the travel lift right before a slanted travel: the move would drag across the neighbours.
+    const lines = r.gcode.split("\n");
+    const i = lines.findIndex((x, k) => /travel lift/.test(x) && k > 0 && lines.slice(k + 1, k + 6).some((y) => / Z\.6 F30000$/.test(y)));
+    expect(i).toBeGreaterThan(0);
+    // Keep the sum at 0 by moving the adjustment after the climb.
+    const j = lines.findIndex((y, k) => k > i && / Z\.6 F30000$/.test(y));
+    const moved = [...lines.slice(0, i), ...lines.slice(i + 1, j + 1), lines[i], ...lines.slice(j + 1)];
+    expect(() => checkSimulation(moved.join("\n"), layout, "comment", Math.max(...layout.patches.map((p) => Math.round(p.offset * 1000))))).toThrow(/travel between patches/);
   });
 });
 

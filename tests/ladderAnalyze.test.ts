@@ -59,9 +59,16 @@ describe("ladder sign convention", () => {
     const deep = widerOffsets(OFFSETS, true, false, 0.2);
     expect(Math.min(...deep)).toBeGreaterThanOrEqual(-0.12 - 1e-9);
     expect(new Set(deep).size).toBe(5);
-    expect(() => generateLayout({ bedX: 245, bedY: 245, offsets: deep })).not.toThrow();
+    expect(() => generateLayout({ bedX: 245, bedY: 245, offsets: deep, frame: false })).not.toThrow();
     const both = widerOffsets(OFFSETS, true, true, 0.2);
-    expect(() => generateLayout({ bedX: 245, bedY: 245, offsets: both })).not.toThrow();
+    expect(() => generateLayout({ bedX: 245, bedY: 245, offsets: both, frame: false })).not.toThrow();
+    // With the binding frame the highest offset stays <= layer height - 0.1, so the suggestion is printable.
+    for (const [lo, hi] of [[true, false], [false, true], [true, true]] as const) {
+      const f = widerOffsets(OFFSETS, lo, hi, 0.2, true);
+      expect(Math.max(...f)).toBeLessThanOrEqual(0.1 + 1e-9);
+      expect(new Set(f).size).toBe(5);
+      expect(() => generateLayout({ bedX: 245, bedY: 245, offsets: f })).not.toThrow();
+    }
   });
 });
 
@@ -195,6 +202,26 @@ describe("analyze_ladder on a synthetic backlit photo", () => {
   it("the default layout has the binding frame (rendered in the photo, masked out of patch scoring)", () => {
     expect(layout.frame).not.toBeNull();
     expect(layout.patches.every((p) => p.clear.x1 - p.clear.x0 >= 10)).toBe(true);
+  });
+
+  it("tolerates about 2 mm of corner misregistration with the frame (the ribs stay out of the scoring windows)", () => {
+    const img = renderLadderPhoto(layout, field);
+    // The synthetic sheet spans about 1250 px for 252 mm: 10 px ≈ 2 mm. Shift three corners.
+    const pxPerMm = 1250 / (layout.sheet.x1 - layout.sheet.x0);
+    const d = 2 * pxPerMm;
+    for (const corners of [
+      { frontLeft: { x: 260 + d, y: 1400 }, frontRight: { x: 1560, y: 1380 }, backRight: { x: 1500, y: 110 + d }, backLeft: { x: 300 + d, y: 90 + d } },
+      { frontLeft: { x: 260 - d, y: 1400 - d }, frontRight: { x: 1560 - d, y: 1380 }, backRight: { x: 1500, y: 110 }, backLeft: { x: 300, y: 90 - d } },
+    ]) {
+      const r = analyzeLadder({ image: img, layout, mesh, corners, annotate: false });
+      expect(r.cornersSource).toBe("manual");
+      let maxErr = 0;
+      for (const z of r.zones) {
+        const zr = layout.zones.find((q) => q.zx === z.zx && q.zy === z.zy)!;
+        maxErr = Math.max(maxErr, Math.abs(field(zr.cx, zr.cy) - z.delta));
+      }
+      expect(maxErr).toBeLessThanOrEqual(step / 2);
+    }
   });
 
   it("without the frame (v1.1 geometry) the field is recovered too", () => {

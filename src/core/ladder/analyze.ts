@@ -24,7 +24,7 @@ import { roundTo } from "../deltas";
 import type { SheetCorners } from "../geometry";
 import { boxBlur, createImage, luma, type RgbaImage } from "../image";
 import { rectify } from "../rectify";
-import { LADDER_MIN_CLEARANCE, type LadderLayout, type LadderZone, type Rect } from "./layout";
+import { FRAME_LAYER2_CLEARANCE, LADDER_MIN_CLEARANCE, type LadderLayout, type LadderZone, type Rect } from "./layout";
 
 export const LADDER_ANALYSIS_SIZE = 1280;
 export const LADDER_ANNOTATED_SIZE = 768;
@@ -97,6 +97,16 @@ export interface LadderAnalysis {
 function bedToUW(layout: LadderLayout, x: number, y: number) {
   const s = layout.sheet;
   return { u: (x - s.x0) / (s.x1 - s.x0), w: 1 - (y - s.y0) / (s.y1 - s.y0) };
+}
+
+/** Distance (mm) kept between a scoring window and the frame's ribs. */
+export const FRAME_WINDOW_MARGIN = 2;
+
+/** Scoring window of a patch's clear area with the frame: inset by FRAME_WINDOW_MARGIN mm, at most 30% of each side. */
+function frameWindow(layout: LadderLayout, r: Rect, S: number) {
+  const w = r.x1 - r.x0;
+  const h = r.y1 - r.y0;
+  return rectPx(layout, r, S, Math.min(FRAME_WINDOW_MARGIN, 0.3 * w) / w, Math.min(FRAME_WINDOW_MARGIN, 0.3 * h) / h);
 }
 
 /** Rectified-pixel window of a bed rect, inset by fractions of its own size. */
@@ -200,10 +210,11 @@ export function patchScores(rect: RgbaImage, layout: LadderLayout): PatchScore[]
   const N = S * S;
   const L = luma(rect);
   const mask = new Float32Array(N);
-  // Only the part of each patch clear of the frame's band and ribs is read
-  // (with a small margin for blur); without a frame, the central 70%.
-  const inset = layout.frame ? 0.08 : 0.15;
-  const windows = layout.patches.map((s) => rectPx(layout, s.clear, S, inset, inset));
+  // Only the part of each patch clear of the frame's band and ribs is read,
+  // FRAME_WINDOW_MARGIN mm (at most 30% of each side) away from the ribs so a
+  // 1-2 mm misregistration of the corners does not reach the darker two-layer
+  // lattice; without a frame, the central 70%.
+  const windows = layout.patches.map((s) => (layout.frame ? frameWindow(layout, s.clear, S) : rectPx(layout, s.clear, S, 0.15, 0.15)));
   for (const wdw of windows) for (let y = wdw.y0; y < wdw.y1; y++) mask.fill(1, y * S + wdw.x0, y * S + wdw.x1);
   const pxPerMm = (S - 1) / (layout.sheet.x1 - layout.sheet.x0);
   const masked = (r: number) => {
@@ -728,7 +739,10 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
     suggestion =
       `${out.length} zone(s) out of range and ${edges.length} at the ladder's end (${lower} need lowering toward/beyond ${offsets[0]}, ` +
       `${raise} raising toward/beyond ${offsets[offsets.length - 1]}). Apply this correction (it moves those zones by at most the ladder's limit), ` +
-      `then print a wider ladder, e.g. offsets ${JSON.stringify(widerOffsets(offsets, lower > 0, raise > 0, layout.params.layerHeight))}` +
+      `then print a wider ladder, e.g. offsets ${JSON.stringify(widerOffsets(offsets, lower > 0, raise > 0, layout.params.layerHeight, !!layout.frame))}` +
+      (raise > 0 && layout.frame
+        ? ` (with the binding frame the highest offset is limited to layer height - ${FRAME_LAYER2_CLEARANCE} = ${round3(layout.params.layerHeight - FRAME_LAYER2_CLEARANCE)} mm; to test higher, generate with frame: false or a thicker layer)`
+        : "") +
       (lower > 0 && offsets[0] <= round3(LADDER_MIN_CLEARANCE - layout.params.layerHeight)
         ? ` (this ladder already starts at the bed-clearance floor, so it cannot go lower: to test lower, slice with a thicker first layer so that layer height + lowest offset >= ${LADDER_MIN_CLEARANCE} mm).`
         : lower > 0 ? ` (offsets below ${round3(LADDER_MIN_CLEARANCE - layout.params.layerHeight)} need a thicker first layer: layer height + lowest offset >= ${LADDER_MIN_CLEARANCE} mm).` : ".");
@@ -772,12 +786,13 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
  * offset is at least LADDER_MIN_CLEARANCE − layerHeight (the spacing shrinks
  * if it must, to fit).
  */
-export function widerOffsets(offsets: number[], needLower: boolean, needRaise: boolean, layerHeight = 0.2): number[] {
+export function widerOffsets(offsets: number[], needLower: boolean, needRaise: boolean, layerHeight = 0.2, frame = false): number[] {
   const n = offsets.length;
   const lo = offsets[0];
   const hi = offsets[n - 1];
   const floor = Math.max(-LADDER_MAX_DELTA_CAP, round3(LADDER_MIN_CLEARANCE - layerHeight));
-  const ceil = LADDER_MAX_DELTA_CAP;
+  // With the frame its second layer (at 2 × layerHeight) must clear the highest patch.
+  const ceil = frame ? Math.min(LADDER_MAX_DELTA_CAP, round3(layerHeight - FRAME_LAYER2_CLEARANCE)) : LADDER_MAX_DELTA_CAP;
   const step = Math.min(((hi - lo) / (n - 1)) * 2, Math.floor(((ceil - floor) / (n - 1)) * 1000) / 1000);
   const half = (step * (n - 1)) / 2;
   const center = needLower && !needRaise ? lo : needRaise && !needLower ? hi : (lo + hi) / 2;

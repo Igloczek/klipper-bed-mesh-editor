@@ -157,6 +157,16 @@ describe("ladder layout with the binding frame (default)", () => {
   const l = generateLayout({ bedX: 245, bedY: 245 });
   const f = l.frame!;
   const { strip, rib, band } = l.params;
+  it("refuses offsets the frame's second layer would not clear, and patches too small for the ribs", () => {
+    // Layer 2 at 2 × 0.2 = 0.4 must stay 0.1 above the highest patch top (0.2 + offset).
+    expect(() => generateLayout({ bedX: 245, bedY: 245, offsets: [-0.1, 0, 0.12] })).toThrow(/highest offset/);
+    expect(() => generateLayout({ bedX: 245, bedY: 245, offsets: [-0.1, 0, 0.1] })).not.toThrow();
+    expect(() => generateLayout({ bedX: 245, bedY: 245, offsets: [-0.1, 0, 0.12], frame: false })).not.toThrow();
+    expect(() => generateLayout({ bedX: 245, bedY: 245, layerHeight: 0.12, offsets: [-0.04, 0, 0.04] })).toThrow(/highest offset/);
+    // Clear interior (patch − rib) at least 7 mm.
+    expect(() => generateLayout({ bedX: 245, bedY: 245, patchSize: 8.5 })).toThrow(/clear of/);
+    expect(() => generateLayout({ bedX: 245, bedY: 245, patchSize: 8.8 })).not.toThrow();
+  });
   it("is on by default: band around the block, patches sized to leave room for it", () => {
     expect(l.params.frame).toBe(true);
     expect(f.name).toBe("L_frame");

@@ -299,7 +299,11 @@ export function prepareLadderGcode(gcode: string, layout: LadderLayout): Prepare
   let maxPatchZ = -Infinity;
   /** Highest Z of any extrusion (the frame's second layer is above the patches). */
   let maxZ = -Infinity;
-  /** Nominal Z after each line (NaN: unknown). */
+  /**
+   * Lowest nominal Z a line's move passes through (NaN: unknown): the Z after
+   * it, or for a move that also changes X/Y (slope/spiral lift, layer-change
+   * travel) the lower of its start and end, since it climbs at a slant.
+   */
   const zNom = new Float64Array(lines.length).fill(NaN);
   /**
    * Highest physical top printed before each line, µm (-Infinity: nothing
@@ -312,8 +316,9 @@ export function prepareLadderGcode(gcode: string, layout: LadderLayout): Prepare
   for (let i = 0; i < lines.length; i++) {
     patchTopBefore[i] = patchTop;
     otherTopBefore[i] = otherTop;
+    const zStart = cls.z;
     kinds.push(cls.classify(lines[i]));
-    if (cls.z !== null) zNom[i] = cls.z;
+    if (cls.z !== null) zNom[i] = movesXY(lines[i]) ? (zStart === null ? NaN : Math.min(zStart, cls.z)) : cls.z;
     if (kinds[i] === "extrude" && cls.z !== null) {
       if (segOf[i] >= 0) patchTop = Math.max(patchTop, um(cls.z) + um(byName.get(normalizeLabel(segments[segOf[i]].name))!.offset));
       else otherTop = Math.max(otherTop, um(cls.z));
@@ -504,7 +509,8 @@ export function prepareLadderGcode(gcode: string, layout: LadderLayout): Prepare
         cur = 0;
       }
     } else if (c.value === OTHER) {
-      if (patchSeen && !clearsAll(c.i, cur)) adjust(c.i, lift, "lift before non-ladder command");
+      // Never run a command below the base (cur < 0), even where it would clear.
+      if (patchSeen && !(cur >= 0 && clearsAll(c.i, cur))) adjust(c.i, lift, "lift before non-ladder command");
     } else if (c.note) adjust(at, c.value, c.note, true);
     else adjust(at, c.value, c.seg >= 0 ? `${segments[c.seg].name} offset ${fmtUm(c.value)}` : "base height for non-ladder printing");
     if (c.seg >= 0) patchSeen = true;
@@ -565,6 +571,12 @@ function clearMarginUm(liftUm: number) {
   return Math.max(liftUm, 100);
 }
 
+/** A G0-G3 move with an X or Y word: it travels sideways (a Z change on it is a slant, not a vertical hop). */
+function movesXY(line: string) {
+  const code = line.split(";", 1)[0];
+  return /^\s*G0*[0-3](?![0-9])/i.test(code) && /[XY]\s*[-+.\d]/i.test(code.replace(/^\s*G0*[0-3]/i, ""));
+}
+
 export function checkSimulation(gcode: string, layout: LadderLayout, format: LabelFormat, liftUm: number) {
   const byName = new Map(layout.patches.map((s) => [s.name.toUpperCase(), um(s.offset)]));
   const frameKey = layout.frame ? FRAME_NAME.toUpperCase() : null;
@@ -585,7 +597,9 @@ export function checkSimulation(gcode: string, layout: LadderLayout, format: Lab
   /** Highest physical top printed so far, µm: patches (Z + offset) and everything else (Z). */
   let patchTopUm = -Infinity;
   let otherTopUm = -Infinity;
-  const clears = () => cls.z !== null && um(cls.z) + cur >= patchTopUm + clearMarginUm(liftUm) && um(cls.z) + cur >= otherTopUm;
+  /** Lowest nominal Z of the current line's move (see `zNom` in the planner). */
+  let zLow: number | null = null;
+  const clears = () => zLow !== null && um(zLow) + cur >= patchTopUm + clearMarginUm(liftUm) && um(zLow) + cur >= otherTopUm;
   let n = 0;
   const fail = (msg: string, l: string) => {
     throw new Error(`Internal check failed: ${msg}: ${l}`);
@@ -622,7 +636,9 @@ export function checkSimulation(gcode: string, layout: LadderLayout, format: Lab
       if (inWipe) wipeOpen = false; // only the first wipe block after an extrusion
       inWipe = false;
     }
+    const zStart = cls.z;
     const kind = cls.classify(l);
+    zLow = cls.z === null ? null : movesXY(l) ? (zStart === null ? null : Math.min(zStart, cls.z)) : cls.z;
     if (ended) {
       // Offset back to 0 without a move: only an absolute Z move applies it,
       // and none may go below the ladder's top at the lift.
