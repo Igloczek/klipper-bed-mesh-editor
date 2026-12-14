@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Textarea } from "@/components/ui/textarea";
 import { Check, Copy, Download, FileCode, Layers, Loader2, ScanSearch, Upload, X } from "lucide-vue-next";
-import { defaultZones } from "@/core/ladder/layout";
+import { DEFAULT_LADDER, defaultZones } from "@/core/ladder/layout";
 import { extractMeshBlock, parseMesh } from "@/utils/meshParser";
 import {
   ladderAnalyze,
@@ -62,7 +62,7 @@ watch(
   },
   { flush: "sync" },
 );
-const offsetsText = ref("-0.06, -0.02, 0.02, 0.06");
+const offsetsText = ref(DEFAULT_LADDER.offsets.join(", "));
 function storedLayout(): LadderLayoutJson | null {
   try {
     const v = JSON.parse(readStore(LAYOUT_KEY) ?? "null");

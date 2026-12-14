@@ -256,12 +256,14 @@ export const LADDER_FRAME_SETTINGS: Record<string, string> = {
 /**
  * The frame's settings for a layout: walls rib/2 wide (two lines fill a rib
  * exactly: an odd centre line costs a separate pass per seam) when that is a
- * sensible line width (0.42-0.8 mm); otherwise the profile's widths.
+ * sensible line width for a 0.4 mm nozzle (0.42-0.65 mm, up to ~160%);
+ * otherwise the profile's widths. The 1.2 mm default rib and 0.4 mm strip
+ * assume a 0.4 mm nozzle; for another nozzle pass rib/strip to match.
  */
 export function frameSettings(layout: LadderLayout): Record<string, string> {
   const out = { ...LADDER_FRAME_SETTINGS };
   const w = Math.round((layout.params.rib / 2) * 1000) / 1000;
-  if (w >= 0.42 && w <= 0.8) {
+  if (w >= 0.42 && w <= 0.65) {
     out.outer_wall_line_width = String(w);
     out.inner_wall_line_width = String(w);
   }
