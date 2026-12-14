@@ -115,7 +115,7 @@ Practicality of the default (144 patches + the frame), checked with OrcaSlicer o
 - **G-code:** about 0.9 MB.
 - **Offset lines:** `prepare_ladder_gcode` takes about 0.1 s and adds 573 `SET_GCODE_OFFSET` lines (one apply line per patch, travel lifts and base-height resets on layer 1, and 2 lines at the end); on layer 2 only the lift into its first travel and the base height before its first extrusion.
 
-Each of those lines is a small Z move, so the result depends on your Z axis repeating 0.04 mm steps. Choose the offsets to match: a wider ladder (e.g. `[-0.119, -0.046, 0.027, 0.1]` with the frame at 0.2 mm layers, or `[-0.16, -0.08, 0, 0.08, 0.16]` with `frame: false`) needs coarser steps, and analysis suggests one when a zone is out of range.
+Each of those lines is a small Z move, so the result depends on your Z axis repeating 0.04 mm steps. Choose the offsets to match: a wider ladder (e.g. `[-0.119, -0.046, 0.027, 0.1]` with the frame at 0.2 mm layers, or `[-0.12, -0.06, 0, 0.06, 0.12]` with `frame: false`) needs coarser steps, and analysis suggests one when a zone is out of range.
 
 **Photo:** peel the sheet and photograph it **backlit** (Backlight mode), front edge at the bottom if possible. Rotation and mirroring are found from the fiducial, a missing back corner of one patch in the front-left zone.
 
