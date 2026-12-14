@@ -24,7 +24,7 @@ import { roundTo } from "../deltas";
 import type { SheetCorners } from "../geometry";
 import { boxBlur, createImage, luma, type RgbaImage } from "../image";
 import { rectify } from "../rectify";
-import type { LadderLayout, LadderZone, Rect } from "./layout";
+import { LADDER_MIN_CLEARANCE, type LadderLayout, type LadderZone, type Rect } from "./layout";
 
 export const LADDER_ANALYSIS_SIZE = 1280;
 export const LADDER_ANNOTATED_SIZE = 768;
@@ -725,7 +725,8 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
     suggestion =
       `${out.length} zone(s) out of range and ${edges.length} at the ladder's end (${lower} need lowering toward/beyond ${offsets[0]}, ` +
       `${raise} raising toward/beyond ${offsets[offsets.length - 1]}). Apply this correction (it moves those zones by at most the ladder's limit), ` +
-      `then print a wider ladder, e.g. offsets ${JSON.stringify(widerOffsets(offsets, lower > 0, raise > 0))}.`;
+      `then print a wider ladder, e.g. offsets ${JSON.stringify(widerOffsets(offsets, lower > 0, raise > 0, layout.params.layerHeight))}` +
+      (lower > 0 ? ` (offsets below ${round3(LADDER_MIN_CLEARANCE - layout.params.layerHeight)} need a thicker first layer: layer height + lowest offset >= ${LADDER_MIN_CLEARANCE} mm).` : ".");
   }
   const unread = zones.filter((z) => z.status === "uncertain").length;
   if (unread) {
@@ -761,17 +762,25 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
 }
 
 /** Same number of offsets, twice the spacing, centred on the side that ran out; kept within ±0.20. */
-export function widerOffsets(offsets: number[], needLower: boolean, needRaise: boolean): number[] {
+/**
+ * A wider ladder (same count, twice the spacing) shifted toward the side that
+ * ran out, kept within ±LADDER_MAX_DELTA_CAP and above the bed: the lowest
+ * offset is at least LADDER_MIN_CLEARANCE − layerHeight (the spacing shrinks
+ * if it must, to fit).
+ */
+export function widerOffsets(offsets: number[], needLower: boolean, needRaise: boolean, layerHeight = 0.2): number[] {
   const n = offsets.length;
   const lo = offsets[0];
   const hi = offsets[n - 1];
-  const step = ((hi - lo) / (n - 1)) * 2;
-  const center = needLower && !needRaise ? lo : needRaise && !needLower ? hi : (lo + hi) / 2;
+  const floor = Math.max(-LADDER_MAX_DELTA_CAP, round3(LADDER_MIN_CLEARANCE - layerHeight));
+  const ceil = LADDER_MAX_DELTA_CAP;
+  const step = Math.min(((hi - lo) / (n - 1)) * 2, Math.floor(((ceil - floor) / (n - 1)) * 1000) / 1000);
   const half = (step * (n - 1)) / 2;
-  const c = Math.max(-LADDER_MAX_DELTA_CAP + half, Math.min(LADDER_MAX_DELTA_CAP - half, center));
+  const center = needLower && !needRaise ? lo : needRaise && !needLower ? hi : (lo + hi) / 2;
+  const c = Math.max(floor + half, Math.min(ceil - half, center));
   return Array.from({ length: n }, (_, i) => {
     const v = round3(c - half + i * step);
-    return Math.max(-LADDER_MAX_DELTA_CAP, Math.min(LADDER_MAX_DELTA_CAP, v === 0 ? 0 : v));
+    return Math.max(floor, Math.min(ceil, v === 0 ? 0 : v));
   });
 }
 

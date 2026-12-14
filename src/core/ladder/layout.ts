@@ -160,8 +160,10 @@ export function validateParams(p: LadderParams): LadderParams {
   };
   num("bedX", 20, 2000);
   num("bedY", 20, 2000);
-  num("zonesX", 1, 12, true);
-  num("zonesY", 1, 12, true);
+  // At least 2×2 zones: the fiducial then lies inside the sheet and off its
+  // centre column, so no rotation or mirror image maps it onto itself.
+  num("zonesX", 2, 12, true);
+  num("zonesY", 2, 12, true);
   num("patchSize", 0, 200);
   num("layerHeight", 0.05, 0.6);
   num("gap", 0, 3);
@@ -249,6 +251,15 @@ export function generateLayout(input: Partial<LadderParams> & Pick<LadderParams,
     y1: Math.max(...zones.map((z) => z.rect.y1)),
   };
   return { kind: "klipper-bed-mesh-ladder", version: LADDER_LAYOUT_VERSION, params, patch, sheet, zones, patches, fiducial };
+}
+
+/**
+ * Zone counts that suit the bed's shape (~60 mm zones, 2..12 per axis), so a
+ * non-square bed is covered instead of leaving wide margins.
+ */
+export function defaultZones(bedX: number, bedY: number): { zonesX: number; zonesY: number } {
+  const z = (v: number) => Math.max(2, Math.min(12, Math.round(v / 61)));
+  return { zonesX: z(bedX), zonesY: z(bedY) };
 }
 
 /** Check that an untrusted JSON value is a ladder layout we generated (shape + self-consistency). */

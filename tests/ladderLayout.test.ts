@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { generateLayout, latinSquare, offsetCode, parsePatchName, patchName, validateLayout } from "@/core/ladder/layout";
+import { defaultZones, generateLayout, latinSquare, offsetCode, parsePatchName, patchName, validateLayout } from "@/core/ladder/layout";
 import { ladder3mf, unzipStore } from "@/core/ladder/threemf";
 
 describe("ladder naming", () => {
@@ -104,6 +104,13 @@ describe("ladder layout (default: 4×4 zones of 5×5 patches)", () => {
     expect(c.patch).toBe(15);
     expect(c.sheet).toEqual({ x0: 80.5, y0: 64, x1: 219.5, y1: 156 });
     expect(c.zones[1].rect.x0 - c.zones[0].rect.x1).toBeCloseTo(2, 6);
+  });
+  it("fits zone counts to the bed and needs at least 2×2 zones (fiducial off-centre, inside the sheet)", () => {
+    expect(defaultZones(245, 245)).toEqual({ zonesX: 4, zonesY: 4 });
+    expect(defaultZones(300, 200)).toEqual({ zonesX: 5, zonesY: 3 });
+    expect(defaultZones(100, 100)).toEqual({ zonesX: 2, zonesY: 2 });
+    expect(() => generateLayout({ bedX: 245, bedY: 245, zonesX: 1 })).toThrow(/zonesX/);
+    expect(() => generateLayout({ bedX: 245, bedY: 245, zonesY: 1 })).toThrow(/zonesY/);
   });
   it("rejects bad parameters", () => {
     expect(() => generateLayout({ bedX: 245, bedY: 245, offsets: [-0.25, 0, 0.1] })).toThrow(/0.2/);

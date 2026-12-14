@@ -3,7 +3,7 @@ import { LADDER_TAG, LineClassifier, prepareLadderGcode, verifyLadderOffsets } f
 import { generateLayout, validateLayout, type LadderLayout } from "@/core/ladder/layout";
 import { fixtureText } from "./helpers/fixtures";
 
-const layout = generateLayout({ bedX: 80, bedY: 40, zonesX: 2, zonesY: 1, offsets: [-0.04, 0, 0.08] });
+const layout = generateLayout({ bedX: 80, bedY: 80, zonesX: 2, zonesY: 2, offsets: [-0.04, 0, 0.08] });
 
 /** Orca-like G-code: start macro, purge, skirt, then patches with retract/wipe/travel around each; a brim after every 4th patch. */
 function fakeGcode(l: LadderLayout, fmt: "comment" | "exclude", opts: { names?: string[]; eol?: string } = {}) {
@@ -81,7 +81,7 @@ function assertSafe(gcode: string, l: LadderLayout) {
       if (!m) continue;
       const d = Math.round(Number(m[1]) * 1000);
       if (m[2] && d < 0) {
-        if (!movedAway) throw new Error(`lowered in place (nozzle still over what it printed): ${line}`);
+        if (!movedAway && cur + d < lastV) throw new Error(`lowered in place below what was just printed: ${line}`);
         lowered++;
       }
       cur += d;
@@ -106,7 +106,7 @@ function assertSafe(gcode: string, l: LadderLayout) {
       if (inside) patchSeen = true;
     } else if (k === "travel") {
       if (inWipe && wipeOk) {
-        if (cur !== lastV) throw new Error(`wipe at ${cur} µm instead of ${lastV}: ${line}`);
+        if (cur !== lastV && cur !== lift) throw new Error(`wipe at ${cur} µm instead of ${lastV}: ${line}`);
         continue;
       }
       wipeOk = false;
@@ -172,7 +172,8 @@ for (const fmt of ["comment", "exclude"] as const) {
       expect(lines[first - 1]).toMatch(/F30000$/); // the travel to the patch
       expect(lines[first + 1]).toBe("G1 E.8 F1800"); // then unretract
       const lift = lines.findIndex((l) => l.includes(`${LADDER_TAG} travel lift`));
-      expect(lines[lift + 1]).toMatch(/F30000$|^G1 X1\.5 Y1\.5$/); // first travel that is not the patch's own wipe
+      // Before the next object's label (an excluded object skips its whole block), else before the first free travel.
+      expect(lines[lift + 1]).toMatch(/^; printing object |^EXCLUDE_OBJECT_START |F30000$|^G1 X1\.5 Y1\.5$/);
       const reset = lines.findIndex((l) => l.includes(`${LADDER_TAG} base height`));
       expect(lines[reset - 1]).toBe("G1 X30 Y40 F30000"); // travel to the brim at the lift
       expect(lines[reset + 1]).toBe("G1 E.8 F1800");
@@ -256,6 +257,54 @@ describe("prepare_ladder_gcode: safety on slicer variants (council review)", () 
   });
 });
 
+describe("prepare_ladder_gcode: council round 2", () => {
+  const base = fakeGcode(layout, "exclude");
+
+  it("refuses offset/position changes after the first patch (they would break the sum and the bed clearance)", () => {
+    for (const cmd of ["SET_GCODE_OFFSET Z=0", "RESTORE_GCODE_STATE NAME=x", "M290 Z0.1", "G92", "G92 Z5"]) {
+      const g = base.replace(";TYPE:Custom", `;TYPE:Custom\n${cmd}`);
+      expect(() => prepareLadderGcode(g, layout)).toThrow(/changes the G-code offset or position/);
+    }
+    // Before the first patch (start G-code) it is fine.
+    const ok = base.replace("M83", "M83\nSET_GCODE_OFFSET Z_ADJUST=0.01");
+    expect(() => prepareLadderGcode(ok, layout)).not.toThrow();
+  });
+
+  it("lifts before the next object's EXCLUDE_OBJECT_START (an excluded object skips its whole block)", () => {
+    const r = prepareLadderGcode(base, layout);
+    const lines = r.gcode.split("\n");
+    let starts = 0;
+    lines.forEach((l, i) => {
+      if (!l.startsWith("EXCLUDE_OBJECT_START") || i < 0) return;
+      starts++;
+      // From this label to the object's first extrusion, no lift is inserted (it is before the label).
+      for (let k = i + 1; k < lines.length && !/E\.[24]$/.test(lines[k]); k++) expect(lines[k]).not.toMatch(/travel lift/);
+    });
+    expect(starts).toBe(layout.patches.length);
+    // Real Orca exclude fixture too.
+    const real = validateLayout(JSON.parse(fixtureText("ladder-small-layout.json")));
+    const rr = prepareLadderGcode(fixtureText("ladder-small-orca-exclude.gcode"), real).gcode.split("\n");
+    let open = false;
+    for (const l of rr) {
+      if (l.startsWith("EXCLUDE_OBJECT_START")) open = true;
+      if (l.startsWith("EXCLUDE_OBJECT_END")) open = false;
+      if (open) expect(l).not.toMatch(/travel lift/);
+    }
+  });
+
+  it("refuses to lower the nozzle in place when there is no travel between patches", () => {
+    const g = base.replace(/^G1 X\S+ Y\S+ F30000$/gm, "");
+    expect(() => prepareLadderGcode(g, layout)).toThrow(/no travel move|lowered in place/);
+  });
+
+  it("refuses extra copies of a patch", () => {
+    const g = base.replace(/^(EXCLUDE_OBJECT_START NAME=\S+)_copy_0$/m, "$1_copy_1");
+    expect(() => prepareLadderGcode(g, layout)).toThrow(/extra copy/);
+    const c = fakeGcode(layout, "comment").replace(/ copy 0$/m, " copy 1");
+    expect(() => prepareLadderGcode(c, layout)).toThrow(/extra copy/);
+  });
+});
+
 describe("prepare_ladder_gcode failures (nothing is produced)", () => {
   it("no labels", () => {
     const g = fakeGcode(layout, "comment").replace(/^; (stop )?printing object.*$/gm, "");
@@ -270,7 +319,7 @@ describe("prepare_ladder_gcode failures (nothing is produced)", () => {
     expect(() => prepareLadderGcode(g, layout)).toThrow(/not printed.*L_z0_0_r0c0_m04/);
   });
   it("layout from a different ladder", () => {
-    const other = generateLayout({ bedX: 80, bedY: 40, zonesX: 2, zonesY: 1, offsets: [-0.02, 0, 0.02] });
+    const other = generateLayout({ bedX: 80, bedY: 80, zonesX: 2, zonesY: 2, offsets: [-0.02, 0, 0.02] });
     expect(() => prepareLadderGcode(fakeGcode(layout, "comment"), other)).toThrow(/Unknown object/);
   });
   it("offset above 0.20 mm", () => {

@@ -81,7 +81,9 @@ How the offsets get into the print: every patch is a separate named object (`L_z
 - **Other commands** (macros, end G-code): at the lift, so the nozzle is never lowered in place over a fresh patch. Firmware retraction, fan, acceleration and pressure-advance commands are left alone, and relative and absolute extrusion are both tracked.
 - **Bed clearance:** refuses if the lowest patch would print less than 0.08 mm above the bed (first-layer height from the G-code plus the most negative offset).
 
-`Z_ADJUST` is relative, so a base offset from you or a macro is kept. The cumulative adjustment ends at exactly 0; the last reset has no `MOVE=1`, so the head stays where the end G-code parked it. Every original line is kept byte for byte, and an independent line-by-line simulation re-checks every extrusion, travel and command before the file is written.
+`Z_ADJUST` is relative, so a base offset from you or a macro is kept. The cumulative adjustment ends at exactly 0; the last reset has no `MOVE=1`, so the head stays where the end G-code parked it. Every original line is kept byte for byte, and a second line-by-line pass over the output re-checks every extrusion, travel and command before the file is written (it shares the line classifier with the planner; the tests add a third, separate check). The tool refuses extra copies of a patch and any `SET_GCODE_OFFSET`, `RESTORE_GCODE_STATE`, `M290` or `G92` after the first patch. The lift before the next patch goes before that patch's label, so cancelling an object with `EXCLUDE_OBJECT` keeps the nozzle lifted.
+
+Because patches touch, the nozzle overlaps the edge of the neighbouring patch by a fraction of a line width, so the seams between patches are smeared; the analysis reads the patch centres, away from the seams. The adjustment is already back at 0 when the end G-code runs, so a `PRINT_END` macro that sets its own offset works as usual.
 
 **If you cancel a ladder print,** the adjustment in effect stays active in Klipper: run `SET_GCODE_OFFSET Z=<your usual offset>` (normally 0) or `FIRMWARE_RESTART` before the next print. The prepared file starts with a comment saying so.
 

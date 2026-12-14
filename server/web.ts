@@ -80,7 +80,7 @@ export async function handleApi(req: Request, url: URL): Promise<Response> {
     if (url.pathname === "/api/ladder/prepare" && req.method === "POST") {
       // In-memory only: the browser uploads the G-code and downloads the result.
       const form = await req.formData();
-      const layout = await loadLayout(JSON.parse(String(form.get("layout") ?? "null")));
+      const layout = await loadLayout(layoutObject(form.get("layout")));
       const gcode = new TextDecoder().decode(await fileBytes(form, "gcode"));
       const { gcode: out, ...summary } = prepareLadderGcode(gcode, layout);
       return json({ ...summary, gcode: out });
@@ -90,7 +90,7 @@ export async function handleApi(req: Request, url: URL): Promise<Response> {
       const cornersRaw = form.get("corners");
       const res = await runLadderAnalysis({
         image: await fileBytes(form, "image"),
-        layout: JSON.parse(String(form.get("layout") ?? "null")),
+        layout: layoutObject(form.get("layout")),
         meshText: String(form.get("mesh") ?? ""),
         corners: typeof cornersRaw === "string" && cornersRaw ? JSON.parse(cornersRaw) : undefined,
         maxDelta: num(form.get("maxDelta")),
@@ -106,6 +106,18 @@ export async function handleApi(req: Request, url: URL): Promise<Response> {
   } catch (e) {
     return json({ error: e instanceof Error ? e.message : String(e) }, 400);
   }
+}
+
+/** The web API takes a layout only as a JSON object (never a server-side path). */
+function layoutObject(raw: FormDataEntryValue | null): Record<string, unknown> {
+  let v: unknown;
+  try {
+    v = JSON.parse(String(raw ?? "null"));
+  } catch {
+    throw new Error("layout must be the ladder layout JSON object");
+  }
+  if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error("layout must be the ladder layout JSON object");
+  return v as Record<string, unknown>;
 }
 
 /**

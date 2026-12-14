@@ -55,6 +55,13 @@ describe("ladder sign convention", () => {
     const low = widerOffsets(OFFSETS, true, false);
     expect(Math.min(...low)).toBeLessThan(-0.08);
     expect([...low, ...high].every((v) => Math.abs(v) <= 0.2)).toBe(true);
+    // Never below the bed: layer height + lowest offset >= 0.08 (council review).
+    const deep = widerOffsets(OFFSETS, true, false, 0.2);
+    expect(Math.min(...deep)).toBeGreaterThanOrEqual(-0.12 - 1e-9);
+    expect(new Set(deep).size).toBe(5);
+    expect(() => generateLayout({ bedX: 245, bedY: 245, offsets: deep })).not.toThrow();
+    const both = widerOffsets(OFFSETS, true, true, 0.2);
+    expect(() => generateLayout({ bedX: 245, bedY: 245, offsets: both })).not.toThrow();
   });
 });
 

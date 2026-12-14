@@ -56,10 +56,6 @@ export interface Session {
 }
 
 /**
- * Best mm-per-badness-unit known to a session for the uniform-sheet analysis:
- * the most recent of a calibrated iteration or a ladder measurement.
- */
-/**
  * Latest calibrated mm/unit: from a uniform-sheet iteration (as in v1.0), or
  * from a ladder — ladders are analysed backlit, so their value only applies to
  * backlit corrections.

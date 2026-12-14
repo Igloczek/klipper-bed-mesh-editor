@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -108,6 +108,14 @@ describe("MCP ladder tools", () => {
     // Refuses to overwrite its input and writes nothing on failure.
     const same = await call(c, "prepare_ladder_gcode", { gcode_path: input, layout: smallLayoutPath, out_path: input });
     expect(same.isError).toBe(true);
+    // Also through a symlink or a hard link to the input.
+    symlinkSync(input, join(work, "sym.gcode"));
+    linkSync(input, join(work, "hard.gcode"));
+    for (const alias of ["sym.gcode", "hard.gcode"]) {
+      const r2 = await call(c, "prepare_ladder_gcode", { gcode_path: input, layout: smallLayoutPath, out_path: join(work, alias) });
+      expect(r2.isError).toBe(true);
+    }
+    expect(readFileSync(input, "utf8")).toBe(original);
     const plain = join(work, "plain.gcode");
     writeFileSync(plain, "G28\nG1 X10 Y10 E1\n");
     const missing = await call(c, "prepare_ladder_gcode", { gcode_path: plain, layout: smallLayoutPath });
@@ -211,6 +219,14 @@ describe("web API ladder endpoints", () => {
     const pb = await p.json();
     expect(pb.objects.length).toBe(36);
     expectAllOffsets(pb.gcode);
+
+    // The web API never takes a server-side path as the layout (council review).
+    const pathForm = new FormData();
+    pathForm.append("gcode", new Blob(["G28\n"]), "x.gcode");
+    pathForm.append("layout", JSON.stringify("/etc/hosts"));
+    const pr = await post("/api/ladder/prepare", pathForm);
+    expect(pr.status).toBe(400);
+    expect((await pr.json()).error).toMatch(/layout must be the ladder layout JSON object/);
 
     const bad = new FormData();
     bad.append("gcode", new Blob(["G28\n"]), "x.gcode");

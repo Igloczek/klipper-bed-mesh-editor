@@ -275,8 +275,8 @@ const inputCls =
               <div class="grid grid-cols-2 gap-2">
                 <label class="space-y-1 text-[11px] text-muted-foreground">Bed X (mm)<input v-model.number="bedX" type="number" min="20" :class="inputCls" /></label>
                 <label class="space-y-1 text-[11px] text-muted-foreground">Bed Y (mm)<input v-model.number="bedY" type="number" min="20" :class="inputCls" /></label>
-                <label class="space-y-1 text-[11px] text-muted-foreground">Zones X<input v-model.number="zonesX" type="number" min="1" max="20" :class="inputCls" /></label>
-                <label class="space-y-1 text-[11px] text-muted-foreground">Zones Y<input v-model.number="zonesY" type="number" min="1" max="20" :class="inputCls" /></label>
+                <label class="space-y-1 text-[11px] text-muted-foreground">Zones X<input v-model.number="zonesX" type="number" min="2" max="12" :class="inputCls" /></label>
+                <label class="space-y-1 text-[11px] text-muted-foreground">Zones Y<input v-model.number="zonesY" type="number" min="2" max="12" :class="inputCls" /></label>
               </div>
               <label class="block space-y-1 text-[11px] text-muted-foreground">
                 Offsets (mm, + raises the nozzle)

@@ -152,8 +152,8 @@ export function createMcpServer(
       inputSchema: {
         bed_x: z.number().positive().describe("Bed size X in mm (e.g. 245)."),
         bed_y: z.number().positive().describe("Bed size Y in mm."),
-        zones_x: z.number().int().min(1).max(12).optional().describe(`Default ${DEFAULT_LADDER.zonesX}.`),
-        zones_y: z.number().int().min(1).max(12).optional().describe(`Default ${DEFAULT_LADDER.zonesY}.`),
+        zones_x: z.number().int().min(2).max(12).optional().describe("Default: fitted to the bed (~60 mm zones; 4 on a 245 mm bed, 5×3 on 300×200)."),
+        zones_y: z.number().int().min(2).max(12).optional().describe("Default: fitted to the bed, like zones_x."),
         offsets: z.array(z.number()).min(2).max(9).optional().describe(`Z offsets in mm. Default ${JSON.stringify(DEFAULT_LADDER.offsets)}.`),
         layer_height: z.number().positive().optional().describe(`Strip thickness = first layer height, mm. Default ${DEFAULT_LADDER.layerHeight}.`),
         patch_size: z.number().min(0).optional().describe("Patch side, mm. Default 0 = as large as fits (12.05 mm on a 245 mm bed with 4×4 zones of 5×5)."),
@@ -184,6 +184,7 @@ export function createMcpServer(
             `Ladder: ${p.zonesX}×${p.zonesY} zones × ${p.offsets.length}×${p.offsets.length} patches, offsets ${JSON.stringify(p.offsets)} = ${r.layout.patches.length} objects, layer ${p.layerHeight} mm.`,
             `3MF: ${r.threemfPath}`,
             `Layout: ${r.layoutPath}`,
+            `Sheet covers X ${r.layout.sheet.x0}–${r.layout.sheet.x1}, Y ${r.layout.sheet.y0}–${r.layout.sheet.y1} mm of the ${p.bedX}×${p.bedY} bed (mesh points outside it get the nearest zone's plane).`,
             `Patch ${r.layout.patch} mm; zone ${(r.layout.patch * p.offsets.length).toFixed(1)} mm (each zone a ${p.offsets.length}×${p.offsets.length} Latin square: every offset once per row and column). Fiducial (empty): ${JSON.stringify(r.layout.fiducial)}`,
             "Next: slice the 3MF in OrcaSlicer with the current profiles, export G-code, then prepare_ladder_gcode(gcode_path, layout).",
             "",
@@ -206,7 +207,7 @@ export function createMcpServer(
         "Only `SET_GCODE_OFFSET Z_ADJUST=<delta> MOVE=1` lines are inserted (relative, so a base offset set by the user or a macro is preserved), plus a header comment.",
         "Each patch's extrusions run at its offset (set after the travel to it); the slicer's wipe right after a patch stays at that height; once a patch exists, every other travel runs at the lift = max(0, largest offset), so the nozzle never drags through a patch printed higher (also patch -> brim ear -> patch);",
         "other extrusions (brim, skirt, purge) run at 0, set only after the travel to them; unknown commands (macros, end G-code) run at the lift, so a change is never made downwards in place over a fresh patch.",
-        "Firmware retraction, fan, accel and pressure-advance commands are left alone; relative and absolute extrusion are tracked. The cumulative adjustment ends at exactly 0 (the last reset without MOVE), every original line is kept byte for byte, and an independent simulation re-checks every extrusion, travel and command before the file is written.",
+        "Firmware retraction, fan, accel and pressure-advance commands are left alone; relative and absolute extrusion are tracked. The cumulative adjustment ends at exactly 0 (the last reset without MOVE), every original line is kept byte for byte, and a second pass re-reads the output and re-checks every extrusion, travel and command before the file is written. Refused: extra copies of a patch, and SET_GCODE_OFFSET/RESTORE_GCODE_STATE/M290/G92 after the first patch.",
         `Refuses if the lowest patch would print less than ${LADDER_MIN_CLEARANCE} mm above the bed (first-layer Z from the G-code + most negative offset).`,
         "If the print is CANCELLED, the adjustment in effect stays active in Klipper: run SET_GCODE_OFFSET Z=<usual offset> (normally 0) or FIRMWARE_RESTART before the next print.",
         "Object labels: Klipper EXCLUDE_OBJECT_START/END (Orca 'Exclude objects') or Orca's '; printing object …' comments (Orca 'Label objects').",
@@ -270,7 +271,7 @@ export function createMcpServer(
           .optional()
           .describe("Manual sheet corners in image pixels, named by bed position. Skips auto-detection and the fiducial search."),
         max_delta: z.number().positive().max(LADDER_MAX_DELTA_CAP).optional().describe(`Clamp, mm (default ${LADDER_DEFAULT_MAX_DELTA}).`),
-        session: z.string().optional().describe("History session name; also stores the ladder's mm-per-unit calibration for correct_mesh."),
+        session: z.string().optional().describe("History session name; also stores the ladder's mm-per-unit calibration, which correct_mesh uses for later BACKLIT photos in this session."),
       },
     },
     async (a) => {

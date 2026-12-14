@@ -7,14 +7,14 @@
  * G-code itself.
  */
 import { existsSync } from "node:fs";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { parseMeshText, validateCorners } from "@/core/correct";
 import { decodeImage, encodeImagePng } from "@/core/image";
 import { analyzeLadder, type LadderAnalysis } from "@/core/ladder/analyze";
 import { prepareLadderGcode, type PrepareResult } from "@/core/ladder/gcode";
-import { generateLayout, validateLayout, type LadderLayout, type LadderParams } from "@/core/ladder/layout";
+import { defaultZones, generateLayout, validateLayout, type LadderLayout, type LadderParams } from "@/core/ladder/layout";
 import { ladder3mf, unzipStore } from "@/core/ladder/threemf";
 import type { SheetCorners } from "@/core/geometry";
 import type { LadderRecord, Session } from "@/core/history";
@@ -40,7 +40,9 @@ export async function generateLadder(
   params: Partial<LadderParams> & Pick<LadderParams, "bedX" | "bedY">,
   opts: { outDir?: string; write?: boolean } = {},
 ): Promise<GenerateResult> {
-  const layout = generateLayout(params);
+  // Zone counts not given: fit them to the bed's shape (4×4 on a 245 mm bed).
+  const auto = defaultZones(params.bedX, params.bedY);
+  const layout = generateLayout({ ...params, zonesX: params.zonesX ?? auto.zonesX, zonesY: params.zonesY ?? auto.zonesY });
   const threemf = ladder3mf(layout);
   if (!opts.outDir && !opts.write) return { layout, threemf };
   const dir = resolve(opts.outDir ?? join(workDir(), `ladder-${stamp()}`));
@@ -83,10 +85,20 @@ export interface PrepareFileResult extends Omit<PrepareResult, "gcode"> {
 }
 
 /** Read the slicer's G-code, inject the offsets, write a NEW file. On any error nothing is written. */
+/** True when both paths name the same existing file (symlinks, hard links, case-insensitive file systems). */
+async function sameFile(a: string, b: string): Promise<boolean> {
+  try {
+    const [sa, sb] = await Promise.all([stat(a), stat(b)]);
+    return sa.dev === sb.dev && sa.ino === sb.ino;
+  } catch {
+    return false;
+  }
+}
+
 export async function prepareLadderFile(gcodePath: string, layoutInput: unknown, outPath?: string): Promise<PrepareFileResult> {
   const src = resolve(gcodePath);
   const out = resolve(outPath ?? defaultPreparedPath(src));
-  if (out === src) throw new Error("out_path must differ from gcode_path (the slicer's file is never overwritten)");
+  if (out === src || (await sameFile(src, out))) throw new Error("out_path must differ from gcode_path (the slicer's file is never overwritten)");
   const layout = await loadLayout(layoutInput);
   const gcode = await readFile(src, "utf8");
   const r = prepareLadderGcode(gcode, layout);
