@@ -3,7 +3,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultZones, generateLayout, latinSquare, offsetCode, parsePatchName, patchName, validateLayout } from "@/core/ladder/layout";
-import { frameMeshData, ladder3mf, unzipStore } from "@/core/ladder/threemf";
+import { LADDER_FRAME_SETTINGS, LADDER_PATCH_SETTINGS, frameMeshData, frameSettings, ladder3mf, unzipStore } from "@/core/ladder/threemf";
 import type { Rect } from "@/core/ladder/layout";
 
 /** Exact area of a union of axis-aligned rects (coordinate compression). */
@@ -68,7 +68,8 @@ describe("Latin squares", () => {
 });
 
 describe("ladder layout without the frame (v1.1 geometry: 4×4 zones of 5×5 patches)", () => {
-  const l = generateLayout({ bedX: 245, bedY: 245, frame: false });
+  const V11 = { zonesX: 4, zonesY: 4, offsets: [-0.08, -0.04, 0, 0.04, 0.08], frame: false };
+  const l = generateLayout({ bedX: 245, bedY: 245, ...V11 });
   it("covers the bed with touching patches in square zones", () => {
     expect(l.patches.length).toBe(400);
     expect(l.patch).toBe(12.2);
@@ -89,7 +90,7 @@ describe("ladder layout without the frame (v1.1 geometry: 4×4 zones of 5×5 pat
     expect(l.zones[4].rect.y0).toBe(l.zones[0].rect.y1);
   });
   it("non-square bed: one centred block, the spare room goes to the margins (never between zones)", () => {
-    const p = generateLayout({ bedX: 250, bedY: 210, frame: false });
+    const p = generateLayout({ bedX: 250, bedY: 210, ...V11 });
     expect(p.patch).toBe(10.45);
     for (let zx = 1; zx < 4; zx++) expect(p.zones[zx].rect.x0).toBe(p.zones[zx - 1].rect.x1);
     expect(p.sheet.x1 - p.sheet.x0).toBeCloseTo(4 * 5 * 10.45, 6);
@@ -125,8 +126,9 @@ describe("ladder layout without the frame (v1.1 geometry: 4×4 zones of 5×5 pat
     expect(c.zones[1].rect.x0 - c.zones[0].rect.x1).toBeCloseTo(2, 6);
   });
   it("fits zone counts to the bed and needs at least 2×2 zones (fiducial off-centre, inside the sheet)", () => {
-    expect(defaultZones(245, 245)).toEqual({ zonesX: 4, zonesY: 4 });
-    expect(defaultZones(300, 200)).toEqual({ zonesX: 5, zonesY: 3 });
+    // ~80 mm zones (v1.3: fewer, larger patches print much faster).
+    expect(defaultZones(245, 245)).toEqual({ zonesX: 3, zonesY: 3 });
+    expect(defaultZones(300, 200)).toEqual({ zonesX: 4, zonesY: 2 });
     expect(defaultZones(100, 100)).toEqual({ zonesX: 2, zonesY: 2 });
     expect(() => generateLayout({ bedX: 245, bedY: 245, zonesX: 1 })).toThrow(/zonesX/);
     expect(() => generateLayout({ bedX: 245, bedY: 245, zonesY: 1 })).toThrow(/zonesY/);
@@ -135,8 +137,8 @@ describe("ladder layout without the frame (v1.1 geometry: 4×4 zones of 5×5 pat
     expect(() => generateLayout({ bedX: 245, bedY: 245, offsets: [-0.25, 0, 0.1] })).toThrow(/0.2/);
     expect(() => generateLayout({ bedX: 245, bedY: 245, offsets: [0, 0] })).toThrow(/Duplicate/);
     expect(() => generateLayout({ bedX: 245, bedY: 245, offsets: [0.0005, 0.04] })).toThrow(/0.001/);
-    expect(() => generateLayout({ bedX: 100, bedY: 245, zonesX: 4 })).toThrow(/min 6 mm/);
-    expect(() => generateLayout({ bedX: 245, bedY: 245, patchSize: 20 })).toThrow(/do not fit/);
+    expect(() => generateLayout({ bedX: 100, bedY: 245, zonesX: 4, offsets: V11.offsets })).toThrow(/min 6 mm/);
+    expect(() => generateLayout({ bedX: 245, bedY: 245, patchSize: 21 })).toThrow(/do not fit/);
     expect(() => generateLayout({ bedX: 245, bedY: 245, zonesX: 0 })).toThrow(/zonesX/);
   });
   it("validateLayout accepts its own output (any key order) and rejects edits", () => {
@@ -154,7 +156,9 @@ describe("ladder layout without the frame (v1.1 geometry: 4×4 zones of 5×5 pat
 });
 
 describe("ladder layout with the binding frame (default)", () => {
-  const l = generateLayout({ bedX: 245, bedY: 245 });
+  // v1.2 geometry (4×4 zones of 5×5 patches, 0.9 mm strips, 1.8 mm ribs): the frame's invariants hold for any widths.
+  const V12 = { zonesX: 4, zonesY: 4, offsets: [-0.08, -0.04, 0, 0.04, 0.08], strip: 0.9, rib: 1.8 };
+  const l = generateLayout({ bedX: 245, bedY: 245, ...V12 });
   const f = l.frame!;
   const { strip, rib, band } = l.params;
   it("default zone counts always fit, with and without the frame (small beds get fewer zones)", () => {
@@ -164,8 +168,9 @@ describe("ladder layout with the binding frame (default)", () => {
         expect(() => generateLayout({ bedX: x, bedY: y, frame, ...z })).not.toThrow();
       }
     }
-    expect(defaultZones(245, 245)).toEqual({ zonesX: 4, zonesY: 4 });
-    expect(defaultZones(180, 180)).toEqual({ zonesX: 3, zonesY: 3 });
+    expect(defaultZones(245, 245)).toEqual({ zonesX: 3, zonesY: 3 });
+    expect(defaultZones(180, 180)).toEqual({ zonesX: 2, zonesY: 2 });
+    expect(defaultZones(300, 300)).toEqual({ zonesX: 4, zonesY: 4 });
   });
   it("refuses offsets the frame's second layer would not clear, and patches too small for the ribs", () => {
     // Layer 2 at 2 × 0.2 = 0.4 must stay 0.1 above the highest patch top (0.2 + offset).
@@ -174,10 +179,21 @@ describe("ladder layout with the binding frame (default)", () => {
     expect(() => generateLayout({ bedX: 245, bedY: 245, offsets: [-0.1, 0, 0.12], frame: false })).not.toThrow();
     expect(() => generateLayout({ bedX: 245, bedY: 245, layerHeight: 0.12, offsets: [-0.04, 0, 0.04] })).toThrow(/highest offset/);
     // Clear interior (patch − rib) at least 7 mm.
-    expect(() => generateLayout({ bedX: 245, bedY: 245, patchSize: 8.5 })).toThrow(/clear of/);
-    expect(() => generateLayout({ bedX: 245, bedY: 245, patchSize: 8.8 })).not.toThrow();
+    expect(() => generateLayout({ bedX: 245, bedY: 245, ...V12, patchSize: 8.5 })).toThrow(/clear of/);
+    expect(() => generateLayout({ bedX: 245, bedY: 245, ...V12, patchSize: 8.8 })).not.toThrow();
+    expect(() => generateLayout({ bedX: 245, bedY: 245, patchSize: 8.1 })).toThrow(/clear of/);
+    expect(() => generateLayout({ bedX: 245, bedY: 245, patchSize: 8.2 })).not.toThrow();
+  });
+  it("v1.3 defaults: 3×3 zones of 4×4 patches on a 245 mm bed, 0.4 mm strips, 1.2 mm ribs (0.4 mm on each patch edge)", () => {
+    const d = generateLayout({ bedX: 245, bedY: 245 });
+    expect(d.params).toMatchObject({ zonesX: 3, zonesY: 3, offsets: [-0.06, -0.02, 0.02, 0.06], strip: 0.4, rib: 1.2, band: 3.5, frame: true });
+    expect(d.patches.length).toBe(144);
+    expect(d.patch).toBe(19.75);
+    expect((d.params.rib - d.params.strip) / 2).toBeCloseTo(0.4, 9);
+    expect(d.patch - d.params.rib).toBeGreaterThan(18);
   });
   it("is on by default: band around the block, patches sized to leave room for it", () => {
+    expect(generateLayout({ bedX: 245, bedY: 245 }).params.frame).toBe(true);
     expect(l.params.frame).toBe(true);
     expect(f.name).toBe("L_frame");
     expect(l.patches.length).toBe(400);
@@ -250,11 +266,27 @@ describe("ladder 3MF", () => {
   const files = unzipStore(zip);
   it("is a 3MF package with one named, placed object per patch, plus the frame", () => {
     expect([...files.keys()]).toEqual(["[Content_Types].xml", "_rels/.rels", "3D/3dmodel.model", "Metadata/ladder_layout.json", "Metadata/model_settings.config"]);
-    // Per-object elephant-foot compensation 0 (Orca reads it on import; checked on a real slice: patch beads touch instead of
-    // leaving a 2 × 0.15 mm groove), for every patch and the frame, matched to the model's object ids and names.
+    // Per-object settings (Orca reads them on import; checked on real slices), for every patch and the frame, matched to
+    // the model's object ids and names: elephant-foot compensation 0 everywhere (patch beads touch instead of leaving a
+    // 2 × 0.15 mm groove); patches one wall, infill along X; frame without overhang slow-down, all walls, rib/2-wide lines.
     const cfg = new TextDecoder().decode(files.get("Metadata/model_settings.config"));
-    const objs = [...cfg.matchAll(/<object id="(\d+)"><metadata key="name" value="([^"]+)"\/><metadata key="elefant_foot_compensation" value="0"\/><\/object>/g)];
+    const objs = [...cfg.matchAll(/<object id="(\d+)"><metadata key="name" value="([^"]+)"\/>((?:<metadata key="[^"]+" value="[^"]*"\/>)*)<\/object>/g)];
     expect(objs.length).toBe(l.patches.length + (l.frame ? 1 : 0));
+    const settingsOf = (m: string) => Object.fromEntries([...m.matchAll(/key="([^"]+)" value="([^"]*)"/g)].map((x) => [x[1], x[2]]));
+    for (const [, , name, m] of objs) {
+      const st = settingsOf(m);
+      expect(st.elefant_foot_compensation).toBe("0");
+      if (name === "L_frame") {
+        expect(st).toEqual({ ...LADDER_FRAME_SETTINGS, outer_wall_line_width: "0.6", inner_wall_line_width: "0.6" });
+        expect(st.enable_overhang_speed).toBe("0");
+        expect(st.detect_overhang_wall).toBe("0");
+      } else {
+        expect(st).toEqual(LADDER_PATCH_SETTINGS);
+        expect(st.wall_loops).toBe("1");
+      }
+    }
+    // A rib whose half is not a sensible line width keeps the profile's widths.
+    expect(frameSettings(generateLayout({ bedX: 245, bedY: 245, rib: 2, strip: 0.9 })).outer_wall_line_width).toBeUndefined();
     const model = new TextDecoder().decode(files.get("3D/3dmodel.model"));
     for (const [, id, name] of objs) expect(model).toContain(`<object id="${id}" name="${name}" type="model">`);
     const xml = new TextDecoder().decode(files.get("3D/3dmodel.model"));

@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Textarea } from "@/components/ui/textarea";
 import { Check, Copy, Download, FileCode, Layers, Loader2, ScanSearch, Upload, X } from "lucide-vue-next";
-import { defaultZones } from "@/core/ladder/layout";
+import { DEFAULT_LADDER, defaultZones } from "@/core/ladder/layout";
 import { extractMeshBlock, parseMesh } from "@/utils/meshParser";
 import {
   ladderAnalyze,
@@ -49,7 +49,7 @@ const bedY = ref(245);
 const frame = ref(true);
 const zonesX = ref(defaultZones(245, 245).zonesX);
 const zonesY = ref(defaultZones(245, 245).zonesY);
-// Zone count follows the bed size (about 60 mm per zone, fewer if the patches would not fit) whenever the bed size
+// Zone count follows the bed size (about 80 mm per zone, fewer if the patches would not fit) whenever the bed size
 // or the frame toggle changes; it can be edited afterwards.
 let syncing = false;
 watch(
@@ -62,7 +62,7 @@ watch(
   },
   { flush: "sync" },
 );
-const offsetsText = ref("-0.08, -0.04, 0, 0.04, 0.08");
+const offsetsText = ref(DEFAULT_LADDER.offsets.join(", "));
 function storedLayout(): LadderLayoutJson | null {
   try {
     const v = JSON.parse(readStore(LAYOUT_KEY) ?? "null");

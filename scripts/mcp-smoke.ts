@@ -88,16 +88,16 @@ let t = performance.now();
 const gen = (await client.callTool({ name: "generate_ladder_test", arguments: { bed_x: 245, bed_y: 245, out_dir: work } })) as Res;
 assert(!gen.isError, `generate_ladder_test failed: ${textOf(gen)}`);
 const genLayout = validateLayout(jsonAfter(textOf(gen), "Layout JSON:"));
-assert(genLayout.patches.length === 400, "default ladder has 400 patches");
-const threemf = readFileSync(join(work, "bed-ladder-4x4.3mf"));
+assert(genLayout.patches.length === 144, "default ladder has 144 patches (3×3 zones of 4×4 on 245 mm)");
+const threemf = readFileSync(join(work, "bed-ladder-3x3.3mf"));
 assert(threemf[0] === 0x50 && threemf[1] === 0x4b, "3MF is a ZIP");
 console.log(`generate_ladder_test: ${Math.round(performance.now() - t)} ms, ${threemf.length} B 3MF`);
 
-// Real OrcaSlicer slice of the small ladder (tests/fixtures/ladder-small-*).
-const smallLayoutPath = join(root, "tests/fixtures/ladder-small-layout.json");
+// Real OrcaSlicer slice of the small ladder (tests/fixtures/ladder-small-v13-*: v1.3 defaults).
+const smallLayoutPath = join(root, "tests/fixtures/ladder-small-v13-layout.json");
 const small = validateLayout(JSON.parse(readFileSync(smallLayoutPath, "utf8")));
 const gcodeIn = join(work, "small.gcode");
-writeFileSync(gcodeIn, readFileSync(join(root, "tests/fixtures/ladder-small-orca-exclude.gcode")));
+writeFileSync(gcodeIn, readFileSync(join(root, "tests/fixtures/ladder-small-v13-orca-exclude.gcode")));
 t = performance.now();
 const prep = (await client.callTool({ name: "prepare_ladder_gcode", arguments: { gcode_path: gcodeIn, layout: smallLayoutPath } })) as Res;
 assert(!prep.isError, `prepare_ladder_gcode failed: ${textOf(prep)}`);

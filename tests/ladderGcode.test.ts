@@ -578,8 +578,13 @@ describe("prepare_ladder_gcode: z-hop, slope lift and macros (council review v1.
   });
 
   it("a command right after the next object's label: its lift goes before the label (an excluded object's lift would not move)", () => {
-    for (const [file, fmt] of [["ladder-small-orca-exclude.gcode", "exclude"], ["ladder-small-orca-labels.gcode", "comment"]] as const) {
-      const real = validateLayout(JSON.parse(fixtureText("ladder-small-layout.json")));
+    for (const [file, fmt, layoutFile] of [
+      ["ladder-small-orca-exclude.gcode", "exclude", "ladder-small-layout.json"],
+      ["ladder-small-orca-labels.gcode", "comment", "ladder-small-layout.json"],
+      ["ladder-small-v13-orca-exclude.gcode", "exclude", "ladder-small-v13-layout.json"],
+      ["ladder-small-v13-orca-labels.gcode", "comment", "ladder-small-v13-layout.json"],
+    ] as const) {
+      const real = validateLayout(JSON.parse(fixtureText(layoutFile)));
       const re = fmt === "exclude" ? /^(EXCLUDE_OBJECT_START NAME=L_z\S+)$/gm : /^(; printing object L_z\S+ id:\d+ copy 0)$/gm;
       const src = fixtureText(file).replace(re, "$1\nM201 X5000 Y5000");
       const r = prepareLadderGcode(src, real);
@@ -683,11 +688,15 @@ describe("prepare_ladder_gcode: z-hop, slope lift and macros (council review v1.
 });
 
 describe("prepare_ladder_gcode on real OrcaSlicer output with the binding frame (2 layers)", () => {
-  const real = validateLayout(JSON.parse(fixtureText("ladder-small-layout.json")));
-  for (const [file, format] of [
-    ["ladder-small-orca-labels.gcode", "comment"],
-    ["ladder-small-orca-exclude.gcode", "exclude_object"],
+  // v1.2 geometry (0.9 mm strips, 1.8 mm ribs, 3 walls) and v1.3 (0.4 mm strips, 1.2 mm ribs in two 0.6 mm lines,
+  // one-wall patches with infill along X, frame without overhang slow-down: the 3MF's per-object settings).
+  for (const [file, format, layoutFile] of [
+    ["ladder-small-orca-labels.gcode", "comment", "ladder-small-layout.json"],
+    ["ladder-small-orca-exclude.gcode", "exclude_object", "ladder-small-layout.json"],
+    ["ladder-small-v13-orca-labels.gcode", "comment", "ladder-small-v13-layout.json"],
+    ["ladder-small-v13-orca-exclude.gcode", "exclude_object", "ladder-small-v13-layout.json"],
   ] as const) {
+    const real = validateLayout(JSON.parse(fixtureText(layoutFile)));
     it(`${file}: patches at their offset, the frame at 0 on both layers, layer 2 needs no lifts, sum 0`, () => {
       expect(real.frame).not.toBeNull();
       const src = fixtureText(file);
@@ -721,6 +730,64 @@ describe("prepare_ladder_gcode on real OrcaSlicer output with the binding frame 
       expect(layer2Inserted).toBeLessThanOrEqual(2);
     });
   }
+});
+
+describe("v1.3 per-object 3MF settings on a real OrcaSlicer slice", () => {
+  // Orca applies the 3MF's Metadata/model_settings.config on project_import (current profiles, nothing saved).
+  const text = fixtureText("ladder-small-v13-orca-labels.gcode");
+  const blocks = (name: RegExp) => {
+    const out: { layer: number; lines: string[] }[] = [];
+    let layer = 0;
+    let cur: { layer: number; lines: string[] } | null = null;
+    for (const line of text.split("\n")) {
+      if (line === ";LAYER_CHANGE") layer++;
+      const m = /^; printing object (\S+) id/.exec(line);
+      if (m && name.test(m[1])) out.push((cur = { layer, lines: [] }));
+      else if (line.startsWith("; stop printing object")) cur = null;
+      else if (cur) cur.lines.push(line);
+    }
+    return out;
+  };
+  it("frame: no overhang walls (v1.2 crawled at overhang speed), layer 2 in rib/2 = 0.6 mm wall lines only", () => {
+    expect(text).not.toContain(";TYPE:Overhang wall");
+    expect(fixtureText("ladder-small-orca-labels.gcode")).toContain(";TYPE:Overhang wall");
+    const l2 = blocks(/^L_frame$/).filter((b) => b.layer === 2).flatMap((b) => b.lines);
+    expect(l2.length).toBeGreaterThan(100);
+    const types = new Set(l2.filter((l) => l.startsWith(";TYPE:")).map((l) => l.slice(6)));
+    expect([...types].every((t) => /wall/i.test(t))).toBe(true);
+    // Ribs in 0.6 mm lines (Arachne narrows a few lines on the band and at the corners).
+    const widths = l2.filter((l) => l.startsWith(";WIDTH:")).map((l) => Number(l.slice(7)));
+    expect(widths.filter((w) => w > 0.55).length / widths.length).toBeGreaterThan(0.6);
+  });
+  it("patches: one wall loop, solid infill along X (G1 lines with a constant Y)", () => {
+    const patches = blocks(/^L_z/);
+    expect(patches.length).toBe(64);
+    for (const b of patches) {
+      expect(b.lines.filter((l) => l === ";TYPE:Outer wall").length).toBe(1);
+      expect(b.lines.some((l) => l === ";TYPE:Inner wall")).toBe(false);
+    }
+    // Infill extrusions run along X: nearly all of the bottom-surface length is in moves that keep Y.
+    for (const b of patches) {
+      let x = NaN;
+      let y = NaN;
+      let horiz = 0;
+      let other = 0;
+      for (const l of b.lines.slice(b.lines.indexOf(";TYPE:Bottom surface"))) {
+        const m = /^G1 (?:X(\S+) ?)?(?:Y(\S+) ?)?(E\S+)?/.exec(l);
+        if (!m || (m[1] === undefined && m[2] === undefined)) continue;
+        const nx = m[1] === undefined ? x : Number(m[1]);
+        const ny = m[2] === undefined ? y : Number(m[2]);
+        if (m[3] && Number.isFinite(x) && Number.isFinite(y)) {
+          if (Math.abs(ny - y) < 1e-6) horiz += Math.abs(nx - x);
+          else other += Math.hypot(nx - x, ny - y);
+        }
+        x = nx;
+        y = ny;
+      }
+      expect(horiz).toBeGreaterThan(50);
+      expect(horiz).toBeGreaterThan(5 * other);
+    }
+  });
 });
 
 describe("prepare_ladder_gcode on real OrcaSlicer output", () => {

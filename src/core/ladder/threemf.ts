@@ -219,23 +219,70 @@ export function ladderModelXml(layout: LadderLayout): string {
 
 /**
  * Per-object settings Orca/Bambu read from `Metadata/model_settings.config`
- * (they live in the project, never in a saved profile). Elephant-foot
- * compensation shrinks every object's first layer by its value on each side:
- * with touching objects that opens a 2 × value gap between all patches (and
- * the frame's strips), which the real v1.1 print showed as grooves. 0 keeps
- * the patches and strips touching.
+ * (they live in the project, never in a saved profile; checked on real Orca
+ * slices: `project_import` applies them).
+ *
+ * Every object: elephant-foot compensation shrinks every object's first layer
+ * by its value on each side: with touching objects that opens a 2 × value gap
+ * between all patches (and the frame's strips), which the real v1.1 print
+ * showed as grooves. 0 keeps the patches and strips touching.
+ *
+ * Patches: one wall (the profile's 3 walls around ~400 small squares were
+ * ~40% of a v1.2 print) and solid infill along X (lines as long as the patch,
+ * fewer turns; first-layer infill on short lines is acceleration-bound).
  */
-export const LADDER_OBJECT_SETTINGS: Record<string, string> = { elefant_foot_compensation: "0" };
+export const LADDER_PATCH_SETTINGS: Record<string, string> = {
+  elefant_foot_compensation: "0",
+  wall_loops: "1",
+  solid_infill_direction: "0",
+};
+
+/**
+ * Frame: its layer-2 ribs rest on the patches, which are other objects, so
+ * Orca sees them as overhangs and crawled at overhang speed (v1.2: ~42 min
+ * for layer 2): overhang detection and slow-down off. Enough wall loops that
+ * the ribs and the band are all walls (no slow, tiny top-surface zigzags),
+ * concentric top/bottom for what is left of the band.
+ */
+export const LADDER_FRAME_SETTINGS: Record<string, string> = {
+  elefant_foot_compensation: "0",
+  enable_overhang_speed: "0",
+  detect_overhang_wall: "0",
+  wall_loops: "5",
+  top_surface_pattern: "concentric",
+  bottom_surface_pattern: "concentric",
+};
+
+/**
+ * The frame's settings for a layout: walls rib/2 wide (two lines fill a rib
+ * exactly: an odd centre line costs a separate pass per seam) when that is a
+ * sensible line width for a 0.4 mm nozzle (0.42-0.65 mm, up to ~160%);
+ * otherwise the profile's widths. The 1.2 mm default rib and 0.4 mm strip
+ * assume a 0.4 mm nozzle; for another nozzle pass rib/strip to match.
+ */
+export function frameSettings(layout: LadderLayout): Record<string, string> {
+  const out = { ...LADDER_FRAME_SETTINGS };
+  const w = Math.round((layout.params.rib / 2) * 1000) / 1000;
+  if (w >= 0.42 && w <= 0.65) {
+    out.outer_wall_line_width = String(w);
+    out.inner_wall_line_width = String(w);
+  }
+  return out;
+}
 
 export function ladderModelSettingsXml(layout: LadderLayout): string {
-  const names = [...layout.patches.map((p) => p.name), ...(layout.frame ? [layout.frame.name] : [])];
-  const meta = Object.entries(LADDER_OBJECT_SETTINGS)
-    .map(([k, v]) => `<metadata key="${k}" value="${xmlEsc(v)}"/>`)
-    .join("");
+  const meta = (settings: Record<string, string>) =>
+    Object.entries(settings)
+      .map(([k, v]) => `<metadata key="${k}" value="${xmlEsc(v)}"/>`)
+      .join("");
+  const objs = [
+    ...layout.patches.map((p) => ({ name: p.name, meta: meta(LADDER_PATCH_SETTINGS) })),
+    ...(layout.frame ? [{ name: layout.frame.name, meta: meta(frameSettings(layout)) }] : []),
+  ];
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
     "<config>",
-    ...names.map((n, i) => `<object id="${i + 1}"><metadata key="name" value="${xmlEsc(n)}"/>${meta}</object>`),
+    ...objs.map((o, i) => `<object id="${i + 1}"><metadata key="name" value="${xmlEsc(o.name)}"/>${o.meta}</object>`),
     "</config>",
   ].join("\n");
 }
