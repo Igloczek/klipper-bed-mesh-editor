@@ -1,9 +1,11 @@
 import { describe, expect, it } from "bun:test";
-import { LADDER_TAG, LineClassifier, prepareLadderGcode, verifyLadderOffsets } from "@/core/ladder/gcode";
+import { checkSimulation, LADDER_TAG, LineClassifier, prepareLadderGcode, verifyLadderOffsets } from "@/core/ladder/gcode";
 import { generateLayout, validateLayout, type LadderLayout } from "@/core/ladder/layout";
 import { fixtureText } from "./helpers/fixtures";
 
-const layout = generateLayout({ bedX: 80, bedY: 80, zonesX: 2, zonesY: 2, offsets: [-0.04, 0, 0.08] });
+// The v1.1 geometry (no frame) for most safety tests; the frame has its own tests below.
+const layout = generateLayout({ bedX: 80, bedY: 80, zonesX: 2, zonesY: 2, offsets: [-0.04, 0, 0.08], frame: false });
+const framed = generateLayout({ bedX: 80, bedY: 80, zonesX: 2, zonesY: 2, offsets: [-0.04, 0, 0.08] });
 
 /** Orca-like G-code: start macro, purge, skirt, then patches with retract/wipe/travel around each; a brim after every 4th patch. */
 function fakeGcode(l: LadderLayout, fmt: "comment" | "exclude", opts: { names?: string[]; eol?: string } = {}) {
@@ -14,9 +16,13 @@ function fakeGcode(l: LadderLayout, fmt: "comment" | "exclude", opts: { names?: 
     "; HEADER_BLOCK_END",
     "; EXECUTABLE_BLOCK_START",
     ...(fmt === "exclude" ? names.map((n, i) => `EXCLUDE_OBJECT_DEFINE NAME=${n}_id_${i}_copy_0 CENTER=1,1 POLYGON=[[0,0],[1,1]]`) : []),
+    ...(fmt === "exclude" && l.frame ? [`EXCLUDE_OBJECT_DEFINE NAME=L_frame_id_${names.length}_copy_0 CENTER=1,1 POLYGON=[[0,0],[1,1]]`] : []),
     "START_PRINT BED=60 EXTRUDER=210",
     "M83",
     "SET_GCODE_OFFSET Z=0.02 ; user's base offset",
+    ";LAYER_CHANGE",
+    ";Z:0.2",
+    "G1 Z.2 F720",
     "G1 X0 Y-2 F1000",
     "G1 X65 E15 F400 ; purge",
     ";TYPE:Skirt",
@@ -37,6 +43,27 @@ function fakeGcode(l: LadderLayout, fmt: "comment" | "exclude", opts: { names?: 
     if (fmt === "exclude") out.push(`EXCLUDE_OBJECT_END NAME=${n}_id_${i}_copy_0`);
     if (i % 4 === 3) out.push("G1 X30 Y40 F30000", "G1 E.8 F1800", ";TYPE:Brim", `G1 X31 Y40 E.02`);
   });
+  if (l.frame) {
+    // The frame: layer 1 (band + strips) after the patches, then layer 2 (band + ribs) on its own.
+    const id = names.length;
+    const r = l.frame.layer1[0];
+    const frameSeg = (z: string) => {
+      if (fmt === "comment") out.push(`; printing object L_frame id:${id} copy 0`);
+      out.push("G1 E-.8 F1800", ";WIPE_START", "G1 F3600", "G1 X2.5 Y2.5", ";WIPE_END");
+      if (fmt === "exclude") out.push(`EXCLUDE_OBJECT_START NAME=L_frame_id_${id}_copy_0`);
+      out.push(`G1 X${r.x0 + 0.5} Y${r.y0 + 0.5} F30000`, "G1 E.8 F1800", `;TYPE:Outer wall${z}`);
+      out.push(`G1 X${r.x1 - 0.5} Y${r.y0 + 0.5} E2.1`, `G1 X${r.x1 - 0.5} Y${r.y1 - 0.5} E.1`);
+      // A second loop inside the same object (a rib), reached by a travel.
+      out.push("G1 E-.8 F1800", ";WIPE_START", "G1 F6000", `G1 X${r.x1 - 1} Y${r.y1 - 0.5}`, ";WIPE_END");
+      out.push(`G1 X40 Y${r.y0 + 0.5} F30000`, "G1 E.8 F1800", "G1 X40 Y70 E2.0");
+      if (fmt === "comment") out.push(`; stop printing object L_frame id:${id} copy 0`);
+      out.push("G1 E-.8 F1800", ";WIPE_START", "G1 F6000", "G1 X40 Y69", ";WIPE_END");
+      if (fmt === "exclude") out.push(`EXCLUDE_OBJECT_END NAME=L_frame_id_${id}_copy_0`);
+    };
+    frameSeg("");
+    out.push(";LAYER_CHANGE", ";Z:0.4", "G1 Z.4 F720", "SET_PRINT_STATS_INFO CURRENT_LAYER=2");
+    frameSeg(" (layer 2)");
+  }
   out.push(";TYPE:Custom", "END_PRINT", "M84", "; EXECUTABLE_BLOCK_END", "");
   return out.join(opts.eol ?? "\n");
 }
@@ -58,7 +85,10 @@ function simulate(gcode: string) {
  *     travelled away from the last thing it printed;
  *   - the first wipe after an extrusion stays at that extrusion's height;
  *   - once a patch exists, every other travel outside the patch being printed
- *     runs at the lift; the sum returns to 0.
+ *     runs at the lift, unless the nozzle is at least max(lift, 0.1 mm) above
+ *     every patch and not below anything else printed so far (e.g. the
+ *     frame's second layer); the sum
+ *     returns to 0.
  */
 function assertSafe(gcode: string, l: LadderLayout) {
   const value = new Map(l.patches.map((p) => [p.name.toUpperCase(), Math.round(p.offset * 1000)]));
@@ -72,8 +102,16 @@ function assertSafe(gcode: string, l: LadderLayout) {
   let movedAway = true;
   let inWipe = false;
   let wipeOk = false;
+  let wipe1 = false; // first wipe after an extrusion, end label or not: it ends over what was printed
   let patchSeen = false;
   let lowered = 0;
+  let ended = false;
+  let labelSince = false;
+  let curAtLabel = 0;
+  const excl = /^EXCLUDE_OBJECT_START /m.test(gcode);
+  let patchTop = -Infinity;
+  let otherTop = -Infinity;
+  const margin = Math.max(lift, 100);
   for (const raw of gcode.split("\n")) {
     const line = raw.replace(/\r$/, "");
     if (line.includes(LADDER_TAG)) {
@@ -85,35 +123,69 @@ function assertSafe(gcode: string, l: LadderLayout) {
         lowered++;
       }
       cur += d;
+      // After the final reset (no MOVE) the nozzle physically stays at the lift until an absolute Z move.
+      if (/final reset/.test(line)) ended = true;
       continue;
     }
-    const s = /^; printing object (\S+) id|^EXCLUDE_OBJECT_START NAME=(\S+?)_id_/.exec(line);
-    if (s) inside = { v: value.get((s[1] ?? s[2]).toUpperCase())!, occ: ++occ };
-    if (/^; stop printing object|^EXCLUDE_OBJECT_END/.test(line)) inside = null;
+    // An exclude-format file also carries Orca's comments: only EXCLUDE_OBJECT_* bound its blocks.
+    const s = (excl ? /^EXCLUDE_OBJECT_START NAME=()(\S+?)_id_/ : /^; printing object (\S+) id/).exec(line);
+    // The frame prints at 0 like any non-patch extrusion.
+    if (s && !labelSince) curAtLabel = cur;
+    if (s) labelSince = true;
+    if (s) inside = (s[2] ?? s[1]).toUpperCase() === "L_FRAME" ? null : { v: value.get((s[2] ?? s[1]).toUpperCase())!, occ: ++occ };
+    if ((excl ? /^EXCLUDE_OBJECT_END/ : /^; stop printing object/).test(line)) {
+      inside = null;
+      wipeOk = false; // a wipe after the end label is outside the object's block: an ordinary travel
+    }
     if (/^;\s*WIPE_START/.test(line)) inWipe = true;
     if (/^;\s*WIPE_END/.test(line)) {
-      if (inWipe) wipeOk = false;
+      if (inWipe) {
+        wipeOk = false;
+        wipe1 = false;
+      }
       inWipe = false;
     }
+    const zStart = cls.z;
     const k = cls.classify(line);
+    // Lowest point of the move: a move with X/Y climbs at a slant from where it starts.
+    const sideways = /^\s*G0*[0-3](?![0-9])/i.test(line) && /[XYIJR]\s*[-+.\d]/i.test(line.split(";")[0].replace(/^\s*G0*[0-3]/i, ""));
+    const zLow = cls.z === null ? null : sideways ? (zStart === null ? null : Math.min(zStart, cls.z)) : cls.z;
+    const h = zLow === null ? -Infinity : Math.round(zLow * 1000) + cur;
+    const clear = h >= patchTop + margin && h >= otherTop;
+    // A travel after an object's label is never "clear": if the object is excluded, its moves (hop included) are dropped.
+    const travelClear = clear && !labelSince;
     if (k === "extrude") {
       const want = inside ? inside.v : 0;
       if (cur !== want) throw new Error(`extrusion at ${cur} µm instead of ${want}: ${line}`);
       lastOcc = inside ? inside.occ : -1;
       lastV = want;
+      labelSince = false;
+      if (inside) patchTop = Math.max(patchTop, Math.round(cls.z! * 1000) + want);
+      else otherTop = Math.max(otherTop, Math.round(cls.z! * 1000));
       movedAway = false;
       wipeOk = true;
+      wipe1 = true;
       if (inside) patchSeen = true;
     } else if (k === "travel") {
+      if (!(inWipe && wipe1)) {
+        movedAway = true;
+        wipe1 = false;
+      }
       if (inWipe && wipeOk) {
         if (cur !== lastV && cur !== lift) throw new Error(`wipe at ${cur} µm instead of ${lastV}: ${line}`);
         continue;
       }
       wipeOk = false;
-      movedAway = true;
       const samePatch = inside !== null && inside.occ === lastOcc;
-      if (patchSeen && !samePatch && cur !== lift) throw new Error(`travel at ${cur} µm instead of the lift ${lift}: ${line}`);
-    } else if (k === "other") wipeOk = false;
+      if (patchSeen && !samePatch && cur !== lift && !travelClear) throw new Error(`travel at ${cur} µm instead of the lift ${lift}: ${line}`);
+      // If the object whose label came first is excluded, a lift inside its block does not move: it must be in force at the label.
+      if (patchSeen && !samePatch && labelSince && curAtLabel !== lift) throw new Error(`lift only inside an object's block (${curAtLabel} µm at its label): ${line}`);
+    } else if (k === "other") {
+      wipeOk = false; // wipe1 stays: a command does not move the nozzle
+      // Commands after a patch: at the lift, or where the nozzle clears everything at a non-negative offset.
+      if (patchSeen && !ended && cur !== lift && !(cur >= 0 && clear)) throw new Error(`command at ${cur} µm instead of the lift ${lift}: ${line}`);
+      if (patchSeen && !ended && labelSince && !(cur >= 0 && clear) && curAtLabel !== lift) throw new Error(`command lifted only inside an object's block (${curAtLabel} µm at its label): ${line}`);
+    }
   }
   if (cur !== 0) throw new Error(`ends at ${cur} µm`);
   return { lowered };
@@ -173,7 +245,8 @@ for (const fmt of ["comment", "exclude"] as const) {
       expect(lines[first + 1]).toBe("G1 E.8 F1800"); // then unretract
       const lift = lines.findIndex((l) => l.includes(`${LADDER_TAG} travel lift`));
       // Before the next object's label (an excluded object skips its whole block), else before the first free travel.
-      expect(lines[lift + 1]).toMatch(/^; printing object |^EXCLUDE_OBJECT_START |F30000$|^G1 X1\.5 Y1\.5$/);
+      // In the comment format the wipe follows "; stop printing object": it runs outside the object's block, so it is lifted too.
+      expect(lines[lift + 1]).toMatch(/^; printing object |^EXCLUDE_OBJECT_START |F30000$|^G1 X1\.5 Y1\.5$|^G1 X\S+ Y\S+$/);
       const reset = lines.findIndex((l) => l.includes(`${LADDER_TAG} base height`));
       expect(lines[reset - 1]).toBe("G1 X30 Y40 F30000"); // travel to the brim at the lift
       expect(lines[reset + 1]).toBe("G1 E.8 F1800");
@@ -253,10 +326,9 @@ describe("prepare_ladder_gcode: safety on slicer variants (council review)", () 
     expect(() => generateLayout({ bedX: 80, bedY: 40, offsets: [-0.2, 0], layerHeight: 0.2 })).toThrow(/above the bed/);
     expect(() => generateLayout({ bedX: 80, bedY: 40, offsets: [-0.04, 0], layerHeight: 0.1 })).toThrow(/above the bed/);
     // First layer from the G-code itself: 0.1 mm with a -0.04 patch = 0.06 mm.
-    const thin = base.replace("START_PRINT BED=60 EXTRUDER=210", "START_PRINT BED=60 EXTRUDER=210\nG1 Z.1 F600");
+    const thin = base.replace("G1 Z.2 F720", "G1 Z.1 F720");
     expect(() => prepareLadderGcode(thin, layout)).toThrow(/above the bed/);
-    const ok = base.replace("START_PRINT BED=60 EXTRUDER=210", "START_PRINT BED=60 EXTRUDER=210\nG1 Z.2 F600");
-    expect(prepareLadderGcode(ok, layout).firstLayerZ).toBe(0.2);
+    expect(prepareLadderGcode(base, layout).firstLayerZ).toBe(0.2);
   });
 });
 
@@ -285,8 +357,8 @@ describe("prepare_ladder_gcode: council round 2", () => {
     });
     expect(starts).toBe(layout.patches.length);
     // Real Orca exclude fixture too.
-    const real = validateLayout(JSON.parse(fixtureText("ladder-small-layout.json")));
-    const rr = prepareLadderGcode(fixtureText("ladder-small-orca-exclude.gcode"), real).gcode.split("\n");
+    const real = validateLayout(JSON.parse(fixtureText("ladder-small-noframe-layout.json")));
+    const rr = prepareLadderGcode(fixtureText("ladder-small-noframe-orca-exclude.gcode"), real).gcode.split("\n");
     let open = false;
     for (const l of rr) {
       if (l.startsWith("EXCLUDE_OBJECT_START")) open = true;
@@ -309,9 +381,10 @@ describe("prepare_ladder_gcode: council round 2", () => {
       const lines = r.gcode.split("\n");
       const end = lines.findIndex((l) => l.startsWith("END_PRINT"));
       // PRINT_END straight after the last patch's wipe (no travel): the nozzle is first lifted in place
-      // (up only), so a park move in X/Y inside the macro cannot drag through the ladder.
-      expect(lines[end - 2]).toMatch(/ MOVE=1 ; klipper-bed-mesh ladder lift before the end G-code$/);
-      expect(simulate(r.gcode)[end - 2].offsetUm).toBe(80); // after the lift line
+      // (up only), so a park move in X/Y inside the macro cannot drag through the ladder. (Comment format:
+      // the wipe after "; stop printing object" was already lifted, so no second lift line is needed.)
+      if (fmt === "exclude") expect(lines[end - 2]).toMatch(/ MOVE=1 ; klipper-bed-mesh ladder lift before the end G-code$/);
+      expect(simulate(r.gcode)[end - 2].offsetUm).toBe(80); // lifted before the final reset
       expect(lines[end - 1]).toMatch(/^SET_GCODE_OFFSET Z_ADJUST=-0\.080 ; klipper-bed-mesh ladder final reset before the end G-code \(no move\)$/);
       expect(simulate(r.gcode)[end].offsetUm).toBe(0);
       expect(lines.filter((l) => l.includes(LADDER_TAG) && !l.startsWith(LADDER_TAG) && !l.includes("MOVE=1")).length).toBe(1);
@@ -372,6 +445,53 @@ describe("prepare_ladder_gcode: council round 2", () => {
   });
 });
 
+describe("prepare_ladder_gcode with the binding frame (L_frame, two layers)", () => {
+  for (const fmt of ["comment", "exclude"] as const) {
+    it(`${fmt} labels: frame on both layers at offset 0, layer-1 travels after a patch at the lift, layer 2 unlifted (0.4 clears every patch), sum 0`, () => {
+      const src = fakeGcode(framed, fmt);
+      const r = prepareLadderGcode(src, framed);
+      expect(stripTagged(r.gcode)).toBe(src);
+      expect(verifyLadderOffsets(r.gcode)).toBe(0);
+      assertSafe(r.gcode, framed);
+      let inFrame = false;
+      let layer2 = false;
+      let layer2Printed = false;
+      let frameExtrusions = 0;
+      let patchSeen = false;
+      for (const { line, offsetUm } of simulate(r.gcode)) {
+        if (/^; printing object L_frame|^EXCLUDE_OBJECT_START NAME=L_frame_/.test(line)) inFrame = true;
+        if (/^; stop printing object L_frame|^EXCLUDE_OBJECT_END NAME=L_frame_/.test(line)) inFrame = false;
+        if (line === ";Z:0.4") layer2 = true;
+        if (inFrame && /^G1 .*[XY].* E\.?\d/.test(line)) {
+          frameExtrusions++;
+          if (layer2) layer2Printed = true;
+          expect(offsetUm).toBe(0);
+        }
+        if (/^G1 X\S+ Y\S+ E\.[24]$/.test(line)) patchSeen = true; // a patch extrusion
+        // Layer 1: travel to, inside and between frame loops lifted. On layer 2
+        // the nozzle at 0.4 is >= max(lift, 0.1) above every patch (<= 0.28),
+        // but the travel right after the frame's label stays lifted (if the
+        // frame is excluded, Klipper drops its moves); once layer 2 prints, no lift.
+        if (patchSeen && /F30000$/.test(line)) expect(offsetUm).toBe(layer2Printed ? 0 : 80);
+        if (layer2Printed && /^G1 X\S+ Y\S+$/.test(line)) expect(offsetUm).toBe(0);
+      }
+      expect(frameExtrusions).toBe(6);
+      expect(r.resetBeforeEndGcode).toBe(true);
+    });
+  }
+  it("refuses G-code without the frame when the layout has one (and a frame the layout does not know)", () => {
+    expect(() => prepareLadderGcode(fakeGcode(layout, "exclude"), framed)).toThrow(/L_frame/);
+    expect(() => prepareLadderGcode(fakeGcode(framed, "exclude"), layout)).toThrow(/Unknown object.*L_frame/);
+  });
+  it("after the final reset, absolute Z moves must clear the frame's top too (not just the patches + lift)", () => {
+    const noBrim = (g: string) => g.replace(/G1 X30 Y40 F30000\nG1 E\.8 F1800\n;TYPE:Brim\nG1 X31 Y40 E\.02\n/g, "");
+    const base = noBrim(fakeGcode(framed, "exclude"));
+    // 0.35 clears patches (0.2 + 0.08) but not the frame's second layer (0.4).
+    expect(prepareLadderGcode(base.replace("END_PRINT", "END_PRINT\nG1 Z.35 F600"), framed).resetBeforeEndGcode).toBe(false);
+    expect(prepareLadderGcode(base.replace("END_PRINT", "END_PRINT\nG1 Z.42 F600"), framed).resetBeforeEndGcode).toBe(true);
+  });
+});
+
 describe("prepare_ladder_gcode failures (nothing is produced)", () => {
   it("no labels", () => {
     const g = fakeGcode(layout, "comment").replace(/^; (stop )?printing object.*$/gm, "");
@@ -411,11 +531,203 @@ describe("prepare_ladder_gcode failures (nothing is produced)", () => {
   });
 });
 
-describe("prepare_ladder_gcode on real OrcaSlicer output", () => {
+describe("prepare_ladder_gcode: z-hop, slope lift and macros (council review v1.2)", () => {
+  // Between objects: what Orca emits with z-hop (vertical or slope) and a timelapse macro.
+  const hop = (g: string) => g.replace(/^(G1 X\S+ Y\S+ F30000)$/gm, "G1 Z.6\nTIMELAPSE_TAKE_FRAME\n$1\nG1 Z.2");
+  const slope = (g: string) => g.replace(/^G1 (X\S+ Y\S+) F30000$/gm, "G1 $1 Z.6 F30000\nG1 Z.2");
+  for (const [name, edit] of [["vertical z-hop + macro", hop], ["slope lift (X/Y and Z in one move)", slope]] as const) {
+    for (const l of [layout, framed]) {
+      it(`${name}${l.frame ? " (frame)" : ""}: prepares, passes the checks, and never skips the lift on a slanted climb`, () => {
+        const src = edit(fakeGcode(l, "exclude"));
+        const r = prepareLadderGcode(src, l);
+        expect(stripTagged(r.gcode)).toBe(src);
+        expect(verifyLadderOffsets(r.gcode)).toBe(0);
+        assertSafe(r.gcode, l);
+        const lift = Math.max(...l.patches.map((p) => Math.round(p.offset * 1000)));
+        let patchSeen = false;
+        let layer2 = false;
+        let slanted = 0;
+        for (const { line, offsetUm } of simulate(r.gcode)) {
+          if (line === ";Z:0.4") layer2 = true;
+          if (/^G1 X\S+ Y\S+ E\.[24]$/.test(line)) patchSeen = true;
+          if (patchSeen && !layer2 && /^G1 X\S+ Y\S+ Z\.6 F30000$/.test(line)) slanted++;
+          // A slanted climb from layer 1 starts at the printed height: it must run at the lift
+          // (on layer 2 it starts at 0.4, already clear of every patch).
+          if (patchSeen && !layer2 && /^G1 X\S+ Y\S+ Z\.6 F30000$/.test(line)) expect(offsetUm).toBe(lift);
+          // A macro after a patch never runs below the base.
+          if (patchSeen && line === "TIMELAPSE_TAKE_FRAME") expect(offsetUm).toBeGreaterThanOrEqual(0);
+        }
+        if (edit === slope) expect(slanted).toBeGreaterThan(3);
+      });
+    }
+  }
+  it("exclude format, z-hop right after the next object's label: the lift is not skipped (an excluded object's hop is dropped)", () => {
+    // As in real Orca output: no travel between the wipe and EXCLUDE_OBJECT_START; the hop comes after the label.
+    const src = fakeGcode(layout, "exclude")
+      .replace(/^G1 X1\.5 Y1\.5\n/gm, "")
+      .replace(/^(G1 X\S+ Y\S+ F30000)$/gm, "G1 Z.6\n$1\nG1 Z.2");
+    const r = prepareLadderGcode(src, layout);
+    assertSafe(r.gcode, layout);
+    // Every object that follows a lower patch gets its lift before its label, as in v1.1 (a patch at the
+    // top offset is already at the lift; the brim ears get theirs before their hop).
+    const lines = r.gcode.split("\n");
+    const lifts = lines.map((l, i) => (/travel lift/.test(l) ? i : -1)).filter((i) => i >= 0);
+    expect(lifts.length).toBeGreaterThan(20);
+    for (const i of lifts) expect(lines[i + 1].startsWith("EXCLUDE_OBJECT_START") || lines[i + 1] === "G1 Z.6").toBe(true);
+    expect(lifts.filter((i) => lines[i + 1].startsWith("EXCLUDE_OBJECT_START")).length).toBeGreaterThan(15);
+  });
+
+  it("a command right after the next object's label: its lift goes before the label (an excluded object's lift would not move)", () => {
+    for (const [file, fmt] of [["ladder-small-orca-exclude.gcode", "exclude"], ["ladder-small-orca-labels.gcode", "comment"]] as const) {
+      const real = validateLayout(JSON.parse(fixtureText("ladder-small-layout.json")));
+      const re = fmt === "exclude" ? /^(EXCLUDE_OBJECT_START NAME=L_z\S+)$/gm : /^(; printing object L_z\S+ id:\d+ copy 0)$/gm;
+      const src = fixtureText(file).replace(re, "$1\nM201 X5000 Y5000");
+      const r = prepareLadderGcode(src, real);
+      expect(stripTagged(r.gcode)).toBe(src);
+      assertSafe(r.gcode, real);
+      const lines = r.gcode.split("\n");
+      // No lift line sits between a label and its M201.
+      for (let i = 1; i < lines.length; i++) if (lines[i] === "M201 X5000 Y5000") expect(lines[i - 1]).not.toMatch(/lift/);
+    }
+  });
+
+  it("no travel after the wipe (the wipe ends over the patch just printed): lowering is refused in both formats, also with a command before the wipe", () => {
+    const real = validateLayout(JSON.parse(fixtureText("ladder-small-layout.json")));
+    const lift = Math.round(Math.max(0, ...real.patches.map((p) => p.offset)) * 1000);
+    const stopOf = (lines: string[]) => {
+      const stop = lines.findIndex((l) => l.startsWith("; stop printing object L_z0_1_r2c1_p04 "));
+      expect(stop).toBeGreaterThan(0);
+      return stop;
+    };
+    // A command (it does not move the nozzle) between L_z0_1_r2c1_p04 (+0.04) and its wipe.
+    const insertCommand = (text: string) => {
+      const lines = text.split("\n");
+      const stop = stopOf(lines);
+      lines.splice(lines.findIndex((l, i) => i > stop && l === ";WIPE_START"), 0, "SET_RETRACTION RETRACT_LENGTH=0.8");
+      return lines.join("\n");
+    };
+    // Drop the plain X/Y travels between that wipe and the next extrusion (L_z0_1_r1c1_p00, 0).
+    const dropTravels = (text: string) => {
+      const lines = text.split("\n");
+      const wipeEnd = lines.findIndex((l, i) => i > stopOf(lines) && l === ";WIPE_END");
+      let dropped = 0;
+      for (let i = wipeEnd + 1; i < lines.length && !/^G1 [^;]*E[.\d]/.test(lines[i]); )
+        if (/^G1 X\S+ Y\S+( F\d+)?$/.test(lines[i])) {
+          lines.splice(i, 1);
+          dropped++;
+        } else i++;
+      expect(dropped).toBeGreaterThan(0);
+      return lines.join("\n");
+    };
+    for (const [file, fmt] of [["ladder-small-orca-labels.gcode", "comment"], ["ladder-small-orca-exclude.gcode", "exclude_object"]] as const)
+      for (const command of [false, true]) {
+        const src = command ? insertCommand(fixtureText(file)) : fixtureText(file);
+        // Planner.
+        expect(() => prepareLadderGcode(dropTravels(src), real)).toThrow(/no travel move before this extrusion/);
+        // Checker and the test-side check, on an output whose travels were removed after planning.
+        const out = dropTravels(prepareLadderGcode(src, real).gcode);
+        expect(() => checkSimulation(out, real, fmt, lift)).toThrow(/lowered in place/);
+        expect(() => assertSafe(out, real)).toThrow(/lowered in place/);
+      }
+  });
+
+  it("comment format: the wipe after '; stop printing object' runs at the lift (outside the block, if Moonraker converts the labels)", () => {
+    const real = validateLayout(JSON.parse(fixtureText("ladder-small-layout.json")));
+    const r = prepareLadderGcode(fixtureText("ladder-small-orca-labels.gcode"), real);
+    const lift = Math.round(r.lift * 1000);
+    let afterStop = false;
+    let inWipe = false;
+    let wipes = 0;
+    for (const { line, offsetUm } of simulate(r.gcode)) {
+      if (line.startsWith("; stop printing object L_z")) afterStop = true;
+      if (line.startsWith("; printing object") || /^G1 .*E\.?\d/.test(line)) afterStop = false;
+      if (line === ";WIPE_START") inWipe = true;
+      if (line === ";WIPE_END") inWipe = false;
+      if (afterStop && inWipe && /^G1 X\S+ Y\S+$/.test(line)) {
+        wipes++;
+        expect(offsetUm).toBe(lift);
+      }
+    }
+    expect(wipes).toBeGreaterThan(20);
+  });
+
+  it("spiral lift (G2 Z… I… J…, no X/Y) is judged by where it starts", () => {
+    const src = fakeGcode(layout, "comment").replace(/^(G1 X\S+ Y\S+ F30000)$/gm, "G2 Z.6 I1.2 J0 P1 F30000\n$1\nG1 Z.2");
+    const r = prepareLadderGcode(src, layout);
+    assertSafe(r.gcode, layout);
+    const lift = Math.max(...layout.patches.map((p) => Math.round(p.offset * 1000)));
+    let patchSeen = false;
+    let spirals = 0;
+    for (const { line, offsetUm } of simulate(r.gcode)) {
+      if (/^G1 X\S+ Y\S+ E\.[24]$/.test(line)) patchSeen = true;
+      if (patchSeen && line.startsWith("G2 Z.6")) {
+        spirals++;
+        expect(offsetUm).toBe(lift);
+      }
+    }
+    expect(spirals).toBeGreaterThan(10);
+  });
+
+  it("the checker rejects a slanted climb from a patch without the lift (a hand-edited output)", () => {
+    const src = slope(fakeGcode(layout, "comment"));
+    const r = prepareLadderGcode(src, layout);
+    // Drop the travel lift right before a slanted travel: the move would drag across the neighbours.
+    const lines = r.gcode.split("\n");
+    const i = lines.findIndex((x, k) => /travel lift/.test(x) && k > 0 && lines.slice(k + 1, k + 6).some((y) => / Z\.6 F30000$/.test(y)));
+    expect(i).toBeGreaterThan(0);
+    // Keep the sum at 0 by moving the adjustment after the climb.
+    const j = lines.findIndex((y, k) => k > i && / Z\.6 F30000$/.test(y));
+    const moved = [...lines.slice(0, i), ...lines.slice(i + 1, j + 1), lines[i], ...lines.slice(j + 1)];
+    expect(() => checkSimulation(moved.join("\n"), layout, "comment", Math.max(...layout.patches.map((p) => Math.round(p.offset * 1000))))).toThrow(/travel between patches/);
+  });
+});
+
+describe("prepare_ladder_gcode on real OrcaSlicer output with the binding frame (2 layers)", () => {
   const real = validateLayout(JSON.parse(fixtureText("ladder-small-layout.json")));
   for (const [file, format] of [
     ["ladder-small-orca-labels.gcode", "comment"],
     ["ladder-small-orca-exclude.gcode", "exclude_object"],
+  ] as const) {
+    it(`${file}: patches at their offset, the frame at 0 on both layers, layer 2 needs no lifts, sum 0`, () => {
+      expect(real.frame).not.toBeNull();
+      const src = fixtureText(file);
+      const r = prepareLadderGcode(src, real);
+      expect(r.format).toBe(format);
+      expect(r.objects.length).toBe(real.patches.length);
+      expect(stripTagged(r.gcode)).toBe(src);
+      expect(verifyLadderOffsets(r.gcode)).toBe(0);
+      expect(r.resetBeforeEndGcode).toBe(true);
+      assertSafe(r.gcode, real);
+      let current: string | null = null;
+      let layer = 0;
+      let frame = [0, 0];
+      let layer2Inserted = 0;
+      for (const { line, offsetUm } of simulate(r.gcode)) {
+        if (/^;Z:/.test(line)) layer++;
+        if (line.includes(LADDER_TAG) && layer === 2 && !/final reset|end G-code/.test(line)) layer2Inserted++;
+        const s = /^; printing object (\S+) id|^EXCLUDE_OBJECT_START NAME=(\S+?)_id_/.exec(line);
+        if (s) current = s[1] ?? s[2];
+        if (/^; stop printing object|^EXCLUDE_OBJECT_END/.test(line)) current = null;
+        if (!/^G1 .*[XY].* E\.?\d/.test(line)) continue;
+        if (current === "L_frame") frame[layer - 1]++;
+        const p = current && current !== "L_frame" ? real.patches.find((q) => q.name === current) : undefined;
+        expect(offsetUm).toBe(p ? Math.round(p.offset * 1000) : 0);
+      }
+      expect(layer).toBe(2);
+      expect(frame[0]).toBeGreaterThan(0);
+      expect(frame[1]).toBeGreaterThan(0);
+      // Layer 2 (frame only, at 0.4 over patches <= 0.24) runs as sliced: at most the lift
+      // into its first travel and the base height before its first extrusion.
+      expect(layer2Inserted).toBeLessThanOrEqual(2);
+    });
+  }
+});
+
+describe("prepare_ladder_gcode on real OrcaSlicer output", () => {
+  const real = validateLayout(JSON.parse(fixtureText("ladder-small-noframe-layout.json")));
+  for (const [file, format] of [
+    ["ladder-small-noframe-orca-labels.gcode", "comment"],
+    ["ladder-small-noframe-orca-exclude.gcode", "exclude_object"],
   ] as const) {
     it(`${file}: every object gets its offset, offsets return to 0, nothing else changes`, () => {
       const src = fixtureText(file);

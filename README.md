@@ -8,7 +8,7 @@ A local app for tuning a Klipper bed mesh by hand when the probe can't be truste
 
 It runs as a **local web UI** and as an **MCP server**, so an AI agent can run the same loop. Everything stays on your machine. Nothing is hosted.
 
-**New in 1.1: the ladder test.** One print measures the Z error of every bed zone in millimetres, so a full tuning takes at most three prints (see [Ladder test](#ladder-test-three-print-workflow)).
+**New in 1.1: the ladder test.** One print measures the Z error of every bed zone in millimetres, so a full tuning takes at most three prints (see [Ladder test](#ladder-test-three-print-workflow)). **1.2** adds a binding frame (on by default) so the ladder peels off in one piece.
 
 ## What the classifier looks for
 
@@ -69,9 +69,26 @@ The existing grid editor, image overlay, Backlight mode and STL generator are al
 
 The uniform sheet tells you *which way* each point is off, not *by how much*. The ladder test measures the amount:
 
-1. **Ladder print.** The bed is split into zones (about 60 mm each, fitted to the bed: 4×4 on a bed of about 215-270 mm). Each zone is one solid square of touching 12 mm patches, a 5×5 [Latin square](https://en.wikipedia.org/wiki/Latin_square) of Z offsets `-0.08, -0.04, 0, +0.04, +0.08` mm: every offset appears once in every row and every column, so a tilt inside the zone cancels out, and every zone uses a different square. Zones touch each other too, so the whole ladder prints and peels as **one solid sheet**; on a non-square bed each axis gets its own zone count and the block is centred. In each zone some patches come out too close (ridges), some too high (gaps), and the error is where they cross. Fitting a plane `e0 + gx·x + gy·y` per zone also recovers the slope inside the zone. The zone planes are blended continuously onto the mesh points (clamped to ±0.15 mm by default) to give the corrected mesh. A zone that can't be read (too little contrast) gets no correction and is reported.
+1. **Ladder print.** The bed is split into zones (about 60 mm each, fitted to the bed: 4×4 on a bed of about 215-270 mm). Each zone is one solid square of touching patches (about 12 mm), a 5×5 [Latin square](https://en.wikipedia.org/wiki/Latin_square) of Z offsets `-0.08, -0.04, 0, +0.04, +0.08` mm: every offset appears once in every row and every column, so a tilt inside the zone cancels out, and every zone uses a different square. Zones touch each other too, so the whole ladder prints and peels as **one solid sheet**; on a non-square bed each axis gets its own zone count and the block is centred. In each zone some patches come out too close (ridges), some too high (gaps), and the error is where they cross. Fitting a plane `e0 + gx·x + gy·y` per zone also recovers the slope inside the zone. The zone planes are blended continuously onto the mesh points (clamped to ±0.15 mm by default) to give the corrected mesh. A zone that can't be read (too little contrast) gets no correction and is reported.
 2. **Uniform sheet** with that mesh, analysed with **Photo fix** for the remaining small errors. The ladder's own patches also calibrate mm per badness unit for this step when you use the same session (backlit photos only).
 3. **Final uniform sheet** to confirm.
+
+**Binding frame (default on).** A sheet of 0.2 mm patches at different heights tears easily when you peel it. The frame holds it together and is printed entirely at offset 0:
+
+- **Layer 1:** a 3.5 mm band around the ladder (it is also the photo's border), plus 0.9 mm strips between neighbouring patches. Patches are 11.85 mm on a 245 mm bed.
+- **Layer 2:** a 1.8 mm lattice over every seam and over the band. Each patch keeps about 10 mm of clear interior on a 245 mm bed; the layout requires at least 7 mm. It is one extra object, `L_frame`, two layers high. Each rib stands on a layer-1 strip, so nothing floats: Orca prints the ribs as walls and top surface, with no bridges.
+- **No grooves between patches:** the 3MF sets elephant-foot compensation to 0 on every ladder object. It is a per-object setting stored in the 3MF, so your saved profile is not changed. With a profile value of 0.15 mm, Orca shrank each object's first layer by 0.15 mm per side, which left a 0.3 mm groove between neighbouring patches (seen on a real v1.1 print). With the override the beads touch, checked on a real slice. The override is read by OrcaSlicer and Bambu Studio; in other slicers (PrusaSlicer, SuperSlicer), set elephant-foot compensation to 0 for this print yourself.
+- **Analysis** scores only the clear interior of each patch, 2 mm inside the ribs. It also locates the ribs in the photo, which are dark runs near every seam that are at least 10% darker than the brighter patches around them (their centre counts, so wide ribs work too), and moves the scoring windows to match. That corrects corner misregistration of up to `min(4.5, patch/2 − rib/2 − 0.3)` mm (4.5 mm on a 245 mm bed, about 3.4 mm with 9 mm patches). Every zone is reported uncertain and nothing is corrected, rather than reading the ribs as ridges, in two cases:
+  - fewer than 85% of either axis's ribs are found;
+  - the fitted shift is larger than that range;
+  - the non-repeating outer band is not where the fit puts it, which catches a whole-patch error. The band must be at least 3 mm and at least rib/2 + 1.5 mm wide for this check (the defaults: 3.5 mm band, 1.8 mm rib). The fiducial notch is left open.
+
+  The fiducial is read after the windows are moved. If you give the corners yourself and the fiducial is not clearly where they put it (rotated, mirrored or shifted corners), every zone is reported uncertain too. Zones reported uncertain this way get no wider-ladder advice.
+- **Limit:** layer 2 is printed at twice the layer height, so with the frame the highest offset must be at most the layer height − 0.1 mm (+0.10 at 0.2 mm layers). A wider ladder suggested by the analysis respects that limit. To test higher offsets, use `frame: false` or a thicker layer.
+- **Cost:** in Orca on a 245 mm bed the frame raises the estimate from about 51 min / 14 g to about 87 min / 19 g, with the profile's slower first-layer speeds. Orca warns that "L_frame is too close to others"; that check is for printing object by object, and it does not matter for a normal layer-by-layer print.
+- **Turning it off:** `frame: false` (MCP), or untick *Binding frame* in the web UI. That gives the v1.1 geometry: 12.2 mm patches and no band.
+
+Slice with the layer height in the layout (`layer_height`, 0.2 mm by default) for both layers.
 
 How the offsets get into the print: every patch is a separate named object (`L_z<zx>_<zy>_r<i>c<j>_<offset>`, e.g. `L_z1_2_r3c0_p04`). You slice the 3MF with your normal OrcaSlicer profiles (no saved profile changes, no post-processing scripts), and `prepare_ladder_gcode` inserts `SET_GCODE_OFFSET Z_ADJUST=<delta> MOVE=1` lines around each object's G-code:
 
@@ -79,6 +96,7 @@ How the offsets get into the print: every patch is a separate named object (`L_z
 - **Travel:** once a patch exists, every travel outside the patch being printed runs at `max(0, largest offset)`, including patch → brim ear → patch. The nozzle never drags through a patch that was printed higher. This matters when z-hop is off in the profile.
 - **Other extrusions** (brim ears, skirt, purge): at 0, set after the travel to them.
 - **Other commands** (macros between patches): at the lift, so the nozzle is never lowered in place over a fresh patch. Firmware retraction, fan, acceleration and pressure-advance commands are left alone, and relative and absolute extrusion are both tracked.
+- **Frame (`L_frame`):** at 0 like the other extrusions, with the same travel and command rules on layer 1. On layer 2 the nozzle is at twice the layer height. When the layer height ≥ lift + `max(lift, 0.1 mm)` (true for the defaults: 0.2 ≥ 0.08 + 0.1), that clears every patch by the margin, so travels and commands there run as sliced, without lifts. Otherwise they are lifted as on layer 1. This applies to any travel that clears every patch by that margin along its whole path and is not below anything else printed. A move that changes X/Y and Z together (slope lift, a layer-change travel, a spiral lift `G2 Z… I… J…`) is judged by its lower end, because it climbs at a slant. A travel after an object's label never skips the lift, because if that object is excluded, Klipper drops its moves, including its z-hop. A command never skips the lift while the offset is negative. The lift for a travel or command that follows an object's label (with no extrusion since) goes before the first such label, so it happens even when that object is excluded. A wipe after an object's end label is an ordinary travel and runs at the lift; it ends over the patch just printed, so it never counts as moving away before a lower patch.
 - **Bed clearance:** refuses if the lowest patch would print less than 0.08 mm above the bed (first-layer height from the G-code plus the most negative offset).
 
 `Z_ADJUST` is relative, so a base offset from you or a macro is kept. The cumulative adjustment ends at exactly 0: right before the end G-code's first command the nozzle is lifted in place (upward only) and the final reset follows without `MOVE=1`, so the nozzle stays lifted until the end G-code's first absolute Z move and `PRINT_END` runs at your own offset (a macro that sets an absolute `SET_GCODE_OFFSET Z=` works as usual). Without `MOVE`, Klipper applies the change only on the next absolute Z move; if the file has one after that point that goes below the highest patch's Z + the lift, the reset stays at the end of the file instead and the tool warns you. Moves inside macros such as `PRINT_END` can't be seen in the file; they start with the nozzle at the ladder's top, so only a macro that drops to an absolute Z below that before lifting would be a problem. Every original line is kept byte for byte, and a second line-by-line pass over the output re-checks every extrusion, travel and command before the file is written (it shares the line classifier with the planner; the tests add a third, separate check). The tool refuses extra copies or duplicates of a patch and any `SET_GCODE_OFFSET`, `RESTORE_GCODE_STATE`, `M290` or `G92` after the first patch. The lift before the next patch goes before that patch's label, so the lift happens on a move the nozzle really makes even if that object is cancelled with `EXCLUDE_OBJECT` (Klipper drops an excluded object's moves; the offset commands inside it still run).
@@ -87,13 +105,17 @@ Because patches touch, the nozzle overlaps the edge of the neighbouring patch by
 
 **If you cancel a ladder print,** the adjustment in effect stays active in Klipper: run `SET_GCODE_OFFSET Z=<your usual offset>` (normally 0) or `FIRMWARE_RESTART` before the next print. The prepared file starts with a comment saying so.
 
-Labels can be Klipper `EXCLUDE_OBJECT_START/END` (Orca "Exclude objects") or Orca's `; printing object …` comments (Orca "Label objects", on by default for Klipper printers).
+Labels can be Klipper `EXCLUDE_OBJECT_START/END` (Orca "Exclude objects") or Orca's `; printing object …` comments (Orca "Label objects", on by default for Klipper printers). If the G-code uses `EXCLUDE_OBJECT_*` but your `printer.cfg` has no `[exclude_object]` section, Klipper reports `Unknown command` for those lines. The messages are harmless: the print and the offsets are not affected. Add an empty `[exclude_object]` section to `printer.cfg` to silence them; it also lets you cancel single patches. The `prepare_ladder_gcode` summary reminds you of this.
 
-Practicality of the default (400 objects), checked with OrcaSlicer on a 245×245 bed:
+Practicality of the default (400 patches + the frame), checked with OrcaSlicer on a 245×245 bed:
 
-- **Slicing:** import about 2 s, slice about 3 s; estimated print 51 min, 14 g.
-- **G-code:** about 1.5 MB, with 400 `EXCLUDE_OBJECT_DEFINE` lines (63 KB).
-- **Offset lines:** `prepare_ladder_gcode` takes about 40 ms and adds 901 `SET_GCODE_OFFSET` lines (400 apply, 410 travel lifts, 90 base-height resets for brim ears and the purge, 1 final reset).
+- **Slicing:** 2 layers; estimated print 1 h 27 min, 18.8 g (the frame-less v1.1 ladder: 51 min, 14 g).
+- **G-code:** about 3.2 MB.
+- **Offset lines:** `prepare_ladder_gcode` takes about 0.2 s and adds 1717 `SET_GCODE_OFFSET` lines:
+  - 400 apply lines, one per patch;
+  - 817 travel lifts, almost all on layer 1 (the frame's band and strips are printed after the patches);
+  - 498 base-height resets for the frame, brim ears and the purge;
+  - 2 lines at the end.
 
 Each of those lines is a small Z move, so the result depends on your Z axis repeating 0.04 mm steps. Choose the offsets to match: a wider ladder (e.g. `[-0.16, -0.08, 0, 0.08, 0.16]`) needs coarser steps, and analysis suggests one when a zone is out of range.
 
@@ -137,7 +159,7 @@ Claude Desktop, Cursor, or any client with a JSON config:
 |---|---|
 | `correct_mesh(mesh_text, image_path \| image_base64, mode, corners?, rotation?, flip?, session?, max_delta?, mm_per_unit?)` | Corrected `[bed_mesh]` block, delta grid, per-cell class and confidence, and the path of an annotated PNG (also attached as an image) |
 | `get_history(session)` | Stored iterations (and ladder analyses) of a session |
-| `generate_ladder_test(bed_x, bed_y, zones_x?, zones_y?, offsets?, patch_size?, layer_height?, gap?, margin?, out_dir?)` | Writes the ladder 3MF (one named object per patch) and its layout JSON |
+| `generate_ladder_test(bed_x, bed_y, zones_x?, zones_y?, offsets?, patch_size?, layer_height?, gap?, margin?, frame?, band?, strip?, rib?, out_dir?)` | Writes the ladder 3MF (one named object per patch, plus the binding frame `L_frame` unless `frame: false`) and its layout JSON |
 | `prepare_ladder_gcode(gcode_path, layout, out_path?)` | Writes a **new** G-code file with per-patch `SET_GCODE_OFFSET Z_ADJUST=… MOVE=1` lines. Fails and writes nothing when labels are missing, an object is unknown, the layout does not match, the offsets would not return to 0, or any \|offset\| > 0.20 mm. Does not upload or start anything |
 | `analyze_ladder(image_path \| image_base64, layout, mesh_text, corners?, max_delta?, session?)` | Per-zone error (plane fit, confidence, out-of-range direction), mesh delta grid, corrected mesh and annotated PNG; clamp ±0.15 mm by default (max 0.20) |
 | `printer_status` * | Read-only Klipper state, print state and loaded mesh profile |
@@ -173,7 +195,7 @@ bun run compile:all           # darwin-arm64, darwin-x64, linux-x64, windows-x64
 ### Release
 
 1. Bump `version` in `package.json`, then run `bun test`, `bun run typecheck` and `bun scripts/mcp-smoke.ts`.
-2. Run `bun run compile:all`, then `bun scripts/mcp-smoke.ts ./release/klipper-bed-mesh-darwin-arm64`.
-3. `gh release create vX.Y.Z release/* --title vX.Y.Z --notes "..."`
+2. Empty `release/`, run `bun run compile:all` (it also writes `release/SHA256SUMS.txt`), then run `bun scripts/mcp-smoke.ts ./release/klipper-bed-mesh-darwin-arm64`.
+3. `gh release create vX.Y.Z release/* --title vX.Y.Z --notes "..."`. This uploads the binaries and `SHA256SUMS.txt`.
 
 The Vercel project only serves `redirect/index.html`, a static redirect to the releases page. See `vercel.json`.

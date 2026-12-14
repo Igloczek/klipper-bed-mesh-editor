@@ -1,5 +1,7 @@
 /**
- * Synthetic backlit photo of a printed ladder sheet (zones of touching patches), using the v1.0 feature
+ * Synthetic backlit photo of a printed ladder sheet (zones of touching patches,
+ * with the binding frame when the layout has one: band and ribs two layers
+ * thick, so darker against the screen), using the v1.0 feature
  * model: where the nozzle was too HIGH the layer has gaps (bright specks of
  * the screen shining through), where it was too CLOSE it has dark wavy ridges.
  *
@@ -9,7 +11,7 @@
  */
 import { applyHomography, solveHomography, type Point } from "@/core/geometry";
 import { createImage, type RgbaImage } from "@/core/image";
-import type { LadderLayout } from "@/core/ladder/layout";
+import type { LadderLayout, Rect } from "@/core/ladder/layout";
 
 export interface SynthOptions {
   width?: number;
@@ -55,6 +57,7 @@ export function renderLadderPhoto(layout: LadderLayout, closeness: (x: number, y
     const k = st.zy * zonesX + st.zx;
     patchesByZone.set(k, [...(patchesByZone.get(k) ?? []), st]);
   }
+  const inRects = (rs: Rect[] | undefined, x: number, y: number) => !!rs && rs.some((r) => x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1);
   const img = createImage(W, H);
   const screen = [246, 247, 250];
   const sheet = [205, 186, 150];
@@ -68,9 +71,14 @@ export function renderLadderPhoto(layout: LadderLayout, closeness: (x: number, y
       else {
         col = screen;
         const p = applyHomography(h, { x, y });
+        const fr = layout.frame;
         const z = zoneOf(p.x, p.y);
         const st = z && patchesByZone.get(z.zy * zonesX + z.zx)!.find((q) => p.x >= q.rect.x0 && p.x < q.rect.x1 && p.y >= q.rect.y0 && p.y < q.rect.y1);
-        if (st) {
+        if (fr && inRects(fr.layer2, p.x, p.y)) {
+          // Frame: two layers where both are printed (band, rib over a strip or a patch edge).
+          const two = inRects(fr.layer1, p.x, p.y) || st;
+          col = sheet.map((v) => v * (two ? 0.62 : 0.85));
+        } else if (st) {
           const blank = opts.blankZones?.some(([bx, by]) => bx === st.zx && by === st.zy);
           const err = blank ? 0 : st.offset - closeness(p.x, p.y); // > 0: nozzle too high
           let f = 1;

@@ -78,6 +78,7 @@ export interface LadderLayoutJson {
   params: { bedX: number; bedY: number; zonesX: number; zonesY: number; offsets: number[]; layerHeight: number };
   patch: number;
   patches: unknown[];
+  frame?: unknown;
   [k: string]: unknown;
 }
 
@@ -88,6 +89,8 @@ export interface LadderGenerateParams {
   zonesY?: number;
   offsets?: number[];
   patchSize?: number;
+  /** Binding frame (outer band + layer-2 lattice at offset 0) so the sheet peels in one piece. Default true. */
+  frame?: boolean;
 }
 
 export async function ladderGenerate(p: LadderGenerateParams): Promise<{ layout: LadderLayoutJson; threemf: string }> {

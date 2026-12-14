@@ -1,9 +1,11 @@
 /**
  * Minimal 3MF writer for the ladder test: one named object per patch, each a
- * 12-triangle box at its bed position (Z = 0..layerHeight). The archive is a
- * stored (uncompressed) ZIP, so there are no dependencies.
+ * 12-triangle box at its bed position (Z = 0..layerHeight), plus the binding
+ * frame `L_frame` (two layers: band + seam strips, then band + wider ribs) as
+ * one watertight mesh. The archive is a stored (uncompressed) ZIP, so there
+ * are no dependencies.
  */
-import type { LadderLayout, Rect } from "./layout";
+import type { LadderFrame, LadderLayout, Rect } from "./layout";
 
 const CRC_TABLE = (() => {
   const t = new Uint32Array(256);
@@ -119,6 +121,71 @@ function boxMesh(r: Rect, h: number, cx: number, cy: number): string {
     .join("")}</triangles></mesh>`;
 }
 
+const inside = (rs: Rect[], x: number, y: number) => rs.some((r) => x > r.x0 && x < r.x1 && y > r.y0 && y < r.y1);
+
+/**
+ * Indexed triangle mesh of the frame: a solid of voxels on the rectilinear
+ * grid of every rect edge, two layers high (layer1 footprint at z 0..h,
+ * layer2 at h..2h). Only faces between a solid and an empty voxel are kept,
+ * so every edge is shared by exactly two triangles (layer1 ⊆ layer2 and the
+ * holes never touch at a corner, so no edge is shared by four).
+ */
+export function frameMeshData(frame: LadderFrame, layerHeight: number) {
+  const xs = [...new Set(frame.layer2.flatMap((r) => [r.x0, r.x1]).concat(frame.layer1.flatMap((r) => [r.x0, r.x1])))].sort((a, b) => a - b);
+  const ys = [...new Set(frame.layer2.flatMap((r) => [r.y0, r.y1]).concat(frame.layer1.flatMap((r) => [r.y0, r.y1])))].sort((a, b) => a - b);
+  const zs = [0, layerHeight, 2 * layerHeight];
+  const nx = xs.length - 1;
+  const ny = ys.length - 1;
+  const solid = new Uint8Array(nx * ny * 2);
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      const cx = (xs[i] + xs[i + 1]) / 2;
+      const cy = (ys[j] + ys[j + 1]) / 2;
+      solid[(0 * ny + j) * nx + i] = inside(frame.layer1, cx, cy) ? 1 : 0;
+      solid[(1 * ny + j) * nx + i] = inside(frame.layer2, cx, cy) ? 1 : 0;
+    }
+  }
+  const at = (i: number, j: number, k: number) => (i < 0 || j < 0 || k < 0 || i >= nx || j >= ny || k >= 2 ? 0 : solid[(k * ny + j) * nx + i]);
+  const vid = new Map<number, number>();
+  const verts: [number, number, number][] = [];
+  const v = (i: number, j: number, k: number) => {
+    const key = (k * (ny + 1) + j) * (nx + 1) + i;
+    let id = vid.get(key);
+    if (id === undefined) {
+      id = verts.length;
+      vid.set(key, id);
+      verts.push([xs[i], ys[j], zs[k]]);
+    }
+    return id;
+  };
+  const tris: [number, number, number][] = [];
+  // Quad a,b,c,d counter-clockwise seen from outside.
+  const quad = (a: number, b: number, c: number, d: number) => {
+    tris.push([a, b, c], [a, c, d]);
+  };
+  for (let k = 0; k < 2; k++) {
+    for (let j = 0; j < ny; j++) {
+      for (let i = 0; i < nx; i++) {
+        if (!at(i, j, k)) continue;
+        if (!at(i, j, k - 1)) quad(v(i, j, k), v(i, j + 1, k), v(i + 1, j + 1, k), v(i + 1, j, k)); // bottom (-z)
+        if (!at(i, j, k + 1)) quad(v(i, j, k + 1), v(i + 1, j, k + 1), v(i + 1, j + 1, k + 1), v(i, j + 1, k + 1)); // top (+z)
+        if (!at(i, j - 1, k)) quad(v(i, j, k), v(i + 1, j, k), v(i + 1, j, k + 1), v(i, j, k + 1)); // front (-y)
+        if (!at(i, j + 1, k)) quad(v(i, j + 1, k), v(i, j + 1, k + 1), v(i + 1, j + 1, k + 1), v(i + 1, j + 1, k)); // back (+y)
+        if (!at(i - 1, j, k)) quad(v(i, j, k), v(i, j, k + 1), v(i, j + 1, k + 1), v(i, j + 1, k)); // left (-x)
+        if (!at(i + 1, j, k)) quad(v(i + 1, j, k), v(i + 1, j + 1, k), v(i + 1, j + 1, k + 1), v(i + 1, j, k + 1)); // right (+x)
+      }
+    }
+  }
+  return { verts, tris };
+}
+
+function frameMesh(frame: LadderFrame, layerHeight: number, cx: number, cy: number): string {
+  const { verts, tris } = frameMeshData(frame, layerHeight);
+  return `<mesh><vertices>${verts
+    .map(([x, y, z]) => `<vertex x="${fmt(x - cx)}" y="${fmt(y - cy)}" z="${fmt(z)}"/>`)
+    .join("")}</vertices><triangles>${tris.map(([a, b, c]) => `<triangle v1="${a}" v2="${b}" v3="${c}"/>`).join("")}</triangles></mesh>`;
+}
+
 const xmlEsc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
 
 export function ladderModelXml(layout: LadderLayout): string {
@@ -132,6 +199,13 @@ export function ladderModelXml(layout: LadderLayout): string {
     objects.push(`<object id="${id}" name="${xmlEsc(s.name)}" type="model">${boxMesh(s.rect, h, cx, cy)}</object>`);
     items.push(`<item objectid="${id}" transform="1 0 0 0 1 0 0 0 1 ${fmt(cx)} ${fmt(cy)} 0" printable="1"/>`);
   });
+  if (layout.frame) {
+    const id = layout.patches.length + 1;
+    const cx = (layout.sheet.x0 + layout.sheet.x1) / 2;
+    const cy = (layout.sheet.y0 + layout.sheet.y1) / 2;
+    objects.push(`<object id="${id}" name="${xmlEsc(layout.frame.name)}" type="model">${frameMesh(layout.frame, h, cx, cy)}</object>`);
+    items.push(`<item objectid="${id}" transform="1 0 0 0 1 0 0 0 1 ${fmt(cx)} ${fmt(cy)} 0" printable="1"/>`);
+  }
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">',
@@ -143,13 +217,36 @@ export function ladderModelXml(layout: LadderLayout): string {
   ].join("\n");
 }
 
+/**
+ * Per-object settings Orca/Bambu read from `Metadata/model_settings.config`
+ * (they live in the project, never in a saved profile). Elephant-foot
+ * compensation shrinks every object's first layer by its value on each side:
+ * with touching objects that opens a 2 × value gap between all patches (and
+ * the frame's strips), which the real v1.1 print showed as grooves. 0 keeps
+ * the patches and strips touching.
+ */
+export const LADDER_OBJECT_SETTINGS: Record<string, string> = { elefant_foot_compensation: "0" };
+
+export function ladderModelSettingsXml(layout: LadderLayout): string {
+  const names = [...layout.patches.map((p) => p.name), ...(layout.frame ? [layout.frame.name] : [])];
+  const meta = Object.entries(LADDER_OBJECT_SETTINGS)
+    .map(([k, v]) => `<metadata key="${k}" value="${xmlEsc(v)}"/>`)
+    .join("");
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    "<config>",
+    ...names.map((n, i) => `<object id="${i + 1}"><metadata key="name" value="${xmlEsc(n)}"/>${meta}</object>`),
+    "</config>",
+  ].join("\n");
+}
+
 export function ladder3mf(layout: LadderLayout): Uint8Array {
   const enc = new TextEncoder();
   const contentTypes =
     '<?xml version="1.0" encoding="UTF-8"?>\n<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
     '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
     '<Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>' +
-    '<Default Extension="json" ContentType="application/json"/></Types>';
+    '<Default Extension="json" ContentType="application/json"/><Default Extension="config" ContentType="text/xml"/></Types>';
   const rels =
     '<?xml version="1.0" encoding="UTF-8"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
     '<Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>';
@@ -158,5 +255,6 @@ export function ladder3mf(layout: LadderLayout): Uint8Array {
     { name: "_rels/.rels", data: enc.encode(rels) },
     { name: "3D/3dmodel.model", data: enc.encode(ladderModelXml(layout)) },
     { name: "Metadata/ladder_layout.json", data: enc.encode(JSON.stringify(layout)) },
+    { name: "Metadata/model_settings.config", data: enc.encode(ladderModelSettingsXml(layout)) },
   ]);
 }

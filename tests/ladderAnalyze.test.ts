@@ -1,10 +1,13 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import { parseMeshText } from "@/core/correct";
 import { analyzeLadder, fitZone, isotonic, widerOffsets, zoneCrossing, zonesToMesh, type ZonePlane, type ZoneSample } from "@/core/ladder/analyze";
 import { latinSquare } from "@/core/ladder/layout";
 import { generateLayout } from "@/core/ladder/layout";
 import { fixtureText } from "./helpers/fixtures";
 import { renderLadderPhoto, type SynthOptions } from "./helpers/ladderSynth";
+
+// Rendering and analysing a synthetic photo takes seconds per test (more on a loaded machine).
+setDefaultTimeout(120_000);
 
 const OFFSETS = [-0.08, -0.04, 0, 0.04, 0.08];
 const mesh = parseMeshText(fixtureText("mesh-test7.cfg"));
@@ -59,9 +62,16 @@ describe("ladder sign convention", () => {
     const deep = widerOffsets(OFFSETS, true, false, 0.2);
     expect(Math.min(...deep)).toBeGreaterThanOrEqual(-0.12 - 1e-9);
     expect(new Set(deep).size).toBe(5);
-    expect(() => generateLayout({ bedX: 245, bedY: 245, offsets: deep })).not.toThrow();
+    expect(() => generateLayout({ bedX: 245, bedY: 245, offsets: deep, frame: false })).not.toThrow();
     const both = widerOffsets(OFFSETS, true, true, 0.2);
-    expect(() => generateLayout({ bedX: 245, bedY: 245, offsets: both })).not.toThrow();
+    expect(() => generateLayout({ bedX: 245, bedY: 245, offsets: both, frame: false })).not.toThrow();
+    // With the binding frame the highest offset stays <= layer height - 0.1, so the suggestion is printable.
+    for (const [lo, hi] of [[true, false], [false, true], [true, true]] as const) {
+      const f = widerOffsets(OFFSETS, lo, hi, 0.2, true);
+      expect(Math.max(...f)).toBeLessThanOrEqual(0.1 + 1e-9);
+      expect(new Set(f).size).toBe(5);
+      expect(() => generateLayout({ bedX: 245, bedY: 245, offsets: f })).not.toThrow();
+    }
   });
 });
 
@@ -192,6 +202,140 @@ describe("analyze_ladder on a synthetic backlit photo", () => {
     expect(out.points[3][7]).toBeCloseTo(mesh.points[3][7] + r.deltas[3][7], 6);
   });
 
+  it("the default layout has the binding frame (rendered in the photo, masked out of patch scoring)", () => {
+    expect(layout.frame).not.toBeNull();
+    expect(layout.patches.every((p) => p.clear.x1 - p.clear.x0 >= 10)).toBe(true);
+  });
+
+  it("re-registers on the frame's lattice: 2-3 mm of corner misregistration still reads correctly", () => {
+    const img = renderLadderPhoto(layout, field);
+    // The synthetic sheet spans about 1250 px for 252 mm. Shift three corners by 2 and by 3 mm.
+    const pxPerMm = 1250 / (layout.sheet.x1 - layout.sheet.x0);
+    for (const corners of [2, 3].flatMap((mm) => {
+      const d = mm * pxPerMm;
+      return [
+        { frontLeft: { x: 260 + d, y: 1400 }, frontRight: { x: 1560, y: 1380 }, backRight: { x: 1500, y: 110 + d }, backLeft: { x: 300 + d, y: 90 + d } },
+        { frontLeft: { x: 260 - d, y: 1400 - d }, frontRight: { x: 1560 - d, y: 1380 }, backRight: { x: 1500, y: 110 }, backLeft: { x: 300, y: 90 - d } },
+      ];
+    })) {
+      const r = analyzeLadder({ image: img, layout, mesh, corners, annotate: false });
+      expect(r.cornersSource).toBe("manual");
+      expect(r.registration?.applied).toBe(true);
+      expect(r.registration!.maxShiftMm).toBeGreaterThan(1.5);
+      expect(r.summary.uncertain).toBe(0);
+      let maxErr = 0;
+      for (const z of r.zones) {
+        const zr = layout.zones.find((q) => q.zx === z.zx && q.zy === z.zy)!;
+        maxErr = Math.max(maxErr, Math.abs(field(zr.cx, zr.cy) - z.delta));
+      }
+      expect(maxErr).toBeLessThanOrEqual(step / 2);
+    }
+  });
+
+  it("corners too far off, or a whole patch off (the lattice repeats): every zone uncertain, no silent wrong correction", () => {
+    const img = renderLadderPhoto(layout, field);
+    const ppm = 1250 / (layout.sheet.x1 - layout.sheet.x0);
+    const shift = (mx: number, my: number) => {
+      const dx = mx * ppm;
+      const dy = my * ppm;
+      return { frontLeft: { x: 260 + dx, y: 1400 + dy }, frontRight: { x: 1560 + dx, y: 1380 + dy }, backRight: { x: 1500 + dx, y: 110 + dy }, backLeft: { x: 300 + dx, y: 90 + dy } };
+    };
+    for (const [mx, my, why] of [
+      [4.5, 4.5, /only \d+ of \d+ frame ribs found/],
+      [8, 0, /only \d+ of \d+ frame ribs found/],
+      [0, 8, /only \d+ of \d+ frame ribs found/],
+      [layout.patch, 0, /outer band is not where/],
+      [0, layout.patch, /outer band is not where/],
+    ] as const) {
+      const r = analyzeLadder({ image: img, layout, mesh, corners: shift(mx, my), annotate: false });
+      expect(r.registration?.applied).toBe(false);
+      expect(r.summary.uncertain).toBe(r.zones.length);
+      expect(r.deltas.flat().every((v) => v === 0)).toBe(true);
+      expect(r.suggestion).toMatch(why);
+    }
+  });
+
+  it("manual corners rotated or mirrored (the lattice is symmetric): the fiducial disagrees, every zone uncertain", () => {
+    const img = renderLadderPhoto(layout, field);
+    const c = { frontLeft: { x: 260, y: 1400 }, frontRight: { x: 1560, y: 1380 }, backRight: { x: 1500, y: 110 }, backLeft: { x: 300, y: 90 } };
+    for (const wrong of [
+      { frontLeft: c.backLeft, frontRight: c.frontLeft, backRight: c.frontRight, backLeft: c.backRight }, // 90°
+      { frontLeft: c.backRight, frontRight: c.backLeft, backRight: c.frontLeft, backLeft: c.frontRight }, // 180°
+      { frontLeft: c.frontRight, frontRight: c.frontLeft, backRight: c.backLeft, backLeft: c.backRight }, // mirrored
+    ]) {
+      const r = analyzeLadder({ image: img, layout, mesh, corners: wrong, annotate: false });
+      expect(r.orientation.agreesWithCorners).toBe(false);
+      expect(r.summary.uncertain).toBe(r.zones.length);
+      expect(r.deltas.flat().every((v) => v === 0)).toBe(true);
+      expect(r.suggestion).toMatch(/rotated, mirrored or shifted/);
+    }
+    // The right corners still agree.
+    expect(analyzeLadder({ image: img, layout, mesh, corners: c, annotate: false }).orientation.agreesWithCorners).toBe(true);
+  });
+
+  it("narrowest allowed band (3 mm): a whole-cell corner error is still refused; narrower bands are refused at generation", () => {
+    expect(() => generateLayout({ bedX: 245, bedY: 245, band: 2 })).toThrow(/band/);
+    const narrow = generateLayout({ bedX: 245, bedY: 245, band: 3 });
+    const img = renderLadderPhoto(narrow, field);
+    const ppm = 1250 / (narrow.sheet.x1 - narrow.sheet.x0);
+    for (const [mx, my] of [[0, narrow.patch], [narrow.patch, 0], [0, -narrow.patch]]) {
+      const dx = mx * ppm;
+      const dy = my * ppm;
+      const corners = { frontLeft: { x: 260 + dx, y: 1400 + dy }, frontRight: { x: 1560 + dx, y: 1380 + dy }, backRight: { x: 1500 + dx, y: 110 + dy }, backLeft: { x: 300 + dx, y: 90 + dy } };
+      const r = analyzeLadder({ image: img, layout: narrow, mesh, corners, annotate: false });
+      // Refused by the lattice registration itself (the band check), not only by the fiducial.
+      expect(r.registration?.applied).toBe(false);
+      expect(r.summary.uncertain).toBe(r.zones.length);
+      expect(r.deltas.flat().every((v) => v === 0)).toBe(true);
+    }
+  });
+
+  it("wide custom ribs still register a 2 mm misregistration", () => {
+    const wide = generateLayout({ bedX: 245, bedY: 245, strip: 3, rib: 4.5, band: 3.75 });
+    const img = renderLadderPhoto(wide, field);
+    const d = 2 * (1250 / (wide.sheet.x1 - wide.sheet.x0));
+    const corners = { frontLeft: { x: 260 + d, y: 1400 }, frontRight: { x: 1560, y: 1380 }, backRight: { x: 1500, y: 110 + d }, backLeft: { x: 300 + d, y: 90 + d } };
+    const r = analyzeLadder({ image: img, layout: wide, mesh, corners, annotate: false });
+    expect(r.registration?.applied).toBe(true);
+    expect(r.summary.uncertain).toBe(0);
+  });
+
+  it("wide ribs at the narrowest band they allow: a whole-cell corner error is refused, no edge advice", () => {
+    expect(() => generateLayout({ bedX: 245, bedY: 245, zonesX: 3, zonesY: 3, strip: 3, rib: 5.4, band: 3 })).toThrow(/band must be at least rib\/2/);
+    const wide = generateLayout({ bedX: 245, bedY: 245, zonesX: 3, zonesY: 3, strip: 3, rib: 5.4, band: 4.2 });
+    const img = renderLadderPhoto(wide, field);
+    const ppm = 1250 / (wide.sheet.x1 - wide.sheet.x0);
+    for (const [mx, my] of [[0, -wide.patch], [0, wide.patch], [wide.patch, 0], [-wide.patch, 0]]) {
+      const dx = mx * ppm;
+      const dy = my * ppm;
+      const corners = { frontLeft: { x: 260 + dx, y: 1400 + dy }, frontRight: { x: 1560 + dx, y: 1380 + dy }, backRight: { x: 1500 + dx, y: 110 + dy }, backLeft: { x: 300 + dx, y: 90 + dy } };
+      const r = analyzeLadder({ image: img, layout: wide, mesh, corners, annotate: false });
+      expect(r.registration?.applied).toBe(false);
+      expect(r.registration?.note ?? "").toMatch(/outer band is not where/);
+      expect(r.summary.uncertain).toBe(r.zones.length);
+      expect(r.deltas.flat().every((v) => v === 0)).toBe(true);
+      expect(r.zones.every((z) => z.edge === undefined && z.direction === undefined)).toBe(true);
+      expect(r.suggestion ?? "").not.toMatch(/Apply this correction/);
+    }
+    // The right corners still register and agree.
+    const ok = analyzeLadder({ image: img, layout: wide, mesh, corners: { frontLeft: { x: 260, y: 1400 }, frontRight: { x: 1560, y: 1380 }, backRight: { x: 1500, y: 110 }, backLeft: { x: 300, y: 90 } }, annotate: false });
+    expect(ok.registration?.applied).toBe(true);
+    expect(ok.orientation.agreesWithCorners).toBe(true);
+    expect(ok.summary.uncertain).toBe(0);
+  });
+
+  it("without the frame (v1.1 geometry) the field is recovered too", () => {
+    const plain = generateLayout({ bedX: 245, bedY: 245, frame: false });
+    const r = analyzeLadder({ image: renderLadderPhoto(plain, field), layout: plain, mesh, annotate: false });
+    expect(r.cornersSource).toBe("auto");
+    let maxErr = 0;
+    for (const z of r.zones) {
+      const zr = plain.zones.find((q) => q.zx === z.zx && q.zy === z.zy)!;
+      maxErr = Math.max(maxErr, Math.abs(field(zr.cx, zr.cy) - z.delta));
+    }
+    expect(maxErr).toBeLessThanOrEqual(step / 2);
+  });
+
   it("finds the orientation from the fiducial when the sheet is rotated 90°", () => {
     // Bed front on the image's left side.
     check({
@@ -219,6 +363,14 @@ describe("analyze_ladder on a synthetic backlit photo", () => {
     expect(r.zones.every((z) => z.direction === "raise" && z.delta === 0.08)).toBe(true);
     expect(r.suggestion).toMatch(/wider ladder/);
     expect(r.summary.maxRaise).toBe(0.08);
+  });
+
+  it("with the frame at its offset limit, says it cannot go higher instead of suggesting the same ladder", () => {
+    const top = generateLayout({ bedX: 245, bedY: 245, offsets: [-0.1, -0.05, 0, 0.05, 0.1] });
+    const r = analyzeLadder({ image: renderLadderPhoto(top, () => 0.2), layout: top, mesh, annotate: false });
+    expect(r.zones.every((z) => (z.direction ?? z.edge) === "raise")).toBe(true);
+    expect(r.suggestion).not.toMatch(/wider ladder/);
+    expect(r.suggestion).toMatch(/cannot go higher with the binding frame.*frame: false/);
   });
 
   it("flags zones just past the ladder's end (not bracketed) and still suggests widening", () => {

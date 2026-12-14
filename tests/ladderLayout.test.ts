@@ -3,7 +3,26 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultZones, generateLayout, latinSquare, offsetCode, parsePatchName, patchName, validateLayout } from "@/core/ladder/layout";
-import { ladder3mf, unzipStore } from "@/core/ladder/threemf";
+import { frameMeshData, ladder3mf, unzipStore } from "@/core/ladder/threemf";
+import type { Rect } from "@/core/ladder/layout";
+
+/** Exact area of a union of axis-aligned rects (coordinate compression). */
+function unionArea(rs: Rect[]): number {
+  const xs = [...new Set(rs.flatMap((r) => [r.x0, r.x1]))].sort((a, b) => a - b);
+  const ys = [...new Set(rs.flatMap((r) => [r.y0, r.y1]))].sort((a, b) => a - b);
+  let a = 0;
+  for (let i = 0; i + 1 < xs.length; i++) {
+    for (let j = 0; j + 1 < ys.length; j++) {
+      const cx = (xs[i] + xs[i + 1]) / 2;
+      const cy = (ys[j] + ys[j + 1]) / 2;
+      if (rs.some((r) => cx > r.x0 && cx < r.x1 && cy > r.y0 && cy < r.y1)) a += (xs[i + 1] - xs[i]) * (ys[j + 1] - ys[j]);
+    }
+  }
+  return a;
+}
+const area = (r: Rect) => (r.x1 - r.x0) * (r.y1 - r.y0);
+const overlaps = (a: Rect, b: Rect) => a.x0 < b.x1 - 1e-9 && a.x1 > b.x0 + 1e-9 && a.y0 < b.y1 - 1e-9 && a.y1 > b.y0 + 1e-9;
+const contains = (rs: Rect[], x: number, y: number) => rs.some((r) => x >= r.x0 - 1e-9 && x <= r.x1 + 1e-9 && y >= r.y0 - 1e-9 && y <= r.y1 + 1e-9);
 
 describe("ladder naming", () => {
   it("encodes zone, patch position and offset", () => {
@@ -48,8 +67,8 @@ describe("Latin squares", () => {
   });
 });
 
-describe("ladder layout (default: 4×4 zones of 5×5 patches)", () => {
-  const l = generateLayout({ bedX: 245, bedY: 245 });
+describe("ladder layout without the frame (v1.1 geometry: 4×4 zones of 5×5 patches)", () => {
+  const l = generateLayout({ bedX: 245, bedY: 245, frame: false });
   it("covers the bed with touching patches in square zones", () => {
     expect(l.patches.length).toBe(400);
     expect(l.patch).toBe(12.2);
@@ -70,7 +89,7 @@ describe("ladder layout (default: 4×4 zones of 5×5 patches)", () => {
     expect(l.zones[4].rect.y0).toBe(l.zones[0].rect.y1);
   });
   it("non-square bed: one centred block, the spare room goes to the margins (never between zones)", () => {
-    const p = generateLayout({ bedX: 250, bedY: 210 });
+    const p = generateLayout({ bedX: 250, bedY: 210, frame: false });
     expect(p.patch).toBe(10.45);
     for (let zx = 1; zx < 4; zx++) expect(p.zones[zx].rect.x0).toBe(p.zones[zx - 1].rect.x1);
     expect(p.sheet.x1 - p.sheet.x0).toBeCloseTo(4 * 5 * 10.45, 6);
@@ -98,7 +117,7 @@ describe("ladder layout (default: 4×4 zones of 5×5 patches)", () => {
     }
   });
   it("is configurable (zones, order, offsets, patch size)", () => {
-    const c = generateLayout({ bedX: 300, bedY: 220, zonesX: 3, zonesY: 2, offsets: [0.06, -0.06, 0], patchSize: 15, gap: 2, margin: 2, layerHeight: 0.25 });
+    const c = generateLayout({ bedX: 300, bedY: 220, zonesX: 3, zonesY: 2, offsets: [0.06, -0.06, 0], patchSize: 15, gap: 2, margin: 2, layerHeight: 0.25, frame: false });
     expect(c.patches.length).toBe(3 * 2 * 9);
     expect(c.params.offsets).toEqual([-0.06, 0, 0.06]);
     expect(c.patch).toBe(15);
@@ -129,8 +148,99 @@ describe("ladder layout (default: 4×4 zones of 5×5 patches)", () => {
     bad.patches[3].offset = 0.5;
     expect(() => validateLayout(bad)).toThrow(/does not match/);
     expect(() => validateLayout({ kind: "x" })).toThrow(/Not a ladder layout/);
-    expect(() => validateLayout({ ...l, version: 2 })).toThrow(/version/);
+    expect(() => validateLayout({ ...l, version: 3 })).toThrow(/version/);
     expect(() => validateLayout({ ...l, params: { ...l.params, foo: "x" } })).toThrow(/Unknown ladder parameter/);
+  });
+});
+
+describe("ladder layout with the binding frame (default)", () => {
+  const l = generateLayout({ bedX: 245, bedY: 245 });
+  const f = l.frame!;
+  const { strip, rib, band } = l.params;
+  it("default zone counts always fit, with and without the frame (small beds get fewer zones)", () => {
+    for (const frame of [true, false]) {
+      for (const [x, y] of [[100, 100], [120, 120], [150, 150], [180, 180], [200, 200], [220, 220], [245, 245], [300, 180], [350, 350], [500, 500]]) {
+        const z = defaultZones(x, y, { frame });
+        expect(() => generateLayout({ bedX: x, bedY: y, frame, ...z })).not.toThrow();
+      }
+    }
+    expect(defaultZones(245, 245)).toEqual({ zonesX: 4, zonesY: 4 });
+    expect(defaultZones(180, 180)).toEqual({ zonesX: 3, zonesY: 3 });
+  });
+  it("refuses offsets the frame's second layer would not clear, and patches too small for the ribs", () => {
+    // Layer 2 at 2 × 0.2 = 0.4 must stay 0.1 above the highest patch top (0.2 + offset).
+    expect(() => generateLayout({ bedX: 245, bedY: 245, offsets: [-0.1, 0, 0.12] })).toThrow(/highest offset/);
+    expect(() => generateLayout({ bedX: 245, bedY: 245, offsets: [-0.1, 0, 0.1] })).not.toThrow();
+    expect(() => generateLayout({ bedX: 245, bedY: 245, offsets: [-0.1, 0, 0.12], frame: false })).not.toThrow();
+    expect(() => generateLayout({ bedX: 245, bedY: 245, layerHeight: 0.12, offsets: [-0.04, 0, 0.04] })).toThrow(/highest offset/);
+    // Clear interior (patch − rib) at least 7 mm.
+    expect(() => generateLayout({ bedX: 245, bedY: 245, patchSize: 8.5 })).toThrow(/clear of/);
+    expect(() => generateLayout({ bedX: 245, bedY: 245, patchSize: 8.8 })).not.toThrow();
+  });
+  it("is on by default: band around the block, patches sized to leave room for it", () => {
+    expect(l.params.frame).toBe(true);
+    expect(f.name).toBe("L_frame");
+    expect(l.patches.length).toBe(400);
+    expect(l.patch).toBe(11.85);
+    expect(l.sheet).toEqual({ x0: 0.5, y0: 0.5, x1: 244.5, y1: 244.5 });
+    expect(l.block).toEqual({ x0: 0.5 + band, y0: 0.5 + band, x1: 244.5 - band, y1: 244.5 - band });
+    expect(f.height).toBeCloseTo(2 * l.params.layerHeight, 9);
+  });
+  it("layer 1: patches + strips + band tile the whole sheet without overlap (only the fiducial is empty)", () => {
+    for (const p of l.patches) for (const r of f.layer1) expect(overlaps(p.rect, r)).toBe(false);
+    const a1 = unionArea(f.layer1);
+    const ap = l.patches.reduce((s, p) => s + area(p.rect), 0);
+    expect(a1 + ap + area(l.fiducial)).toBeCloseTo(area(l.sheet), 3);
+    // Neighbouring patches are one strip apart and touch it.
+    const a = l.patches.find((s) => s.zx === 1 && s.zy === 1 && s.i === 2 && s.j === 4)!;
+    const b = l.patches.find((s) => s.zx === 2 && s.zy === 1 && s.i === 2 && s.j === 0)!;
+    expect(b.rect.x0 - a.rect.x1).toBeCloseTo(strip, 6);
+    expect(contains(f.layer1, (a.rect.x1 + b.rect.x0) / 2, (a.rect.y0 + a.rect.y1) / 2)).toBe(true);
+  });
+  it("layer 2: band and ribs over every seam, lying on both patches' edges; the clear interior is untouched", () => {
+    // layer 1 is inside layer 2 (every rib stands on its strip: no bridge over air)
+    expect(unionArea([...f.layer1, ...f.layer2])).toBeCloseTo(unionArea(f.layer2), 3);
+    for (const p of l.patches) {
+      for (const r of f.layer2) expect(overlaps(p.clear, r)).toBe(false);
+      expect(p.clear.x1 - p.clear.x0).toBeCloseTo(l.patch - rib, 6);
+      // Every edge of the printed patch is covered by layer 2 (bonded), over a band of (rib - strip)/2.
+      const mx = (p.rect.x0 + p.rect.x1) / 2;
+      const my = (p.rect.y0 + p.rect.y1) / 2;
+      for (const [x, y] of [[p.rect.x0 + 0.01, my], [p.rect.x1 - 0.01, my], [mx, p.rect.y0 + 0.01]]) expect(contains(f.layer2, x, y)).toBe(true);
+    }
+    expect(l.patch - rib).toBeGreaterThanOrEqual(10);
+  });
+  it("keeps the fiducial: an empty hole inside the sheet, not covered by the frame", () => {
+    const fd = l.fiducial;
+    expect(fd.x0).toBeGreaterThan(l.block.x0);
+    for (const r of f.layer1) expect(overlaps(fd, r)).toBe(false);
+    for (const p of l.patches) expect(overlaps(p.rect, fd)).toBe(false);
+    // The ribs only reach (rib - strip)/2 into it; its middle stays open.
+    const mid = { x: (fd.x0 + fd.x1) / 2, y: (fd.y0 + fd.y1) / 2 };
+    expect(contains(f.layer2, mid.x, mid.y)).toBe(false);
+  });
+  it("rejects a frame with gaps between zones or ribs no wider than the strips", () => {
+    expect(() => generateLayout({ bedX: 245, bedY: 245, gap: 1 })).toThrow(/gap must be 0/);
+    expect(() => generateLayout({ bedX: 245, bedY: 245, strip: 1.2, rib: 1.4 })).toThrow(/rib/);
+    expect(() => generateLayout({ bedX: 245, bedY: 245, frame: "yes" as unknown as boolean })).toThrow(/frame/);
+  });
+  it("frame mesh is closed and consistently oriented; its volume is layer height × (layer-1 + layer-2 area)", () => {
+    const { verts, tris } = frameMeshData(f, l.params.layerHeight);
+    const edges = new Map<string, number>();
+    let vol = 0;
+    for (const [a, b, c] of tris) {
+      for (const [p, q] of [[a, b], [b, c], [c, a]]) edges.set(`${p},${q}`, (edges.get(`${p},${q}`) ?? 0) + 1);
+      const [A, B, C] = [verts[a], verts[b], verts[c]];
+      vol += (A[0] * (B[1] * C[2] - B[2] * C[1]) - A[1] * (B[0] * C[2] - B[2] * C[0]) + A[2] * (B[0] * C[1] - B[1] * C[0])) / 6;
+    }
+    for (const [k, n] of edges) {
+      const [p, q] = k.split(",");
+      expect(n).toBe(1);
+      expect(edges.get(`${q},${p}`)).toBe(1);
+    }
+    expect(vol).toBeCloseTo(l.params.layerHeight * (unionArea(f.layer1) + unionArea(f.layer2)), 1);
+    expect(Math.min(...verts.map((v) => v[2]))).toBe(0);
+    expect(Math.max(...verts.map((v) => v[2]))).toBeCloseTo(f.height, 9);
   });
 });
 
@@ -138,12 +248,21 @@ describe("ladder 3MF", () => {
   const l = generateLayout({ bedX: 245, bedY: 245 });
   const zip = ladder3mf(l);
   const files = unzipStore(zip);
-  it("is a 3MF package with one named, placed object per patch", () => {
-    expect([...files.keys()]).toEqual(["[Content_Types].xml", "_rels/.rels", "3D/3dmodel.model", "Metadata/ladder_layout.json"]);
+  it("is a 3MF package with one named, placed object per patch, plus the frame", () => {
+    expect([...files.keys()]).toEqual(["[Content_Types].xml", "_rels/.rels", "3D/3dmodel.model", "Metadata/ladder_layout.json", "Metadata/model_settings.config"]);
+    // Per-object elephant-foot compensation 0 (Orca reads it on import; checked on a real slice: patch beads touch instead of
+    // leaving a 2 × 0.15 mm groove), for every patch and the frame, matched to the model's object ids and names.
+    const cfg = new TextDecoder().decode(files.get("Metadata/model_settings.config"));
+    const objs = [...cfg.matchAll(/<object id="(\d+)"><metadata key="name" value="([^"]+)"\/><metadata key="elefant_foot_compensation" value="0"\/><\/object>/g)];
+    expect(objs.length).toBe(l.patches.length + (l.frame ? 1 : 0));
+    const model = new TextDecoder().decode(files.get("3D/3dmodel.model"));
+    for (const [, id, name] of objs) expect(model).toContain(`<object id="${id}" name="${name}" type="model">`);
     const xml = new TextDecoder().decode(files.get("3D/3dmodel.model"));
     const names = [...xml.matchAll(/<object id="\d+" name="([^"]+)"/g)].map((m) => m[1]);
-    expect(names).toEqual(l.patches.map((s) => s.name));
-    expect((xml.match(/<triangle /g) ?? []).length).toBe(12 * l.patches.length);
+    expect(names).toEqual([...l.patches.map((s) => s.name), "L_frame"]);
+    expect((xml.match(/<triangle /g) ?? []).length).toBe(12 * l.patches.length + frameMeshData(l.frame!, l.params.layerHeight).tris.length);
+    const noFrame = new TextDecoder().decode(unzipStore(ladder3mf(generateLayout({ bedX: 245, bedY: 245, frame: false }))).get("3D/3dmodel.model"));
+    expect([...noFrame.matchAll(/name="(L_frame)"/g)].length).toBe(0);
     const s0 = l.patches[0];
     const t = xml.match(/<item objectid="1" transform="([^"]+)"/)![1].split(" ").map(Number);
     expect(t[9]).toBeCloseTo((s0.rect.x0 + s0.rect.x1) / 2, 3);
