@@ -286,9 +286,12 @@ export function prepareLadderGcode(gcode: string, layout: LadderLayout): Prepare
   /** Z commanded on each line (NaN: none; -Infinity: Z commanded but unknown). */
   const zAt = new Float64Array(lines.length).fill(NaN);
   let firstLayerZ: number | null = null;
+  /** Highest Z of any patch extrusion (the ladder's top before offsets). */
+  let maxPatchZ = -Infinity;
   for (let i = 0; i < lines.length; i++) {
     kinds.push(cls.classify(lines[i]));
     if (cls.zSet) zAt[i] = cls.z ?? -Infinity;
+    if (kinds[i] === "extrude" && segOf[i] >= 0 && cls.z !== null) maxPatchZ = Math.max(maxPatchZ, cls.z);
     if (firstLayerZ === null && kinds[i] === "extrude" && segOf[i] >= 0) firstLayerZ = cls.z;
   }
   // After the first patch nothing else may change the G-code offset: our
@@ -356,7 +359,7 @@ export function prepareLadderGcode(gcode: string, layout: LadderLayout): Prepare
       break;
     }
   }
-  const tailFloor = um(firstLayerZ ?? layout.params.layerHeight) + lift;
+  const tailFloor = um(Number.isFinite(maxPatchZ) ? maxPatchZ : (firstLayerZ ?? layout.params.layerHeight)) + lift;
   if (endReset >= 0) {
     for (let i = endReset; i < lines.length; i++) {
       if (!Number.isNaN(zAt[i]) && um(zAt[i]) < tailFloor) {
@@ -428,7 +431,12 @@ export function prepareLadderGcode(gcode: string, layout: LadderLayout): Prepare
       );
     }
     if (endReset >= 0 && c.i === endReset) {
+      // First up to the lift (in place, only ever upward: lift >= every
+      // offset): the end G-code may move in X/Y before it lifts. Then back to
+      // 0 without a move, so the nozzle stays at the lift until an absolute Z
+      // move, and macros that set their own offset are not undone later.
       // Always written (even as 0.000) so the end of the ladder is explicit.
+      adjust(c.i, lift, "lift before the end G-code");
       {
         const list = inserts.get(c.i) ?? [];
         list.push(`SET_GCODE_OFFSET Z_ADJUST=${fmtUm(-cur)} ${LADDER_TAG} final reset before the end G-code (no move)`);
@@ -491,7 +499,7 @@ export function prepareLadderGcode(gcode: string, layout: LadderLayout): Prepare
     lift: lift / 1000,
     maxAbsOffset: Math.max(lift, ...layout.patches.map((p) => Math.abs(um(p.offset)))) / 1000,
     firstLayerZ,
-    resetBeforeEndGcode: endReset >= 0 || lift === 0,
+    resetBeforeEndGcode: endReset >= 0,
   };
 }
 
@@ -520,7 +528,7 @@ export function checkSimulation(gcode: string, layout: LadderLayout, format: Lab
   let movedAway = true;
   let lastPrinted = -Infinity;
   let ended = false; // past the final reset (no MOVE)
-  let firstZ: number | null = null;
+  let topZ: number | null = null;
   let n = 0;
   const fail = (msg: string, l: string) => {
     throw new Error(`Internal check failed: ${msg}: ${l}`);
@@ -533,7 +541,10 @@ export function checkSimulation(gcode: string, layout: LadderLayout, format: Lab
       if (!m) throw new Error(`Malformed ladder line: ${l}`);
       const d = um(Number(m[1]));
       if (ended) fail("ladder line after the final reset", l);
-      if (!l.includes(" MOVE=1 ")) ended = true;
+      if (!l.includes(" MOVE=1 ")) {
+        if (patchSeen && cur !== liftUm) fail(`final reset from ${fmtUm(cur)} mm instead of the lift ${fmtUm(liftUm)} mm (the nozzle would stay lower than the ladder's top)`, l);
+        ended = true;
+      }
       if (d < 0 && l.includes(" MOVE=1 ") && !movedAway && cur + d < lastPrinted) {
         fail("nozzle lowered in place below what was just printed (no travel away first)", l);
       }
@@ -557,11 +568,11 @@ export function checkSimulation(gcode: string, layout: LadderLayout, format: Lab
       // Offset back to 0 without a move: only an absolute Z move applies it,
       // and none may go below the ladder's top at the lift.
       if (kind === "extrude") fail("extrusion after the final reset", l);
-      if (cls.zSet && (cls.z === null || um(cls.z) < um(firstZ ?? layout.params.layerHeight) + liftUm)) fail("Z move below the ladder's top after the final reset", l);
+      if (cls.zSet && (cls.z === null || um(cls.z) < um(topZ ?? layout.params.layerHeight) + liftUm)) fail("Z move below the ladder's top after the final reset", l);
       continue;
     }
     if (kind === "extrude") {
-      if (firstZ === null && inside) firstZ = cls.z;
+      if (inside && cls.z !== null) topZ = topZ === null ? cls.z : Math.max(topZ, cls.z);
       n++;
       const want = inside ? inside.value : 0;
       if (cur !== want) fail(`extrusion at ${fmtUm(cur)} mm instead of ${fmtUm(want)} mm`, l);

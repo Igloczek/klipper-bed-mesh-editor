@@ -178,9 +178,10 @@ for (const fmt of ["comment", "exclude"] as const) {
       expect(lines[reset - 1]).toBe("G1 X30 Y40 F30000"); // travel to the brim at the lift
       expect(lines[reset + 1]).toBe("G1 E.8 F1800");
       const end = lines.findIndex((l) => l.startsWith("END_PRINT"));
-      // The last extrusion is a brim ear at 0: the end macro runs at 0, behind an explicit (zero) final reset.
+      // The last extrusion is a brim ear at 0: lift in place (up only), then back to 0 without a move.
+      expect(lines[end - 2]).toMatch(/^SET_GCODE_OFFSET Z_ADJUST=0\.080 MOVE=1 ; klipper-bed-mesh ladder lift before the end G-code$/);
+      expect(lines[end - 1]).toMatch(/^SET_GCODE_OFFSET Z_ADJUST=-0\.080 ; klipper-bed-mesh ladder final reset before the end G-code \(no move\)$/);
       expect(simulate(r.gcode)[end].offsetUm).toBe(0);
-      expect(lines[end - 1]).toMatch(/^SET_GCODE_OFFSET Z_ADJUST=0\.000 ; klipper-bed-mesh ladder final reset before the end G-code \(no move\)$/);
       expect(r.resetBeforeEndGcode).toBe(true);
       assertSafe(r.gcode, layout);
     });
@@ -307,10 +308,11 @@ describe("prepare_ladder_gcode: council round 2", () => {
       const r = prepareLadderGcode(g, layout);
       const lines = r.gcode.split("\n");
       const end = lines.findIndex((l) => l.startsWith("END_PRINT"));
-      // The last patch's own height is still in force after its wipe; the reset undoes exactly that.
-      const lastPatch = layout.patches.find((p) => p.name === [...layout.patches].map((q) => q.name).at(-1))!;
-      expect(simulate(r.gcode)[end - 2].offsetUm).toBe(Math.round(lastPatch.offset * 1000));
-      expect(lines[end - 1]).toMatch(/^SET_GCODE_OFFSET Z_ADJUST=-?\d\.\d{3} ; klipper-bed-mesh ladder final reset before the end G-code \(no move\)$/);
+      // PRINT_END straight after the last patch's wipe (no travel): the nozzle is first lifted in place
+      // (up only), so a park move in X/Y inside the macro cannot drag through the ladder.
+      expect(lines[end - 2]).toMatch(/ MOVE=1 ; klipper-bed-mesh ladder lift before the end G-code$/);
+      expect(simulate(r.gcode)[end - 2].offsetUm).toBe(80); // after the lift line
+      expect(lines[end - 1]).toMatch(/^SET_GCODE_OFFSET Z_ADJUST=-0\.080 ; klipper-bed-mesh ladder final reset before the end G-code \(no move\)$/);
       expect(simulate(r.gcode)[end].offsetUm).toBe(0);
       expect(lines.filter((l) => l.includes(LADDER_TAG) && !l.startsWith(LADDER_TAG) && !l.includes("MOVE=1")).length).toBe(1);
       expect(r.resetBeforeEndGcode).toBe(true);
@@ -326,6 +328,11 @@ describe("prepare_ladder_gcode: council round 2", () => {
     expect(lines.at(-2)).toMatch(/final reset \(no move\)$/);
     expect(r.resetBeforeEndGcode).toBe(false);
     expect(lines[0]).toMatch(/PRINT_END sets an absolute SET_GCODE_OFFSET/);
+    // The floor is the ladder's top (highest patch Z + lift), not the first layer: a two-layer slice raises it.
+    const base2 = noTrailingBrim(fakeGcode(layout, "exclude"));
+    const k = base2.lastIndexOf(";TYPE:Outer wall");
+    const two = (base2.slice(0, k) + "G1 Z0.4\n" + base2.slice(k)).replace("END_PRINT", "END_PRINT\nG1 Z0.45 F600");
+    expect(prepareLadderGcode(two, layout).resetBeforeEndGcode).toBe(false); // 0.45 < 0.4 + 0.08
     // A Z move above the ladder's top is fine.
     const ok = prepareLadderGcode(noTrailingBrim(fakeGcode(layout, "exclude")).replace("END_PRINT", "END_PRINT\nG1 Z0.6 F600"), layout);
     expect(ok.resetBeforeEndGcode).toBe(true);
