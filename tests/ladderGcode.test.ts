@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { LADDER_TAG, prepareLadderGcode, verifyLadderOffsets } from "@/core/ladder/gcode";
+import { LADDER_TAG, LineClassifier, prepareLadderGcode, verifyLadderOffsets } from "@/core/ladder/gcode";
 import { generateLayout, validateLayout, type LadderLayout } from "@/core/ladder/layout";
 import { fixtureText } from "./helpers/fixtures";
 
@@ -15,6 +15,7 @@ function fakeGcode(l: LadderLayout, fmt: "comment" | "exclude", opts: { names?: 
     "; EXECUTABLE_BLOCK_START",
     ...(fmt === "exclude" ? names.map((n, i) => `EXCLUDE_OBJECT_DEFINE NAME=${n}_id_${i}_copy_0 CENTER=1,1 POLYGON=[[0,0],[1,1]]`) : []),
     "START_PRINT BED=60 EXTRUDER=210",
+    "M83",
     "SET_GCODE_OFFSET Z=0.02 ; user's base offset",
     "G1 X0 Y-2 F1000",
     "G1 X65 E15 F400 ; purge",
@@ -44,9 +45,78 @@ function fakeGcode(l: LadderLayout, fmt: "comment" | "exclude", opts: { names?: 
 function simulate(gcode: string) {
   let cur = 0;
   return gcode.split("\n").map((line) => {
-    if (line.includes(LADDER_TAG)) cur += Math.round(Number(/Z_ADJUST=(\S+)/.exec(line)![1]) * 1000);
+    const m = line.includes(LADDER_TAG) ? /Z_ADJUST=(\S+)/.exec(line) : null;
+    if (m) cur += Math.round(Number(m[1]) * 1000);
     return { line, offsetUm: cur };
   });
+}
+
+/**
+ * Independent safety check of prepared G-code:
+ *   - patch extrusions at their offset, others at 0;
+ *   - the nozzle is never lowered (MOVE=1 with a negative delta) before it has
+ *     travelled away from the last thing it printed;
+ *   - the first wipe after an extrusion stays at that extrusion's height;
+ *   - once a patch exists, every other travel outside the patch being printed
+ *     runs at the lift; the sum returns to 0.
+ */
+function assertSafe(gcode: string, l: LadderLayout) {
+  const value = new Map(l.patches.map((p) => [p.name.toUpperCase(), Math.round(p.offset * 1000)]));
+  const lift = Math.max(0, ...value.values());
+  const cls = new LineClassifier();
+  let cur = 0;
+  let inside: { v: number; occ: number } | null = null;
+  let occ = 0;
+  let lastOcc = -1;
+  let lastV = 0;
+  let movedAway = true;
+  let inWipe = false;
+  let wipeOk = false;
+  let patchSeen = false;
+  let lowered = 0;
+  for (const raw of gcode.split("\n")) {
+    const line = raw.replace(/\r$/, "");
+    if (line.includes(LADDER_TAG)) {
+      const m = /^SET_GCODE_OFFSET Z_ADJUST=(\S+)( MOVE=1)?/.exec(line);
+      if (!m) continue;
+      const d = Math.round(Number(m[1]) * 1000);
+      if (m[2] && d < 0) {
+        if (!movedAway) throw new Error(`lowered in place (nozzle still over what it printed): ${line}`);
+        lowered++;
+      }
+      cur += d;
+      continue;
+    }
+    const s = /^; printing object (\S+) id|^EXCLUDE_OBJECT_START NAME=(\S+?)_id_/.exec(line);
+    if (s) inside = { v: value.get((s[1] ?? s[2]).toUpperCase())!, occ: ++occ };
+    if (/^; stop printing object|^EXCLUDE_OBJECT_END/.test(line)) inside = null;
+    if (/^;\s*WIPE_START/.test(line)) inWipe = true;
+    if (/^;\s*WIPE_END/.test(line)) {
+      if (inWipe) wipeOk = false;
+      inWipe = false;
+    }
+    const k = cls.classify(line);
+    if (k === "extrude") {
+      const want = inside ? inside.v : 0;
+      if (cur !== want) throw new Error(`extrusion at ${cur} µm instead of ${want}: ${line}`);
+      lastOcc = inside ? inside.occ : -1;
+      lastV = want;
+      movedAway = false;
+      wipeOk = true;
+      if (inside) patchSeen = true;
+    } else if (k === "travel") {
+      if (inWipe && wipeOk) {
+        if (cur !== lastV) throw new Error(`wipe at ${cur} µm instead of ${lastV}: ${line}`);
+        continue;
+      }
+      wipeOk = false;
+      movedAway = true;
+      const samePatch = inside !== null && inside.occ === lastOcc;
+      if (patchSeen && !samePatch && cur !== lift) throw new Error(`travel at ${cur} µm instead of the lift ${lift}: ${line}`);
+    } else if (k === "other") wipeOk = false;
+  }
+  if (cur !== 0) throw new Error(`ends at ${cur} µm`);
+  return { lowered };
 }
 
 function stripTagged(g: string, eol = "\n") {
@@ -76,12 +146,15 @@ for (const fmt of ["comment", "exclude"] as const) {
     it("prints each patch's extrusion at exactly its offset and everything else at 0; travels between patches at the lift", () => {
       let current: string | null = null;
       let sawLiftedTravel = false;
+      let patchSeen = false;
       for (const { line, offsetUm } of simulate(r.gcode)) {
         const start = /^; printing object (\S+) id|^EXCLUDE_OBJECT_START NAME=(\S+?)_id_/.exec(line);
         if (start) current = start[1] ?? start[2];
         if (/^; stop printing object|^EXCLUDE_OBJECT_END/.test(line)) current = null;
         if (/^G1 X\S+ Y\S+ F30000$/.test(line) && offsetUm === 80) sawLiftedTravel = true;
-        if (/^G1 X\S+ Y\S+ F30000$/.test(line)) expect(offsetUm === 0 || offsetUm === 80).toBe(true); // never lowered for travel
+        // Every travel after the first patch (including patch -> brim -> patch) runs at the lift.
+        if (/^G1 X\S+ Y\S+ F30000$/.test(line) && patchSeen) expect(offsetUm).toBe(80);
+        if (current && /^G1 .*[XY].* E\.?\d/.test(line)) patchSeen = true;
         if (!/^G1 .*[XY].* E\.?\d/.test(line)) continue;
         const want = current ? Math.round(layout.patches.find((s) => s.name === current)!.offset * 1000) : 0;
         expect(offsetUm).toBe(want);
@@ -92,17 +165,21 @@ for (const fmt of ["comment", "exclude"] as const) {
       expect(r.lift).toBe(0.08);
     });
 
-    it("applies after the travel (not before the retract/wipe), lifts after the patch's wipe, resets before the brim's extrusion", () => {
+    it("applies after the travel (not before the retract/wipe), lifts before the travel away, resets before the brim's extrusion", () => {
       const lines = r.gcode.split("\n");
-      const first = lines.findIndex((l) => l.includes(LADDER_TAG));
+      expect(lines[0].startsWith(LADDER_TAG)).toBe(true); // header comment (cancel note)
+      const first = lines.findIndex((l) => l.startsWith("SET_GCODE_OFFSET") && l.includes(LADDER_TAG));
       expect(lines[first - 1]).toMatch(/F30000$/); // the travel to the patch
       expect(lines[first + 1]).toBe("G1 E.8 F1800"); // then unretract
       const lift = lines.findIndex((l) => l.includes(`${LADDER_TAG} travel lift`));
-      expect(lines[lift - 1]).toMatch(/;WIPE_END|EXCLUDE_OBJECT_END/);
-      const reset = lines.findIndex((l) => l.includes(`${LADDER_TAG} reset before`));
+      expect(lines[lift + 1]).toMatch(/F30000$|^G1 X1\.5 Y1\.5$/); // first travel that is not the patch's own wipe
+      const reset = lines.findIndex((l) => l.includes(`${LADDER_TAG} base height`));
       expect(lines[reset - 1]).toBe("G1 X30 Y40 F30000"); // travel to the brim at the lift
       expect(lines[reset + 1]).toBe("G1 E.8 F1800");
-      expect(lines.slice(reset).find((l) => l.startsWith("END_PRINT"))).toBeDefined();
+      const end = lines.findIndex((l) => l.startsWith("END_PRINT"));
+      expect(simulate(r.gcode)[end].offsetUm).toBe(80); // the end macro runs at the lift, reached by moving up
+      expect(lines.at(-2)).toMatch(/^SET_GCODE_OFFSET Z_ADJUST=-0\.080 ; klipper-bed-mesh ladder final reset \(no move\)$/);
+      assertSafe(r.gcode, layout);
     });
 
     it("keeps CRLF line endings", () => {
@@ -113,6 +190,71 @@ for (const fmt of ["comment", "exclude"] as const) {
     });
   });
 }
+
+describe("prepare_ladder_gcode: safety on slicer variants (council review)", () => {
+  const base = fakeGcode(layout, "comment");
+  const lift = /travel lift/;
+
+  it("brim ears between patches: lift again for the travel after the brim", () => {
+    const r = prepareLadderGcode(base, layout);
+    assertSafe(r.gcode, layout);
+    const lines = r.gcode.split("\n");
+    const brim = lines.findIndex((l) => l === "G1 X31 Y40 E.02");
+    const nextTravel = lines.findIndex((l, i) => i > brim && /F30000$/.test(l));
+    expect(lines.slice(brim, nextTravel).some((l) => lift.test(l))).toBe(true);
+  });
+
+  it("firmware retraction (G10/G11), fan and unknown commands after a patch never lower the nozzle in place", () => {
+    const g = base
+      .replace(/^G1 E-\.8 F1800$/gm, "G10")
+      .replace(/^G1 E\.8 F1800$/gm, "G11")
+      .replace(/^SET_VELOCITY_LIMIT ACCEL=4000$/gm, "SET_VELOCITY_LIMIT ACCEL=4000\nM106 S255\nMY_CUSTOM_MACRO");
+    const r = prepareLadderGcode(g, layout);
+    const { lowered } = assertSafe(r.gcode, layout);
+    expect(lowered).toBeGreaterThan(0);
+    expect(stripTagged(r.gcode)).toBe(g);
+    // The unknown macro runs at the lift (reached by moving up), never at a patch's offset.
+    const lines = r.gcode.split("\n");
+    const k = lines.findIndex((l) => l === "MY_CUSTOM_MACRO");
+    expect(simulate(r.gcode)[k].offsetUm).toBe(80);
+  });
+
+  it("absolute extrusion (M82): retracting wipes are not mistaken for printing", () => {
+    // Convert the relative E values to absolute positions.
+    let e = 0;
+    const abs = base
+      .split("\n")
+      .map((l) => {
+        const m = /^(G1 [^E;]*)E(-?\.?\d+(?:\.\d+)?)(.*)$/.exec(l);
+        if (!m) return l;
+        e = Math.round((e + Number(m[2])) * 1000) / 1000;
+        return `${m[1]}E${e.toFixed(3)}${m[3]}`;
+      })
+      .join("\n")
+      .replace("M83", "M82");
+    // Wipes with a retract in absolute E (E goes down but stays positive).
+    const g = abs.replace(/^G1 X(\S+) Y(\S+)$/gm, (_m, x, y) => `G1 X${x} Y${y} E${(e / 2).toFixed(3)}`);
+    const r = prepareLadderGcode(g, layout);
+    assertSafe(r.gcode, layout);
+  });
+
+  it("compact G-code (no spaces) is classified too", () => {
+    const g = base.replace(/^G1 X(\S+) Y(\S+) E(\S+)$/gm, "G1X$1Y$2E$3");
+    const r = prepareLadderGcode(g, layout);
+    assertSafe(r.gcode, layout);
+    expect(r.gcode.split("\n").filter((l) => / offset /.test(l) && l.includes(LADDER_TAG)).length).toBe(layout.patches.length);
+  });
+
+  it("refuses when the lowest patch would come too close to the bed", () => {
+    expect(() => generateLayout({ bedX: 80, bedY: 40, offsets: [-0.2, 0], layerHeight: 0.2 })).toThrow(/above the bed/);
+    expect(() => generateLayout({ bedX: 80, bedY: 40, offsets: [-0.04, 0], layerHeight: 0.1 })).toThrow(/above the bed/);
+    // First layer from the G-code itself: 0.1 mm with a -0.04 patch = 0.06 mm.
+    const thin = base.replace("START_PRINT BED=60 EXTRUDER=210", "START_PRINT BED=60 EXTRUDER=210\nG1 Z.1 F600");
+    expect(() => prepareLadderGcode(thin, layout)).toThrow(/above the bed/);
+    const ok = base.replace("START_PRINT BED=60 EXTRUDER=210", "START_PRINT BED=60 EXTRUDER=210\nG1 Z.2 F600");
+    expect(prepareLadderGcode(ok, layout).firstLayerZ).toBe(0.2);
+  });
+});
 
 describe("prepare_ladder_gcode failures (nothing is produced)", () => {
   it("no labels", () => {
@@ -174,6 +316,7 @@ describe("prepare_ladder_gcode on real OrcaSlicer output", () => {
         expect(Number(/ offset (\S+)$/.exec(line)![1])).toBeCloseTo(s.offset, 6);
       }
       expect(verifyLadderOffsets(r.gcode)).toBe(0);
+      assertSafe(r.gcode, real);
       // Every extrusion inside a patch runs at that patch's offset (Z_ADJUST is relative, so simulate); every other one at 0.
       let current: string | null = null;
       for (const { line, offsetUm } of simulate(r.gcode)) {

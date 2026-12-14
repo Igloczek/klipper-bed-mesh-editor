@@ -52,7 +52,7 @@ describe("ladder layout (default: 4×4 zones of 5×5 patches)", () => {
   const l = generateLayout({ bedX: 245, bedY: 245 });
   it("covers the bed with touching patches in square zones", () => {
     expect(l.patches.length).toBe(400);
-    expect(l.patch).toBe(12.05);
+    expect(l.patch).toBe(12.2);
     expect(new Set(l.patches.map((s) => s.name)).size).toBe(400);
     expect(l.sheet).toEqual({ x0: 0.5, y0: 0.5, x1: 244.5, y1: 244.5 });
     for (const s of l.patches) {
@@ -62,11 +62,20 @@ describe("ladder layout (default: 4×4 zones of 5×5 patches)", () => {
       expect(s.rect.x0).toBeGreaterThanOrEqual(z.rect.x0);
       expect(s.rect.x1).toBeLessThanOrEqual(z.rect.x1);
     }
-    // patches inside a zone touch; zones are separated by >= gap
+    // patches inside a zone touch, and so do zones (gap 0): the ladder is one solid sheet
     const a = l.patches.find((s) => s.zx === 1 && s.zy === 1 && s.i === 2 && s.j === 2)!;
     const b = l.patches.find((s) => s.zx === 1 && s.zy === 1 && s.i === 2 && s.j === 3)!;
     expect(b.rect.x0).toBe(a.rect.x1);
-    expect(l.zones[1].rect.x0 - l.zones[0].rect.x1).toBeGreaterThanOrEqual(1);
+    expect(l.zones[1].rect.x0).toBe(l.zones[0].rect.x1);
+    expect(l.zones[4].rect.y0).toBe(l.zones[0].rect.y1);
+  });
+  it("non-square bed: one centred block, the spare room goes to the margins (never between zones)", () => {
+    const p = generateLayout({ bedX: 250, bedY: 210 });
+    expect(p.patch).toBe(10.45);
+    for (let zx = 1; zx < 4; zx++) expect(p.zones[zx].rect.x0).toBe(p.zones[zx - 1].rect.x1);
+    expect(p.sheet.x1 - p.sheet.x0).toBeCloseTo(4 * 5 * 10.45, 6);
+    expect((p.sheet.x0 + p.sheet.x1) / 2).toBeCloseTo(125, 6);
+    expect((p.sheet.y0 + p.sheet.y1) / 2).toBeCloseTo(105, 6);
   });
   it("balances every offset over each zone: mean patch position of each offset = zone centre", () => {
     for (const z of l.zones) {
@@ -93,7 +102,8 @@ describe("ladder layout (default: 4×4 zones of 5×5 patches)", () => {
     expect(c.patches.length).toBe(3 * 2 * 9);
     expect(c.params.offsets).toEqual([-0.06, 0, 0.06]);
     expect(c.patch).toBe(15);
-    expect(c.sheet).toEqual({ x0: 2, y0: 2, x1: 298, y1: 218 });
+    expect(c.sheet).toEqual({ x0: 80.5, y0: 64, x1: 219.5, y1: 156 });
+    expect(c.zones[1].rect.x0 - c.zones[0].rect.x1).toBeCloseTo(2, 6);
   });
   it("rejects bad parameters", () => {
     expect(() => generateLayout({ bedX: 245, bedY: 245, offsets: [-0.25, 0, 0.1] })).toThrow(/0.2/);
@@ -112,7 +122,8 @@ describe("ladder layout (default: 4×4 zones of 5×5 patches)", () => {
     bad.patches[3].offset = 0.5;
     expect(() => validateLayout(bad)).toThrow(/does not match/);
     expect(() => validateLayout({ kind: "x" })).toThrow(/Not a ladder layout/);
-    expect(() => validateLayout({ ...l, version: 1 })).toThrow(/version/);
+    expect(() => validateLayout({ ...l, version: 2 })).toThrow(/version/);
+    expect(() => validateLayout({ ...l, params: { ...l.params, foo: "x" } })).toThrow(/Unknown ladder parameter/);
   });
 });
 

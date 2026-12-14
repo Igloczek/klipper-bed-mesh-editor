@@ -98,7 +98,7 @@ export async function runCorrection(req: CorrectionRequest): Promise<CorrectionR
   if (mmPerUnitSource === "default") {
     // Prefer this comparison's calibration, else the session's latest
     // calibration (a calibrated iteration or a ladder measurement).
-    const known = comparison?.mmPerUnit ? { value: comparison.mmPerUnit, source: "calibrated" as const } : sessionMmPerUnit(session);
+    const known = comparison?.mmPerUnit ? { value: comparison.mmPerUnit, source: "calibrated" as const } : sessionMmPerUnit(session, req.mode);
     if (known) {
       opts.mmPerUnit = known.value;
       mmPerUnitSource = known.source;

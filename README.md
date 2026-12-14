@@ -69,23 +69,29 @@ The existing grid editor, image overlay, Backlight mode and STL generator are al
 
 The uniform sheet tells you *which way* each point is off, not *by how much*. The ladder test measures the amount:
 
-1. **Ladder print.** The bed is split into zones (default 4×4, about 60 mm each). Each zone is one solid square of touching 12 mm patches, a 5×5 [Latin square](https://en.wikipedia.org/wiki/Latin_square) of Z offsets `-0.08, -0.04, 0, +0.04, +0.08` mm: every offset appears once in every row and every column, so a tilt inside the zone cancels out, and every zone uses a different square. In each zone some patches come out too close (ridges), some too high (gaps), and the error is where they cross. Fitting a plane `e0 + gx·x + gy·y` per zone also recovers the slope inside the zone. The zone planes are blended continuously onto the mesh points (clamped to ±0.15 mm by default) to give the corrected mesh.
-2. **Uniform sheet** with that mesh, analysed with **Photo fix** for the remaining small errors. The ladder's own patches also calibrate mm per badness unit for this step when you use the same session.
+1. **Ladder print.** The bed is split into zones (default 4×4, about 60 mm each). Each zone is one solid square of touching 12 mm patches, a 5×5 [Latin square](https://en.wikipedia.org/wiki/Latin_square) of Z offsets `-0.08, -0.04, 0, +0.04, +0.08` mm: every offset appears once in every row and every column, so a tilt inside the zone cancels out, and every zone uses a different square. Zones touch each other too, so the whole ladder prints and peels as **one solid sheet**; on a non-square bed it is centred and the spare room goes to the margins. In each zone some patches come out too close (ridges), some too high (gaps), and the error is where they cross. Fitting a plane `e0 + gx·x + gy·y` per zone also recovers the slope inside the zone. The zone planes are blended continuously onto the mesh points (clamped to ±0.15 mm by default) to give the corrected mesh. A zone that can't be read (too little contrast) gets no correction and is reported.
+2. **Uniform sheet** with that mesh, analysed with **Photo fix** for the remaining small errors. The ladder's own patches also calibrate mm per badness unit for this step when you use the same session (backlit photos only).
 3. **Final uniform sheet** to confirm.
 
 How the offsets get into the print: every patch is a separate named object (`L_z<zx>_<zy>_r<i>c<j>_<offset>`, e.g. `L_z1_2_r3c0_p04`). You slice the 3MF with your normal OrcaSlicer profiles (no saved profile changes, no post-processing scripts), and `prepare_ladder_gcode` inserts `SET_GCODE_OFFSET Z_ADJUST=<delta> MOVE=1` lines around each object's G-code:
 
-- **Patch:** set to the patch's offset just before its first extrusion, after the travel to it.
-- **Travel:** lift to `max(0, largest offset)` after the patch's wipe, so the nozzle never drags through a patch that was printed higher. This matters when z-hop is off in the profile.
-- **Anything else:** return to 0 before it runs (brim ears, skirt, end G-code, any other command).
+- **Patch:** set to the patch's offset just before its first extrusion, after the travel to it. The slicer's wipe right after a patch stays at that height.
+- **Travel:** once a patch exists, every travel outside the patch being printed runs at `max(0, largest offset)`, including patch → brim ear → patch. The nozzle never drags through a patch that was printed higher. This matters when z-hop is off in the profile.
+- **Other extrusions** (brim ears, skirt, purge): at 0, set after the travel to them.
+- **Other commands** (macros, end G-code): at the lift, so the nozzle is never lowered in place over a fresh patch. Firmware retraction, fan, acceleration and pressure-advance commands are left alone, and relative and absolute extrusion are both tracked.
+- **Bed clearance:** refuses if the lowest patch would print less than 0.08 mm above the bed (first-layer height from the G-code plus the most negative offset).
 
-`Z_ADJUST` is relative, so a base offset from you or a macro is kept. The cumulative adjustment ends at exactly 0. Every original line is kept byte for byte, and the result is re-simulated line by line before it is written. Labels can be Klipper `EXCLUDE_OBJECT_START/END` (Orca "Exclude objects") or Orca's `; printing object …` comments (Orca "Label objects", on by default for Klipper printers).
+`Z_ADJUST` is relative, so a base offset from you or a macro is kept. The cumulative adjustment ends at exactly 0; the last reset has no `MOVE=1`, so the head stays where the end G-code parked it. Every original line is kept byte for byte, and an independent line-by-line simulation re-checks every extrusion, travel and command before the file is written.
+
+**If you cancel a ladder print,** the adjustment in effect stays active in Klipper: run `SET_GCODE_OFFSET Z=<your usual offset>` (normally 0) or `FIRMWARE_RESTART` before the next print. The prepared file starts with a comment saying so.
+
+Labels can be Klipper `EXCLUDE_OBJECT_START/END` (Orca "Exclude objects") or Orca's `; printing object …` comments (Orca "Label objects", on by default for Klipper printers).
 
 Practicality of the default (400 objects), checked with OrcaSlicer on a 245×245 bed:
 
 - **Slicing:** import about 2 s, slice about 3 s; estimated print 51 min, 14 g.
 - **G-code:** about 1.5 MB, with 400 `EXCLUDE_OBJECT_DEFINE` lines (63 KB).
-- **Offset lines:** `prepare_ladder_gcode` takes about 40 ms and adds 896 `SET_GCODE_OFFSET … MOVE=1` lines.
+- **Offset lines:** `prepare_ladder_gcode` takes about 40 ms and adds 901 `SET_GCODE_OFFSET` lines (400 apply, 410 travel lifts, 90 base-height resets for brim ears and the purge, 1 final reset).
 
 Each of those lines is a small Z move, so the result depends on your Z axis repeating 0.04 mm steps. Choose the offsets to match: a wider ladder (e.g. `[-0.16, -0.08, 0, 0.08, 0.16]`) needs coarser steps, and analysis suggests one when a zone is out of range.
 

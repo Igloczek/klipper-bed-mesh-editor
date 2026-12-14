@@ -17,6 +17,8 @@ export interface SynthOptions {
   /** Image positions of the sheet's bed corners. Default: front at the bottom, roughly centred, slight perspective. */
   corners?: { frontLeft: Point; frontRight: Point; backRight: Point; backLeft: Point };
   seed?: number;
+  /** Zones printed with no visible defect on any patch (an unreadable zone). */
+  blankZones?: [number, number][];
 }
 
 function hash(a: number, b: number, seed: number) {
@@ -69,7 +71,8 @@ export function renderLadderPhoto(layout: LadderLayout, closeness: (x: number, y
         const z = zoneOf(p.x, p.y);
         const st = z && patchesByZone.get(z.zy * zonesX + z.zx)!.find((q) => p.x >= q.rect.x0 && p.x < q.rect.x1 && p.y >= q.rect.y0 && p.y < q.rect.y1);
         if (st) {
-          const err = st.offset - closeness(p.x, p.y); // > 0: nozzle too high
+          const blank = opts.blankZones?.some(([bx, by]) => bx === st.zx && by === st.zy);
+          const err = blank ? 0 : st.offset - closeness(p.x, p.y); // > 0: nozzle too high
           let f = 1;
           let leak = 0;
           if (err > 0) {

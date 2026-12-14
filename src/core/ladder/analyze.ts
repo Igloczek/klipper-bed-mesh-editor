@@ -160,7 +160,7 @@ function orientationScores(rect: RgbaImage, layout: LadderLayout): number[] {
   const med = Math.max(1, sorted[Math.floor(sorted.length / 2)]);
   return DIHEDRAL.map((t) => {
     const fid = meanIn(L, S, t, u0, u1, w0, w1);
-    const ref = meanIn(L, S, t, u0, u1, w1 + h * 0.3, w1 + h * 1.3);
+    const ref = meanIn(L, S, t, u0, u1, b.w + h * 0.1, b.w + h * 1.1); // starts past the notch's front edge
     return (fid - ref) / med;
   });
 }
@@ -177,7 +177,10 @@ type P = { x: number; y: number };
 
 /** Find the sheet and name its corners by bed position using the fiducial. */
 export function locateLadder(img: RgbaImage, layout: LadderLayout) {
-  const quad = detectQuad(img, "backlit", { closeRadius: 3 });
+  // Close gaps between zones (none by default) so the whole ladder is one blob.
+  const sheetMm = Math.max(layout.sheet.x1 - layout.sheet.x0, layout.sheet.y1 - layout.sheet.y0);
+  const pxPerMm = Math.max(img.width, img.height) / sheetMm;
+  const quad = detectQuad(img, "backlit", { closeRadius: 3 + Math.ceil(layout.params.gap * pxPerMm * 0.75) });
   const base: SheetCorners = { backLeft: quad.tl, backRight: quad.tr, frontRight: quad.br, frontLeft: quad.bl };
   const small = rectify(img, base, 384);
   const scores = orientationScores(small, layout);
@@ -690,9 +693,11 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
     return {
       zx: zone.zx,
       zy: zone.zy,
-      delta: round3(fit.delta),
-      gx: round6(fit.gx),
-      gy: round6(fit.gy),
+      // An unreadable zone gets no correction (not the ladder's midpoint, which
+      // is non-zero on an asymmetric ladder).
+      delta: fit.status === "uncertain" ? 0 : round3(fit.delta),
+      gx: fit.status === "uncertain" ? 0 : round6(fit.gx),
+      gy: fit.status === "uncertain" ? 0 : round6(fit.gy),
       gradientFitted: fit.gradientFitted,
       status: fit.status,
       direction: fit.direction,
@@ -721,6 +726,12 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
       `${out.length} zone(s) out of range and ${edges.length} at the ladder's end (${lower} need lowering toward/beyond ${offsets[0]}, ` +
       `${raise} raising toward/beyond ${offsets[offsets.length - 1]}). Apply this correction (it moves those zones by at most the ladder's limit), ` +
       `then print a wider ladder, e.g. offsets ${JSON.stringify(widerOffsets(offsets, lower > 0, raise > 0))}.`;
+  }
+  const unread = zones.filter((z) => z.status === "uncertain").length;
+  if (unread) {
+    suggestion =
+      (suggestion ? suggestion + " " : "") +
+      `${unread} zone(s) could not be read (too little contrast) and get no correction; check the annotated image, or rephotograph backlit.`;
   }
   const flat = deltas.flat();
   const result: LadderAnalysis = {

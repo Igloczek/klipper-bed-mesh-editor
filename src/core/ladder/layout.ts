@@ -33,10 +33,10 @@ export interface LadderParams {
   zonesY: number;
   /** Z offsets in mm (positive raises the nozzle); N offsets -> N × N patches per zone. */
   offsets: number[];
-  /** Patch side, mm; 0 = as large as fits (zones spread over the bed with at least `gap` between them). */
+  /** Patch side, mm; 0 = as large as fits (the block of zones is centred on the bed). */
   patchSize: number;
   layerHeight: number;
-  /** Minimum gap between zones, mm (patches inside a zone always touch). */
+  /** Gap between zones, mm (0 = one solid sheet; patches inside a zone always touch). */
   gap: number;
   /** Distance from the bed edge, mm. */
   margin: number;
@@ -68,7 +68,7 @@ export interface LadderZone {
 
 export interface LadderLayout {
   kind: "klipper-bed-mesh-ladder";
-  version: 2;
+  version: 3;
   params: LadderParams;
   /** Patch side actually used, mm. */
   patch: number;
@@ -93,12 +93,18 @@ export const DEFAULT_LADDER: LadderParams = {
   offsets: [-0.08, -0.04, 0, 0.04, 0.08],
   patchSize: 0,
   layerHeight: 0.2,
-  gap: 1.0,
+  gap: 0,
   margin: 0.5,
 };
 
+/** Current layout format: zones in one centred block with a fixed gap (0 = one solid sheet). */
+export const LADDER_LAYOUT_VERSION = 3;
+const PARAM_KEYS = Object.keys(DEFAULT_LADDER) as (keyof LadderParams)[];
+
 /** Largest |offset| a ladder may use (also enforced again when injecting G-code). */
 export const LADDER_MAX_OFFSET = 0.2;
+/** Minimum nozzle height above the bed for the lowest patch (layer height + most negative offset), mm. */
+export const LADDER_MIN_CLEARANCE = 0.08;
 /** Smallest patch side the analyser can read reliably, mm. */
 export const MIN_PATCH = 6;
 
@@ -158,7 +164,7 @@ export function validateParams(p: LadderParams): LadderParams {
   num("zonesY", 1, 12, true);
   num("patchSize", 0, 200);
   num("layerHeight", 0.05, 0.6);
-  num("gap", 0, 20);
+  num("gap", 0, 3);
   num("margin", 0, 50);
   if (!Array.isArray(p.offsets) || p.offsets.length < 2 || p.offsets.length > 9) {
     throw new Error("offsets must list 2 to 9 values (N offsets -> N×N patches per zone)");
@@ -169,6 +175,11 @@ export function validateParams(p: LadderParams): LadderParams {
     if (!isMicron(o)) throw new Error(`Offset ${o} must be a multiple of 0.001 mm`);
   }
   const offsets = [...p.offsets].map(r3).sort((a, b) => a - b);
+  if (p.layerHeight + offsets[0] < LADDER_MIN_CLEARANCE - 1e-9) {
+    throw new Error(
+      `layerHeight ${p.layerHeight} + lowest offset ${offsets[0]} leaves ${r3(p.layerHeight + offsets[0])} mm above the bed; at least ${LADDER_MIN_CLEARANCE} mm is required`,
+    );
+  }
   for (let i = 1; i < offsets.length; i++) {
     if (offsets[i] === offsets[i - 1]) throw new Error(`Duplicate offset ${offsets[i]}`);
   }
@@ -176,7 +187,10 @@ export function validateParams(p: LadderParams): LadderParams {
 }
 
 export function generateLayout(input: Partial<LadderParams> & Pick<LadderParams, "bedX" | "bedY">): LadderLayout {
-  const params = validateParams({ ...DEFAULT_LADDER, ...stripUndef(input) });
+  const merged = { ...DEFAULT_LADDER, ...stripUndef(input) } as Record<string, unknown>;
+  const extra = Object.keys(merged).filter((k) => !PARAM_KEYS.includes(k as keyof LadderParams));
+  if (extra.length) throw new Error(`Unknown ladder parameter(s): ${extra.join(", ")}`);
+  const params = validateParams(merged as unknown as LadderParams);
   const { bedX, bedY, zonesX, zonesY, offsets, gap, margin } = params;
   const n = offsets.length;
   const sheetW = bedX - 2 * margin;
@@ -189,11 +203,13 @@ export function generateLayout(input: Partial<LadderParams> & Pick<LadderParams,
   }
   if (patch < MIN_PATCH) throw new Error(`Patches would be ${patch.toFixed(2)} mm; use fewer zones/offsets (min ${MIN_PATCH} mm)`);
   const zoneSize = patch * n;
-  // Spread the zones evenly over the bed (centred when there is a single one).
-  const stepX = zonesX > 1 ? (sheetW - zoneSize) / (zonesX - 1) : 0;
-  const stepY = zonesY > 1 ? (sheetH - zoneSize) / (zonesY - 1) : 0;
-  const x0 = zonesX > 1 ? margin : (bedX - zoneSize) / 2;
-  const y0 = zonesY > 1 ? margin : (bedY - zoneSize) / 2;
+  // One block of zones, `gap` apart (0 by default: the ladder is one solid
+  // sheet), centred on the bed. On a non-square bed the spare room goes to the
+  // margins, never between zones, so the sheet stays one piece.
+  const stepX = zoneSize + gap;
+  const stepY = zoneSize + gap;
+  const x0 = (bedX - (zonesX * zoneSize + (zonesX - 1) * gap)) / 2;
+  const y0 = (bedY - (zonesY * zoneSize + (zonesY - 1) * gap)) / 2;
   const notch = r3(Math.max(4, patch * 0.4));
   const zones: LadderZone[] = [];
   const patches: LadderPatch[] = [];
@@ -232,14 +248,14 @@ export function generateLayout(input: Partial<LadderParams> & Pick<LadderParams,
     x1: Math.max(...zones.map((z) => z.rect.x1)),
     y1: Math.max(...zones.map((z) => z.rect.y1)),
   };
-  return { kind: "klipper-bed-mesh-ladder", version: 2, params, patch, sheet, zones, patches, fiducial };
+  return { kind: "klipper-bed-mesh-ladder", version: LADDER_LAYOUT_VERSION, params, patch, sheet, zones, patches, fiducial };
 }
 
 /** Check that an untrusted JSON value is a ladder layout we generated (shape + self-consistency). */
 export function validateLayout(value: unknown): LadderLayout {
   const l = (typeof value === "string" ? JSON.parse(value) : value) as LadderLayout;
   if (!l || l.kind !== "klipper-bed-mesh-ladder") throw new Error("Not a ladder layout");
-  if (l.version !== 2) throw new Error(`Unsupported ladder layout version ${l.version}; regenerate it with generate_ladder_test`);
+  if (l.version !== LADDER_LAYOUT_VERSION) throw new Error(`Unsupported ladder layout version ${l.version}; regenerate it with generate_ladder_test`);
   if (!l.params || !Array.isArray(l.patches) || !Array.isArray(l.zones)) throw new Error("Ladder layout is incomplete");
   const regenerated = generateLayout(l.params);
   if (stableJson(regenerated) !== stableJson(l)) {

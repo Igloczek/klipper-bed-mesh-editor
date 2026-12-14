@@ -18,7 +18,7 @@ import { CAPTURE_GCODE, Moonraker } from "./moonraker";
 import { describeCorrection, runCorrection } from "./service";
 import { describeLadder, generateLadder, prepareLadderFile, runLadderAnalysis } from "./ladder";
 import { formatZoneGrid, LADDER_DEFAULT_MAX_DELTA, LADDER_MAX_DELTA_CAP } from "@/core/ladder/analyze";
-import { DEFAULT_LADDER, LADDER_MAX_OFFSET } from "@/core/ladder/layout";
+import { DEFAULT_LADDER, LADDER_MAX_OFFSET, LADDER_MIN_CLEARANCE } from "@/core/ladder/layout";
 import { APPLY_MAX_STEP, APPLY_MAX_STEP_CAP } from "./moonraker";
 import { VERSION } from "./version";
 
@@ -141,7 +141,7 @@ export function createMcpServer(
       title: "Generate a ladder test print (3MF + layout)",
       description: [
         "Step 1 of the ladder workflow (measure the Z error per bed zone in ONE print).",
-        "Writes a 3MF of one-layer patches covering the bed: zones_x × zones_y square zones (default 4×4, ~60 mm), each a solid N×N Latin square of touching patches",
+        "Writes a 3MF of one-layer patches forming ONE solid sheet centred on the bed: zones_x × zones_y touching square zones (default 4×4, ~60 mm), each an N×N Latin square of touching patches",
         "(N = number of offsets, default 5 -> 400 objects): every offset appears once in every row and column of a zone, so a tilt inside the zone cancels; every zone uses a different square.",
         "Patches are named L_z<zx>_<zy>_r<i>c<j>_<p|m><digits> (e.g. L_z1_2_r3c0_p04 = zone column 1, row 2, patch row 3, column 0, +0.04 mm; rows count from the bed FRONT, columns from the LEFT).",
         "The missing back part of patch r(N-1)c1 in the front-left zone is the orientation fiducial. Also writes the layout JSON (every patch's rectangle in bed mm, zone, position and offset).",
@@ -152,12 +152,12 @@ export function createMcpServer(
       inputSchema: {
         bed_x: z.number().positive().describe("Bed size X in mm (e.g. 245)."),
         bed_y: z.number().positive().describe("Bed size Y in mm."),
-        zones_x: z.number().int().min(1).max(20).optional().describe(`Default ${DEFAULT_LADDER.zonesX}.`),
-        zones_y: z.number().int().min(1).max(20).optional().describe(`Default ${DEFAULT_LADDER.zonesY}.`),
-        offsets: z.array(z.number()).min(2).max(11).optional().describe(`Z offsets in mm. Default ${JSON.stringify(DEFAULT_LADDER.offsets)}.`),
+        zones_x: z.number().int().min(1).max(12).optional().describe(`Default ${DEFAULT_LADDER.zonesX}.`),
+        zones_y: z.number().int().min(1).max(12).optional().describe(`Default ${DEFAULT_LADDER.zonesY}.`),
+        offsets: z.array(z.number()).min(2).max(9).optional().describe(`Z offsets in mm. Default ${JSON.stringify(DEFAULT_LADDER.offsets)}.`),
         layer_height: z.number().positive().optional().describe(`Strip thickness = first layer height, mm. Default ${DEFAULT_LADDER.layerHeight}.`),
         patch_size: z.number().min(0).optional().describe("Patch side, mm. Default 0 = as large as fits (12.05 mm on a 245 mm bed with 4×4 zones of 5×5)."),
-        gap: z.number().min(0).optional().describe(`Minimum gap between zones, mm (patches inside a zone always touch). Default ${DEFAULT_LADDER.gap}.`),
+        gap: z.number().min(0).max(3).optional().describe(`Gap between zones, mm. Default ${DEFAULT_LADDER.gap}: zones touch, so the ladder is one solid sheet (recommended; separate pieces must be reassembled exactly for the photo).`),
         margin: z.number().min(0).optional().describe(`Distance from the bed edge, mm. Default ${DEFAULT_LADDER.margin}.`),
         out_dir: z.string().optional().describe("Directory for the 3MF and layout JSON (default: a new temp directory)."),
       },
@@ -203,10 +203,12 @@ export function createMcpServer(
       title: "Inject the ladder's per-patch Z offsets into sliced G-code",
       description: [
         "Step 2 of the ladder workflow. Reads the slicer's G-code (never modified) and writes a NEW file where every ladder patch is printed at its own Z offset.",
-        "Only `SET_GCODE_OFFSET Z_ADJUST=<delta> MOVE=1` lines are inserted (relative, so a base offset set by the user or a macro is preserved): before a patch's first extrusion (after the travel to it)",
-        "it moves to the patch's offset; after the patch's end marker and its wipe it lifts to max(0, largest offset) for the travel to the next patch (so the nozzle never drags through a patch printed higher);",
-        "before anything else (brim, skirt, end macro, any command) it returns to 0. Every extrusion outside the patches runs at the base height, the cumulative adjustment ends at exactly 0,",
-        "every original line is kept byte for byte, and the result is re-simulated line by line before it is written.",
+        "Only `SET_GCODE_OFFSET Z_ADJUST=<delta> MOVE=1` lines are inserted (relative, so a base offset set by the user or a macro is preserved), plus a header comment.",
+        "Each patch's extrusions run at its offset (set after the travel to it); the slicer's wipe right after a patch stays at that height; once a patch exists, every other travel runs at the lift = max(0, largest offset), so the nozzle never drags through a patch printed higher (also patch -> brim ear -> patch);",
+        "other extrusions (brim, skirt, purge) run at 0, set only after the travel to them; unknown commands (macros, end G-code) run at the lift, so a change is never made downwards in place over a fresh patch.",
+        "Firmware retraction, fan, accel and pressure-advance commands are left alone; relative and absolute extrusion are tracked. The cumulative adjustment ends at exactly 0 (the last reset without MOVE), every original line is kept byte for byte, and an independent simulation re-checks every extrusion, travel and command before the file is written.",
+        `Refuses if the lowest patch would print less than ${LADDER_MIN_CLEARANCE} mm above the bed (first-layer Z from the G-code + most negative offset).`,
+        "If the print is CANCELLED, the adjustment in effect stays active in Klipper: run SET_GCODE_OFFSET Z=<usual offset> (normally 0) or FIRMWARE_RESTART before the next print.",
         "Object labels: Klipper EXCLUDE_OBJECT_START/END (Orca 'Exclude objects') or Orca's '; printing object …' comments (Orca 'Label objects').",
         `Fails and writes nothing if labels are missing, an object is unknown, the layout does not match, the offsets would not return to 0, or any |offset| > ${LADDER_MAX_OFFSET}.`,
         "This tool does NOT upload or start anything; uploading and starting the print is up to the caller.",
@@ -228,7 +230,8 @@ export function createMcpServer(
           [
             `Prepared ${r.outPath}`,
             `Labels: ${r.format === "exclude_object" ? "EXCLUDE_OBJECT_START/END" : "'; printing object' comments"}. Objects found: ${r.objects.length} (all ladder patches, each labelled ${[...new Set(r.objects.map((o) => o.segments))].join("/")}×).`,
-            `Inserted ${r.inserted} SET_GCODE_OFFSET … MOVE=1 lines (apply per patch, travel lift ${r.lift} mm, reset before non-ladder G-code); cumulative Z_ADJUST returns to 0; max |offset| ${r.maxAbsOffset} mm.`,
+            `Inserted ${r.inserted} SET_GCODE_OFFSET Z_ADJUST lines (apply per patch, travel lift ${r.lift} mm between patches, base height for other extrusions, final reset without a move); cumulative Z_ADJUST returns to 0; max |offset| ${r.maxAbsOffset} mm; first-layer Z ${r.firstLayerZ ?? "not found (layout's layer height used)"}.`,
+            "If the print is cancelled, run SET_GCODE_OFFSET Z=<usual offset> (normally 0) or FIRMWARE_RESTART before the next print.",
             `Patches per offset: ${[...byOffset].map(([o, n]) => `${o >= 0 ? "+" : ""}${o}: ${n}`).join(", ")}`,
             "",
             "JSON:",
@@ -250,7 +253,7 @@ export function createMcpServer(
         "scores every patch (> 0 too high: gaps/light leaks; < 0 too close: ridges/ploughing; ~0 smooth) and fits, per zone, a plane e0 + gx·dx + gy·dy such that every patch's score is one monotone function of (offset − plane):",
         "e0 is where it crosses 0, (gx, gy) the in-zone gradient (falls back to a flat zone when there is too little contrast).",
         "Sign convention: if a patch printed at offset o looks right, the nozzle there is too close by o, so the mesh delta is +o (positive raises the nozzle).",
-        "Zones with no crossing inside the ladder are reported 'out_of_range' with a direction (and get the ladder's limit); a wider ladder is then suggested.",
+        "Zones with no crossing inside the ladder are reported 'out_of_range' with a direction (and get the ladder's limit); a wider ladder is then suggested. Zones that cannot be read (too little contrast) are 'uncertain' and get no correction.",
         `The zone planes are blended continuously onto the mesh points, clamped to ±max_delta (default ${LADDER_DEFAULT_MAX_DELTA}, max ${LADDER_MAX_DELTA_CAP}) and rounded to 0.005 mm.`,
         "Returns the corrected mesh, the delta grid, per-zone delta/confidence/status and an annotated PNG (also attached). The mesh must be the one that was loaded when the ladder was printed.",
         "To apply: apply_mesh(mesh_text, max_delta) — ladder corrections can exceed apply_mesh's default 0.10 limit.",

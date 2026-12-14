@@ -138,8 +138,9 @@ describe("MCP ladder tools", () => {
     // The same photo again replaces the record instead of adding one.
     await call(c, "analyze_ladder", { image_base64: Buffer.from(photoPng).toString("base64"), layout: smallLayoutPath, mesh_text: block, session: "ladder-mcp" });
     expect((await loadSession("ladder-mcp"))?.ladders?.length).toBe(1);
-    const mpu = sessionMmPerUnit(s!);
+    const mpu = sessionMmPerUnit(s!, "backlit");
     expect(mpu).not.toBeNull();
+    expect(sessionMmPerUnit(s!, "on-bed")).toBeNull(); // backlit ladder scores do not calibrate on-bed photos
     // correct_mesh in that session uses the ladder's calibration.
     const cm = await call(c, "correct_mesh", {
       image_base64: Buffer.from(fixtureBytes("test7-phone-backlit.jpg")).toString("base64"),

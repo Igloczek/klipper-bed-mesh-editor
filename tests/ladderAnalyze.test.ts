@@ -236,3 +236,35 @@ describe("analyze_ladder on a synthetic backlit photo", () => {
     expect(() => analyzeLadder({ image: img, layout, mesh, options: { maxDelta: 0.25 } })).toThrow(/max_delta/);
   });
 });
+
+describe("analyze_ladder: non-square bed and unreadable zones (council review)", () => {
+  it("a 250×210 bed: the sheet is one piece, found whole, and the field is recovered", () => {
+    const layout = generateLayout({ bedX: 250, bedY: 210 });
+    const field = (x: number, y: number) => 0.03 * Math.sin(x / 60) - 0.0002 * (y - 105);
+    const img = renderLadderPhoto(layout, field, {
+      corners: { frontLeft: { x: 200, y: 1380 }, frontRight: { x: 1620, y: 1370 }, backRight: { x: 1580, y: 200 }, backLeft: { x: 230, y: 190 } },
+    });
+    const r = analyzeLadder({ image: img, layout, mesh, annotate: false });
+    expect(r.orientation.margin).toBeGreaterThan(0.1);
+    let maxErr = 0;
+    for (const z of r.zones) {
+      const zr = layout.zones.find((q) => q.zx === z.zx && q.zy === z.zy)!;
+      maxErr = Math.max(maxErr, Math.abs(field(zr.cx, zr.cy) - z.delta));
+    }
+    expect(maxErr).toBeLessThanOrEqual(0.02);
+  });
+
+  it("an unreadable zone gets no correction, even on an asymmetric ladder", () => {
+    const offsets = [-0.2, -0.12, -0.04, 0.04, 0.12];
+    const layout = generateLayout({ bedX: 245, bedY: 245, offsets, layerHeight: 0.3 });
+    const img = renderLadderPhoto(layout, () => -0.05, { blankZones: [[2, 1]] });
+    const r = analyzeLadder({ image: img, layout, mesh, annotate: false });
+    const z = r.zones.find((q) => q.zx === 2 && q.zy === 1)!;
+    expect(z.status).toBe("uncertain");
+    expect(z.delta).toBe(0);
+    expect(r.suggestion).toMatch(/could not be read/);
+    // The others still read about -0.05.
+    const others = r.zones.filter((q) => q !== z);
+    expect(others.every((q) => Math.abs(q.delta + 0.05) <= 0.04)).toBe(true);
+  });
+});

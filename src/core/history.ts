@@ -59,10 +59,15 @@ export interface Session {
  * Best mm-per-badness-unit known to a session for the uniform-sheet analysis:
  * the most recent of a calibrated iteration or a ladder measurement.
  */
-export function sessionMmPerUnit(session: Session | null): { value: number; source: "calibrated" | "ladder" } | null {
+/**
+ * Latest calibrated mm/unit: from a uniform-sheet iteration (as in v1.0), or
+ * from a ladder — ladders are analysed backlit, so their value only applies to
+ * backlit corrections.
+ */
+export function sessionMmPerUnit(session: Session | null, mode: PhotoMode): { value: number; source: "calibrated" | "ladder" } | null {
   if (!session) return null;
   const it = [...session.iterations].reverse().find((i) => i.mmPerUnitSource === "calibrated");
-  const ld = [...(session.ladders ?? [])].reverse().find((l) => l.mmPerUnit !== null);
+  const ld = mode === "backlit" ? [...(session.ladders ?? [])].reverse().find((l) => l.mmPerUnit !== null) : undefined;
   if (it && (!ld || it.timestamp >= ld.timestamp)) return { value: it.mmPerUnit, source: "calibrated" };
   if (ld && ld.mmPerUnit !== null) return { value: ld.mmPerUnit, source: "ladder" };
   return null;
