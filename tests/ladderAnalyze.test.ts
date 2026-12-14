@@ -93,6 +93,25 @@ describe("per-zone plane fit", () => {
     return out;
   }
 
+  it("pure noise (no signal) is rarely read as a confident zone: levels must stand out from the within-offset scatter", () => {
+    // Medians of noise often look monotone; the level separation check keeps such zones uncertain.
+    let seed = 11;
+    const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+    const gauss = () => Math.sqrt(-2 * Math.log(rnd() + 1e-12)) * Math.cos(2 * Math.PI * rnd());
+    for (const n of [4, 5]) {
+      const offs = n === 4 ? [-0.06, -0.02, 0.02, 0.06] : OFFSETS;
+      const sq = latinSquare(n, 3);
+      let ok = 0;
+      const N = 400;
+      for (let t = 0; t < N; t++) {
+        const s: ZoneSample[] = [];
+        for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) s.push({ offset: offs[sq[i][j]], dx: (j - (n - 1) / 2) * 15, dy: (i - (n - 1) / 2) * 15, score: 0.3 * gauss() });
+        if (fitZone(s, offs[1] - offs[0], 0.002).status === "ok") ok++;
+      }
+      expect(ok / N).toBeLessThan(0.08);
+    }
+  });
+
   it("recovers the zone-centre error and the in-zone gradient", () => {
     const f = fitZone(samples(0.013, 0.0006, -0.0004), 0.04, 0.004);
     expect(f.status).toBe("ok");

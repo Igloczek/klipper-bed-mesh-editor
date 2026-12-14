@@ -216,10 +216,11 @@ export const LATTICE_SEARCH = 4.5;
 const LATTICE_MIN_CONTRAST = 0.1;
 /**
  * The outer band must be this much (relative) darker than the first patches inside it. Lower than
- * LATTICE_MIN_CONTRAST: on a real backlit photo (test #12) the back band read only ~10% darker
- * than its patches, while on a whole-cell error both samples are patches (no contrast at all).
+ * LATTICE_MIN_CONTRAST: on the real backlit photo #12 the back band reads ~11% darker than its
+ * patches, while on a whole-cell error both samples are patches (a blurred rib can make the "band"
+ * sample ~5% darker, so not lower than this).
  */
-const BAND_MIN_CONTRAST = 0.05;
+const BAND_MIN_CONTRAST = 0.08;
 /** Share of each axis's seams where a rib must be found. */
 const LATTICE_MIN_FOUND = 0.85;
 
@@ -662,7 +663,19 @@ export function zoneCrossing(xsIn: number[], scoresIn: number[], step?: number, 
   const monotone = gsst > 1e-9 && sst > 1e-9 ? Math.max(0, 1 - gsse / gsst) : 0;
   const first = f[0];
   const last = f[f.length - 1];
-  const contrast = Math.min(1, (last - first) / (4 * deadband));
+  // The levels must also stand out from the patch-to-patch scatter within each
+  // offset: pure noise gives monotone-looking medians surprisingly often.
+  // Pooled within-offset SD (around each offset's median) -> standard error of
+  // a level; the fitted rise must be a few of those.
+  let wss = 0;
+  xsIn.forEach((x, i) => {
+    const g = xs.findIndex((v) => Math.abs(v - x) < 1e-9);
+    wss += (scoresIn[i] - ys[g]) ** 2;
+  });
+  const perGroup = n / xs.length;
+  const pooled = n > xs.length ? Math.sqrt(wss / (n - xs.length)) : 0;
+  const standOut = pooled > 1e-9 ? Math.min(1, (last - first) / ((LEVEL_SEPARATION * pooled) / Math.sqrt(perGroup))) : 1;
+  const contrast = Math.min(1, (last - first) / (4 * deadband)) * standOut;
   if (first > deadband) {
     return { delta: lo, status: "out_of_range", twoSided: false, direction: "lower", confidence: round2(Math.min(1, first / (3 * deadband)) * 0.8), residual };
   }
@@ -683,6 +696,9 @@ export function zoneCrossing(xsIn: number[], scoresIn: number[], step?: number, 
     last <= deadband && delta >= hi - st / 2 ? "raise" : first >= -deadband && delta <= lo + st / 2 ? "lower" : undefined;
   return { delta, status: confidence < LADDER_MIN_CONFIDENCE ? "uncertain" : "ok", twoSided: bracketed === 1, confidence, residual, edge };
 }
+
+/** The fitted rise across a zone's offsets must be this many standard errors of a level (pooled within-offset scatter). */
+const LEVEL_SEPARATION = 4;
 
 /** A zone below this confidence is reported uncertain (no correction). */
 export const LADDER_MIN_CONFIDENCE = 0.25;
@@ -815,7 +831,10 @@ export function fitZone(samples: ZoneSample[], step: number, maxGradient: number
   // with a two-sided crossing, and its confidence is at least that of the
   // flat fit (the tilted offsets are all distinct, so the
   // per-offset medians no longer smooth the patch noise).
-  if (c.status === "out_of_range" || !c.twoSided) return { ...flat, gx: 0, gy: 0, gradientFitted: false };
+  // Nor when either fit alone is too weak to read: the flat fit carries the
+  // check against within-offset scatter, the tilted one must stand on its own.
+  if (c.status === "out_of_range" || !c.twoSided || flat.status === "uncertain" || c.confidence < LADDER_MIN_CONFIDENCE)
+    return { ...flat, gx: 0, gy: 0, gradientFitted: false };
   const confidence = Math.max(c.confidence, flat.confidence);
   // Keep the plane within one ladder step of the tested range over the zone:
   // beyond that it is extrapolation, not measurement.
