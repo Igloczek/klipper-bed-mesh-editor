@@ -726,7 +726,9 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
       `${out.length} zone(s) out of range and ${edges.length} at the ladder's end (${lower} need lowering toward/beyond ${offsets[0]}, ` +
       `${raise} raising toward/beyond ${offsets[offsets.length - 1]}). Apply this correction (it moves those zones by at most the ladder's limit), ` +
       `then print a wider ladder, e.g. offsets ${JSON.stringify(widerOffsets(offsets, lower > 0, raise > 0, layout.params.layerHeight))}` +
-      (lower > 0 ? ` (offsets below ${round3(LADDER_MIN_CLEARANCE - layout.params.layerHeight)} need a thicker first layer: layer height + lowest offset >= ${LADDER_MIN_CLEARANCE} mm).` : ".");
+      (lower > 0 && offsets[0] <= round3(LADDER_MIN_CLEARANCE - layout.params.layerHeight)
+        ? ` (this ladder already starts at the bed-clearance floor, so it cannot go lower: to test lower, slice with a thicker first layer so that layer height + lowest offset >= ${LADDER_MIN_CLEARANCE} mm).`
+        : lower > 0 ? ` (offsets below ${round3(LADDER_MIN_CLEARANCE - layout.params.layerHeight)} need a thicker first layer: layer height + lowest offset >= ${LADDER_MIN_CLEARANCE} mm).` : ".");
   }
   const unread = zones.filter((z) => z.status === "uncertain").length;
   if (unread) {
@@ -761,7 +763,6 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
   return result;
 }
 
-/** Same number of offsets, twice the spacing, centred on the side that ran out; kept within ±0.20. */
 /**
  * A wider ladder (same count, twice the spacing) shifted toward the side that
  * ran out, kept within ±LADDER_MAX_DELTA_CAP and above the bed: the lowest

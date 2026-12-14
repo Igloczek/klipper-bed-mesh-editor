@@ -178,8 +178,10 @@ for (const fmt of ["comment", "exclude"] as const) {
       expect(lines[reset - 1]).toBe("G1 X30 Y40 F30000"); // travel to the brim at the lift
       expect(lines[reset + 1]).toBe("G1 E.8 F1800");
       const end = lines.findIndex((l) => l.startsWith("END_PRINT"));
-      expect(simulate(r.gcode)[end].offsetUm).toBe(80); // the end macro runs at the lift, reached by moving up
-      expect(lines.at(-2)).toMatch(/^SET_GCODE_OFFSET Z_ADJUST=-0\.080 ; klipper-bed-mesh ladder final reset \(no move\)$/);
+      // The last extrusion is a brim ear at 0: the end macro runs at 0, behind an explicit (zero) final reset.
+      expect(simulate(r.gcode)[end].offsetUm).toBe(0);
+      expect(lines[end - 1]).toMatch(/^SET_GCODE_OFFSET Z_ADJUST=0\.000 ; klipper-bed-mesh ladder final reset before the end G-code \(no move\)$/);
+      expect(r.resetBeforeEndGcode).toBe(true);
       assertSafe(r.gcode, layout);
     });
 
@@ -295,6 +297,49 @@ describe("prepare_ladder_gcode: council round 2", () => {
   it("refuses to lower the nozzle in place when there is no travel between patches", () => {
     const g = base.replace(/^G1 X\S+ Y\S+ F30000$/gm, "");
     expect(() => prepareLadderGcode(g, layout)).toThrow(/no travel move|lowered in place/);
+  });
+
+  const noTrailingBrim = (g: string) => g.replace(/G1 X30 Y40 F30000\nG1 E\.8 F1800\n;TYPE:Brim\nG1 X31 Y40 E\.02\n;TYPE:Custom/, ";TYPE:Custom");
+
+  it("resets to 0 (no move) before the end G-code, so PRINT_END runs at the user's own offset", () => {
+    for (const fmt of ["comment", "exclude"] as const) {
+      const g = noTrailingBrim(fakeGcode(layout, fmt));
+      const r = prepareLadderGcode(g, layout);
+      const lines = r.gcode.split("\n");
+      const end = lines.findIndex((l) => l.startsWith("END_PRINT"));
+      // The last patch's own height is still in force after its wipe; the reset undoes exactly that.
+      const lastPatch = layout.patches.find((p) => p.name === [...layout.patches].map((q) => q.name).at(-1))!;
+      expect(simulate(r.gcode)[end - 2].offsetUm).toBe(Math.round(lastPatch.offset * 1000));
+      expect(lines[end - 1]).toMatch(/^SET_GCODE_OFFSET Z_ADJUST=-?\d\.\d{3} ; klipper-bed-mesh ladder final reset before the end G-code \(no move\)$/);
+      expect(simulate(r.gcode)[end].offsetUm).toBe(0);
+      expect(lines.filter((l) => l.includes(LADDER_TAG) && !l.startsWith(LADDER_TAG) && !l.includes("MOVE=1")).length).toBe(1);
+      expect(r.resetBeforeEndGcode).toBe(true);
+      assertSafe(r.gcode, layout);
+    }
+  });
+
+  it("keeps the reset at the end of the file if a later absolute Z move would go below the ladder's top", () => {
+    const g = noTrailingBrim(fakeGcode(layout, "exclude")).replace("END_PRINT", "END_PRINT\nG1 Z0.25 F600");
+    const r = prepareLadderGcode(g, layout);
+    const lines = r.gcode.split("\n");
+    expect(simulate(r.gcode)[lines.findIndex((l) => l.startsWith("END_PRINT"))].offsetUm).toBe(80);
+    expect(lines.at(-2)).toMatch(/final reset \(no move\)$/);
+    expect(r.resetBeforeEndGcode).toBe(false);
+    expect(lines[0]).toMatch(/PRINT_END sets an absolute SET_GCODE_OFFSET/);
+    // A Z move above the ladder's top is fine.
+    const ok = prepareLadderGcode(noTrailingBrim(fakeGcode(layout, "exclude")).replace("END_PRINT", "END_PRINT\nG1 Z0.6 F600"), layout);
+    expect(ok.resetBeforeEndGcode).toBe(true);
+  });
+
+  it("refuses a patch duplicated in the slicer (same name, new id)", () => {
+    const dup = (g: string, re: RegExp) => {
+      const m = re.exec(g)!;
+      return g.replace(m[0], m[0] + "\n" + m[0].replace(/id(_|:)0/g, "id$199"));
+    };
+    const ex = dup(fakeGcode(layout, "exclude"), /EXCLUDE_OBJECT_START NAME=\S+_id_0_copy_0[\s\S]*?EXCLUDE_OBJECT_END NAME=\S+_id_0_copy_0/);
+    expect(() => prepareLadderGcode(ex, layout)).toThrow(/appears twice/);
+    const cm = dup(fakeGcode(layout, "comment"), /; printing object \S+ id:0 copy 0[\s\S]*?; stop printing object \S+ id:0 copy 0/);
+    expect(() => prepareLadderGcode(cm, layout)).toThrow(/appears twice/);
   });
 
   it("refuses extra copies of a patch", () => {

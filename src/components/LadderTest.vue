@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Textarea } from "@/components/ui/textarea";
 import { Check, Copy, Download, FileCode, Layers, Loader2, ScanSearch, Upload, X } from "lucide-vue-next";
+import { defaultZones } from "@/core/ladder/layout";
 import { extractMeshBlock, parseMesh } from "@/utils/meshParser";
 import {
   ladderAnalyze,
@@ -44,8 +45,20 @@ const busy = ref<"" | "generate" | "prepare" | "analyze">("");
 // 1. generate
 const bedX = ref(245);
 const bedY = ref(245);
-const zonesX = ref(4);
-const zonesY = ref(4);
+const zonesX = ref(defaultZones(245, 245).zonesX);
+const zonesY = ref(defaultZones(245, 245).zonesY);
+// Zone count follows the bed size (about 60 mm per zone) whenever the bed size is changed; it can be edited afterwards.
+let syncing = false;
+watch(
+  [bedX, bedY],
+  ([x, y]) => {
+    if (syncing || !Number.isFinite(x) || !Number.isFinite(y)) return;
+    const d = defaultZones(x, y);
+    zonesX.value = d.zonesX;
+    zonesY.value = d.zonesY;
+  },
+  { flush: "sync" },
+);
 const offsetsText = ref("-0.08, -0.04, 0, 0.04, 0.08");
 function storedLayout(): LadderLayoutJson | null {
   try {
@@ -57,8 +70,10 @@ function storedLayout(): LadderLayoutJson | null {
 }
 const layout = ref<LadderLayoutJson | null>(storedLayout());
 function syncFields(v: LadderLayoutJson) {
+  syncing = true;
   bedX.value = v.params.bedX;
   bedY.value = v.params.bedY;
+  syncing = false;
   zonesX.value = v.params.zonesX;
   zonesY.value = v.params.zonesY;
   offsetsText.value = v.params.offsets.join(", ");

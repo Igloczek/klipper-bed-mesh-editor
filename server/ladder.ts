@@ -84,7 +84,6 @@ export interface PrepareFileResult extends Omit<PrepareResult, "gcode"> {
   outPath: string;
 }
 
-/** Read the slicer's G-code, inject the offsets, write a NEW file. On any error nothing is written. */
 /** True when both paths name the same existing file (symlinks, hard links, case-insensitive file systems). */
 async function sameFile(a: string, b: string): Promise<boolean> {
   try {
@@ -95,6 +94,7 @@ async function sameFile(a: string, b: string): Promise<boolean> {
   }
 }
 
+/** Read the slicer's G-code, inject the offsets, write a NEW file. On any error nothing is written. */
 export async function prepareLadderFile(gcodePath: string, layoutInput: unknown, outPath?: string): Promise<PrepareFileResult> {
   const src = resolve(gcodePath);
   const out = resolve(outPath ?? defaultPreparedPath(src));

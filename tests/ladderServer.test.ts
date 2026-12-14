@@ -102,6 +102,8 @@ describe("MCP ladder tools", () => {
     expect(r.isError).toBeFalsy();
     const summary = jsonAfter(textOf(r), "JSON:");
     expect(summary.objects.length).toBe(36);
+    expect(textOf(r)).toMatch(/final reset without a move before the end G-code/);
+    expect(summary.resetBeforeEndGcode).toBe(true);
     expect(readFileSync(input, "utf8")).toBe(original);
     const out = readFileSync(join(work, "orca.ladder.gcode"), "utf8");
     expectAllOffsets(out);

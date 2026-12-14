@@ -65,11 +65,13 @@ export interface PrepareResult {
   maxAbsOffset: number;
   /** First-layer Z found in the G-code (mm), used for the bed-clearance check. */
   firstLayerZ: number | null;
+  /** True when the offset is back to 0 before the end G-code (else the reset is the file's last line). */
+  resetBeforeEndGcode: boolean;
 }
 
 const EXCL_START = /^\s*EXCLUDE_OBJECT_START\s+NAME=(?:"([^"]*)"|'([^']*)'|(\S+))/i;
 const EXCL_END = /^\s*EXCLUDE_OBJECT_END\b/i;
-const CMT_START = /^;\s*printing object (\S+)(?: id:\d+)?(?: copy (\d+))?\s*$/;
+const CMT_START = /^;\s*printing object (\S+)(?: id:(\d+))?(?: copy (\d+))?\s*$/;
 const CMT_END = /^;\s*stop printing object (\S+)(?: id:\d+)?(?: copy \d+)?\s*$/;
 const WIPE_START = /^;\s*WIPE_START\b/;
 const WIPE_END = /^;\s*WIPE_END\b/;
@@ -117,8 +119,11 @@ export class LineClassifier {
   private e = 0;
   /** Last absolute Z commanded (G90), or null. */
   z: number | null = null;
+  /** The last classified line commanded Z (absolute, or relative with a known Z). */
+  zSet = false;
 
   classify(line: string): LineKind {
+    this.zSet = false;
     const { code, params } = parseCmd(line);
     if (code === "") return "quiet";
     if (code === "M82") this.eModeRel = false;
@@ -141,7 +146,10 @@ export class LineClassifier {
         extruding = this.relE ? v > 0 : v > this.e;
         this.e = this.relE ? this.e + v : v;
       }
-      if (params.has("Z")) this.z = this.relAll ? (this.z === null ? null : this.z + params.get("Z")!) : params.get("Z")!;
+      if (params.has("Z")) {
+        this.z = this.relAll ? (this.z === null ? null : this.z + params.get("Z")!) : params.get("Z")!;
+        this.zSet = true;
+      }
       if (!xy) return "quiet"; // retract/unretract, z-hop, feed rate
       return extruding ? "extrude" : "travel";
     }
@@ -171,9 +179,11 @@ function findSegments(lines: string[]): { format: LabelFormat; segments: Segment
   const format: LabelFormat = hasExclude ? "exclude_object" : "comment";
   const segments: Segment[] = [];
   let open: { name: string; start: number } | null = null;
+  const idOf = new Map<string, string>();
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i];
     let startName: string | null = null;
+    let startId: string | null = null;
     let isEnd = false;
     let endName: string | null = null;
     if (format === "exclude_object") {
@@ -181,6 +191,7 @@ function findSegments(lines: string[]): { format: LabelFormat; segments: Segment
       if (m) {
         startName = m[1] ?? m[2] ?? m[3];
         const cp = /_copy_(\d+)$/i.exec(startName);
+        startId = /_id_(\d+)_copy_\d+$/i.exec(startName)?.[1] ?? null;
         if (cp && cp[1] !== "0") throw new Error(`Line ${i + 1}: object "${startName}" is an extra copy; slice the ladder 3MF unmodified (one instance per patch)`);
       }
       else if (EXCL_END.test(l)) {
@@ -192,7 +203,8 @@ function findSegments(lines: string[]): { format: LabelFormat; segments: Segment
       const m = CMT_START.exec(l);
       if (m) {
         startName = m[1];
-        if (m[2] !== undefined && m[2] !== "0") throw new Error(`Line ${i + 1}: object "${startName}" copy ${m[2]} is an extra copy; slice the ladder 3MF unmodified (one instance per patch)`);
+        startId = m[2] ?? null;
+        if (m[3] !== undefined && m[3] !== "0") throw new Error(`Line ${i + 1}: object "${startName}" copy ${m[3]} is an extra copy; slice the ladder 3MF unmodified (one instance per patch)`);
       }
       else {
         const e = CMT_END.exec(l);
@@ -203,6 +215,13 @@ function findSegments(lines: string[]): { format: LabelFormat; segments: Segment
       }
     }
     if (startName !== null) {
+      // A patch duplicated in the slicer keeps its name but gets a new id.
+      const key = normalizeLabel(startName);
+      const seenId = idOf.get(key);
+      if (startId !== null && seenId !== undefined && seenId !== startId) {
+        throw new Error(`Line ${i + 1}: object "${key}" appears twice (ids ${seenId} and ${startId}); slice the ladder 3MF unmodified (one instance per patch)`);
+      }
+      if (startId !== null) idOf.set(key, startId);
       if (open) throw new Error(`Line ${i + 1}: object "${startName}" starts before "${open.name}" ends (nested labels)`);
       open = { name: startName, start: i };
     } else if (isEnd) {
@@ -264,9 +283,12 @@ export function prepareLadderGcode(gcode: string, layout: LadderLayout): Prepare
   });
   const cls = new LineClassifier();
   const kinds: LineKind[] = [];
+  /** Z commanded on each line (NaN: none; -Infinity: Z commanded but unknown). */
+  const zAt = new Float64Array(lines.length).fill(NaN);
   let firstLayerZ: number | null = null;
   for (let i = 0; i < lines.length; i++) {
     kinds.push(cls.classify(lines[i]));
+    if (cls.zSet) zAt[i] = cls.z ?? -Infinity;
     if (firstLayerZ === null && kinds[i] === "extrude" && segOf[i] >= 0) firstLayerZ = cls.z;
   }
   // After the first patch nothing else may change the G-code offset: our
@@ -317,6 +339,33 @@ export function prepareLadderGcode(gcode: string, layout: LadderLayout): Prepare
   });
   constraints.push({ i: lines.length, value: 0, seg: -1 });
 
+  // End G-code: reset to 0 (no MOVE) just before the first non-ladder command
+  // after the last extrusion, so PRINT_END and other end macros run at the
+  // user's own offset (a macro that sets an absolute offset is then not
+  // undone by a later relative reset). Without MOVE Klipper applies the
+  // change only on the next absolute Z move; X/Y moves and relative Z moves
+  // keep the nozzle's height. So this is safe unless a later absolute Z move
+  // in the file goes below the top of the ladder at the lift; then the reset
+  // stays at the end of the file.
+  let lastExtrusion = -1;
+  for (let k = 0; k < constraints.length; k++) if (constraints[k].i < lines.length && kinds[constraints[k].i] === "extrude") lastExtrusion = k;
+  let endReset = -1; // line index
+  for (let k = lastExtrusion + 1; k < constraints.length - 1; k++) {
+    if (constraints[k].value === OTHER) {
+      endReset = constraints[k].i;
+      break;
+    }
+  }
+  const tailFloor = um(firstLayerZ ?? layout.params.layerHeight) + lift;
+  if (endReset >= 0) {
+    for (let i = endReset; i < lines.length; i++) {
+      if (!Number.isNaN(zAt[i]) && um(zAt[i]) < tailFloor) {
+        endReset = -1;
+        break;
+      }
+    }
+  }
+
   const inserts = new Map<number, string[]>();
   let inserted = 0;
   let cur = 0;
@@ -335,6 +384,7 @@ export function prepareLadderGcode(gcode: string, layout: LadderLayout): Prepare
   let patchSeen = false;
   /** Height of the last thing printed (nothing yet: -Infinity). */
   let lastPrinted = -Infinity;
+  let endDone = false;
   for (const c of constraints) {
     // Lines strictly between prev and c are travel or quiet.
     const prevIsExtrusion = prev.i >= 0 && kinds[prev.i] === "extrude";
@@ -354,10 +404,12 @@ export function prepareLadderGcode(gcode: string, layout: LadderLayout): Prepare
       if (firstFree < 0) firstFree = i;
     }
     const samePatch = prev.seg >= 0 && prev.seg === c.seg;
-    if (firstFree >= 0 && !samePatch && patchSeen) {
+    if (firstFree >= 0 && !samePatch && patchSeen && !endDone) {
       // Lift before the next object's start label if there is one before the
-      // travel: if that object is excluded at runtime, Klipper skips its block
-      // (and anything inserted in it), so the lift must come before it.
+      // travel: if that object is excluded at runtime, Klipper drops the moves
+      // of its block (the offset commands still run, only their MOVE is
+      // suppressed), so the lift goes before the label to happen with a move
+      // the nozzle actually makes.
       let liftAt = firstFree;
       for (let i = prev.i + 1; i < firstFree; i++) {
         if (labelStarts.has(i)) {
@@ -375,7 +427,19 @@ export function prepareLadderGcode(gcode: string, layout: LadderLayout): Prepare
         `Line ${c.i + 1}: no travel move before this extrusion, so lowering the nozzle to ${fmtUm(c.value)} mm would happen on top of what was just printed; refusing`,
       );
     }
-    if (c.i === lines.length) {
+    if (endReset >= 0 && c.i === endReset) {
+      // Always written (even as 0.000) so the end of the ladder is explicit.
+      {
+        const list = inserts.get(c.i) ?? [];
+        list.push(`SET_GCODE_OFFSET Z_ADJUST=${fmtUm(-cur)} ${LADDER_TAG} final reset before the end G-code (no move)`);
+        inserts.set(c.i, list);
+        inserted++;
+        cur = 0;
+      }
+      endDone = true;
+    } else if (endDone) {
+      // After the final reset: nothing more to do (no extrusions follow).
+    } else if (c.i === lines.length) {
       // No MOVE: the toolhead stays where the end G-code left it.
       if (cur !== 0) {
         // Before the file's trailing newline, if it has one.
@@ -398,7 +462,7 @@ export function prepareLadderGcode(gcode: string, layout: LadderLayout): Prepare
   // Header: what was done, and what to do after a cancelled print.
   const head = inserts.get(0) ?? [];
   head.unshift(
-    `${LADDER_TAG}: per-patch SET_GCODE_OFFSET Z_ADJUST lines (relative, sum 0). If this print is cancelled, the adjustment in effect stays active: run SET_GCODE_OFFSET Z=<your usual offset> (normally 0) or FIRMWARE_RESTART before the next print.`,
+    `${LADDER_TAG}: per-patch SET_GCODE_OFFSET Z_ADJUST lines (relative, sum 0). If this print is cancelled, the adjustment in effect stays active: run SET_GCODE_OFFSET Z=<your usual offset> (normally 0) or FIRMWARE_RESTART before the next print. ${endReset >= 0 ? "The adjustment is back to 0 (no move) before the end G-code." : "The end G-code runs at the lift and the final reset is the last line (an absolute Z move below the ladder's top follows the last patch): if your end G-code/PRINT_END sets an absolute SET_GCODE_OFFSET Z=, run SET_GCODE_OFFSET Z=<your usual offset> after the print."}`,
   );
   inserts.set(0, head);
 
@@ -427,6 +491,7 @@ export function prepareLadderGcode(gcode: string, layout: LadderLayout): Prepare
     lift: lift / 1000,
     maxAbsOffset: Math.max(lift, ...layout.patches.map((p) => Math.abs(um(p.offset)))) / 1000,
     firstLayerZ,
+    resetBeforeEndGcode: endReset >= 0 || lift === 0,
   };
 }
 
@@ -454,6 +519,8 @@ export function checkSimulation(gcode: string, layout: LadderLayout, format: Lab
   let patchSeen = false;
   let movedAway = true;
   let lastPrinted = -Infinity;
+  let ended = false; // past the final reset (no MOVE)
+  let firstZ: number | null = null;
   let n = 0;
   const fail = (msg: string, l: string) => {
     throw new Error(`Internal check failed: ${msg}: ${l}`);
@@ -465,6 +532,8 @@ export function checkSimulation(gcode: string, layout: LadderLayout, format: Lab
       const m = /^SET_GCODE_OFFSET Z_ADJUST=([-+]?\d+\.\d+)(?: MOVE=1)? ;/.exec(l);
       if (!m) throw new Error(`Malformed ladder line: ${l}`);
       const d = um(Number(m[1]));
+      if (ended) fail("ladder line after the final reset", l);
+      if (!l.includes(" MOVE=1 ")) ended = true;
       if (d < 0 && l.includes(" MOVE=1 ") && !movedAway && cur + d < lastPrinted) {
         fail("nozzle lowered in place below what was just printed (no travel away first)", l);
       }
@@ -484,7 +553,15 @@ export function checkSimulation(gcode: string, layout: LadderLayout, format: Lab
       inWipe = false;
     }
     const kind = cls.classify(l);
+    if (ended) {
+      // Offset back to 0 without a move: only an absolute Z move applies it,
+      // and none may go below the ladder's top at the lift.
+      if (kind === "extrude") fail("extrusion after the final reset", l);
+      if (cls.zSet && (cls.z === null || um(cls.z) < um(firstZ ?? layout.params.layerHeight) + liftUm)) fail("Z move below the ladder's top after the final reset", l);
+      continue;
+    }
     if (kind === "extrude") {
+      if (firstZ === null && inside) firstZ = cls.z;
       n++;
       const want = inside ? inside.value : 0;
       if (cur !== want) fail(`extrusion at ${fmtUm(cur)} mm instead of ${fmtUm(want)} mm`, l);
