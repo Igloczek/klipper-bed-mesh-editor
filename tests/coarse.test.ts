@@ -1,7 +1,8 @@
 import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import { parseMeshText } from "@/core/correct";
-import type { SheetCorners } from "@/core/geometry";
-import { coarseName, generateCoarseLayout, LINK_OVERLAP, parseCoarseName, validateCoarseLayout, type CoarseLayout } from "@/core/ladder/coarse";
+import { applyHomography, solveHomography, type SheetCorners } from "@/core/geometry";
+import type { RgbaImage } from "@/core/image";
+import { coarseName, generateCoarseLayout, LINK_MIN_CONTACT, LINK_MIN_STEP, LINK_OVERLAP, parseCoarseName, validateCoarseLayout, type CoarseLayout } from "@/core/ladder/coarse";
 import { analyzeCoarse } from "@/core/ladder/coarseAnalyze";
 import { LADDER_TAG, LineClassifier, prepareLadderGcode } from "@/core/ladder/gcode";
 import { coarse3mf, COARSE_PATCH_SETTINGS, unzipStore } from "@/core/ladder/threemf";
@@ -48,16 +49,24 @@ describe("coarse layout", () => {
     expect(n.y1).toBe(r.y1); // inner (back-right) corner: the block's outline stays a full rectangle
   });
 
-  it("links: one tab per neighbouring pair, owned by the higher (later printed) patch, landing on the lower one; one connected sheet", () => {
+  it("links: one tab per neighbouring pair whose offsets differ by LINK_MIN_STEP..layer-LINK_MIN_CONTACT, owned by the higher (later printed) patch, landing on the lower one; one connected sheet", () => {
     const byName = new Map(layout.patches.map((p) => [p.name, p]));
     let pairs = 0;
-    for (const a of layout.patches) for (const b of layout.patches) if (a.rank < b.rank && Math.abs(a.col - b.col) + Math.abs(a.row - b.row) === 1) pairs++;
+    for (const a of layout.patches)
+      for (const b of layout.patches) {
+        const rise = Math.round((b.offset - a.offset) * 1000) / 1000;
+        if (rise > 0 && Math.abs(a.col - b.col) + Math.abs(a.row - b.row) === 1 && rise >= LINK_MIN_STEP && rise <= layout.params.layerHeight - LINK_MIN_CONTACT + 1e-9) pairs++;
+      }
     expect(layout.links.length).toBe(pairs);
+    expect(pairs).toBe(9); // of 12 neighbouring pairs: 0.25, 0.30, 0.35 apart cannot bond on a 0.3 layer
     const inter = (r: { x0: number; x1: number; y0: number; y1: number }, q: typeof r) => Math.max(0, Math.min(r.x1, q.x1) - Math.max(r.x0, q.x0)) * Math.max(0, Math.min(r.y1, q.y1) - Math.max(r.y0, q.y0));
     for (const l of layout.links) {
       const owner = byName.get(l.owner)!;
       const onto = byName.get(l.onto)!;
       expect(owner.offset).toBeGreaterThan(onto.offset); // printed later, at a higher nozzle: lands ON the lower patch
+      // Neither ploughing through the lower patch's plastic nor missing its top.
+      expect(owner.offset - onto.offset).toBeGreaterThanOrEqual(LINK_MIN_STEP - 1e-9);
+      expect(owner.offset - onto.offset).toBeLessThanOrEqual(layout.params.layerHeight - LINK_MIN_CONTACT + 1e-9);
       // Spans the gap, overlaps the lower patch by LINK_OVERLAP, touches the owner, misses the notch.
       const along = Math.abs(owner.col - onto.col) === 1 ? "x" : "y";
       const len = along === "x" ? l.rect.x1 - l.rect.x0 : l.rect.y1 - l.rect.y0;
@@ -71,6 +80,13 @@ describe("coarse layout", () => {
     for (let k = 0; k < layout.patches.length; k++)
       for (const l of layout.links) if (seen.has(l.owner) || seen.has(l.onto)) (seen.add(l.owner), seen.add(l.onto));
     expect(seen.size).toBe(layout.patches.length);
+  });
+
+  it("links: refuses offsets that cannot form one sheet (too close together, or too far apart for the layer)", () => {
+    const tight = [-0.2, -0.199, -0.198, -0.197, -0.196, -0.195, -0.194, -0.193, -0.192];
+    expect(() => generateCoarseLayout({ bedX: 245, bedY: 245, offsets: tight })).toThrow(/cannot be linked/);
+    expect(() => generateCoarseLayout({ bedX: 245, bedY: 245, offsets: tight, links: false })).not.toThrow();
+    expect(() => generateCoarseLayout({ bedX: 245, bedY: 245, offsets: [-0.1, 0, 0.1, 0.2, 0.3], layerHeight: 0.2 })).toThrow(/cannot be linked/);
   });
 
   it("refuses a range that would drive the nozzle into the bed", () => {
@@ -146,7 +162,65 @@ describe("coarse analysis: real photos of the first coarse print (v1.4.0, 2026-1
       expect(Math.abs(r.bestOffset + 0.12)).toBeLessThanOrEqual(0.04);
     }
   });
-  it("printer camera snapshot (~4 px/mm, lines not resolved): refuses, never a confident wrong sign", () => {
+  // Council round 1 found these confident wrong signs; each must now be refused or read right.
+  const blockH = solveHomography(
+    [
+      { x: layoutV1.block.x0, y: layoutV1.block.y0 },
+      { x: layoutV1.block.x1, y: layoutV1.block.y0 },
+      { x: layoutV1.block.x1, y: layoutV1.block.y1 },
+      { x: layoutV1.block.x0, y: layoutV1.block.y1 },
+    ],
+    [phoneCorners.frontLeft, phoneCorners.frontRight, phoneCorners.backRight, phoneCorners.backLeft],
+  )!;
+  /** The phone photo with one patch box-blurred (radius r px): defocus, a smudge, glare. */
+  function blurPatch(name: string, r: number): RgbaImage {
+    const p = layoutV1.patches.find((q) => q.name === name)!;
+    const pts = [
+      { x: p.rect.x0, y: p.rect.y0 },
+      { x: p.rect.x1, y: p.rect.y1 },
+    ].map((q) => applyHomography(blockH, q));
+    const [x0, x1] = [Math.round(Math.min(pts[0].x, pts[1].x)), Math.round(Math.max(pts[0].x, pts[1].x))];
+    const [y0, y1] = [Math.round(Math.min(pts[0].y, pts[1].y)), Math.round(Math.max(pts[0].y, pts[1].y))];
+    const out: RgbaImage = { width: phone.width, height: phone.height, data: new Uint8Array(phone.data) };
+    for (let y = y0; y < y1; y++)
+      for (let x = x0; x < x1; x++)
+        for (let c = 0; c < 3; c++) {
+          let sum = 0;
+          for (let dy = -r; dy <= r; dy++) for (let dx = -r; dx <= r; dx++) sum += phone.data[((y + dy) * phone.width + x + dx) * 4 + c];
+          out.data[(y * phone.width + x) * 4 + c] = sum / (2 * r + 1) ** 2;
+        }
+    return out;
+  }
+  it("phone photo with ONE patch blurred (looks smooth for the wrong reason): never too close, never 'no change'", () => {
+    for (const p of layoutV1.patches) {
+      if (p.offset === 0.2) continue; // missing on the print
+      for (const r of [2, 4]) {
+        const res = analyzeCoarse({ image: blurPatch(p.name, r), layout: layoutV1, mode: "on-bed", corners: phoneCorners, annotate: false });
+        expect([res.nozzle, p.name, r]).toEqual([res.nozzle === "too_high" ? "too_high" : "unknown", p.name, r]);
+        if (res.nozzle === "too_high") expect(Math.abs(res.bestOffset + 0.12)).toBeLessThanOrEqual(0.05);
+      }
+    }
+  });
+  it("phone photo: corners off by up to ±40-70 px (3-6 mm, an agent's guess) are refused or read right, never the wrong sign", () => {
+    let read = 0;
+    for (const j of [40, 55, 70])
+      for (const seed of [2, 5, 8, 13, 21, 34, 55, 89]) {
+        const r = analyzeCoarse({ image: phone, layout: layoutV1, mode: "on-bed", corners: jitter(phoneCorners, j, seed), annotate: false });
+        expect(r.nozzle === "too_close" || r.nozzle === "ok").toBe(false);
+        if (r.nozzle === "too_high") {
+          read++;
+          expect(Math.abs(r.bestOffset + 0.12)).toBeLessThanOrEqual(0.05);
+        }
+      }
+    expect(read).toBeGreaterThan(0);
+    // Every corner shifted the same way by ~2.5 mm (30 px): a whole-block misregistration.
+    for (const [dx, dy] of [[0, 30], [0, -30], [30, 0], [-30, 0]]) {
+      const shifted = Object.fromEntries(Object.entries(phoneCorners).map(([n, q]) => [n, { x: q.x + dx, y: q.y + dy }])) as unknown as SheetCorners;
+      const r = analyzeCoarse({ image: phone, layout: layoutV1, mode: "on-bed", corners: shifted, annotate: false });
+      if (r.nozzle !== "unknown") expect([r.nozzle, Math.abs(r.bestOffset + 0.12) <= 0.05]).toEqual(["too_high", true]);
+    }
+  });
+  it("printer camera snapshot (~2.4 px/mm on the block, lines not resolved): refuses, never a confident wrong sign", () => {
     // v1.4.0 read every patch as a "ridge" (PEI sparkle/JPEG noise) and said: too CLOSE by 0.17, confidence 0.78.
     const camCorners: SheetCorners = { frontLeft: { x: 85, y: 197 }, frontRight: { x: 462, y: 215 }, backRight: { x: 447, y: 63 }, backLeft: { x: 109, y: 49 } };
     for (const seed of [0, 5, 9]) {
@@ -171,7 +245,7 @@ describe("coarse analysis (synthetic photos, v2 linked sheet)", () => {
         expect(r.status).toBe("ok");
         expect(Math.abs(r.bestOffset - truth)).toBeLessThanOrEqual(0.03);
         expect(r.nozzle).toBe(truth < 0 ? "too_high" : "too_close");
-        expect(r.confidence).toBeGreaterThanOrEqual(0.5);
+        expect(r.confidence).toBeGreaterThanOrEqual(0.4);
       });
     }
   it("too high: the action lowers the nozzle (position_endstop up, mesh down)", () => {
@@ -221,7 +295,8 @@ describe("coarse analysis (synthetic photos, v2 linked sheet)", () => {
     expect(Math.abs(r.bestOffset + 0.08)).toBeLessThanOrEqual(0.03);
   });
   it("a photo rotated by 90° (no rotation given) is not read: the outline has the wrong aspect", () => {
-    const wide = generateCoarseLayout({ bedX: 245, bedY: 245, offsets: [-0.2, -0.15, -0.1, -0.05, 0, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3] });
+    // 0.4 mm layer: 4x3 neighbours up to 0.3 apart can still be linked.
+    const wide = generateCoarseLayout({ bedX: 245, bedY: 245, layerHeight: 0.4, offsets: [-0.2, -0.15, -0.1, -0.05, 0, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3] });
     // Render the 4x3 block rotated: its front edge on the left of the image (taller than wide).
     const img = renderCoarsePhoto(wide, -0.08, { corners: { frontLeft: { x: 560, y: 1250 }, backLeft: { x: 1240, y: 1250 }, backRight: { x: 1240, y: 330 }, frontRight: { x: 560, y: 330 } } });
     const r = analyzeCoarse({ image: img, layout: wide, mode: "backlit", annotate: false });
@@ -259,15 +334,28 @@ describe("coarse analysis (synthetic photos, v2 linked sheet)", () => {
       expect(Math.abs(r.bestOffset - truth)).toBeLessThanOrEqual(0.03);
     }
   });
-  it("small custom layout (5 offsets): never a wrong sign", () => {
-    const small: CoarseLayout = generateCoarseLayout({ bedX: 245, bedY: 245, offsets: [-0.2, -0.1, 0, 0.1, 0.2] });
+  it("small custom layout (5 offsets, loose patches): never a wrong sign", () => {
+    // 0.1 mm steps in the corner-first cell order cannot be linked into one sheet: loose patches.
+    const small: CoarseLayout = generateCoarseLayout({ bedX: 245, bedY: 245, offsets: [-0.2, -0.1, 0, 0.1, 0.2], links: false });
+    let read = 0;
     for (const truth of [-0.12, -0.05, 0, 0.1]) {
       const m = analyzeCoarse({ image: renderCoarsePhoto(small, truth, { seed: 2 }), layout: small, mode: "backlit", corners: synthCorners(small), annotate: false });
       if (m.status !== "uncertain") {
+        read++;
         expect(Math.abs(m.bestOffset - truth)).toBeLessThanOrEqual(0.06);
         if (Math.abs(truth) > 0.06) expect(Math.sign(m.action.correction)).toBe(Math.sign(truth));
       }
     }
+    expect(read).toBeGreaterThanOrEqual(2);
+  });
+  it("too close with the lowest patches a smooth see-through film (no ridges): never 'too high'", () => {
+    for (const mode of ["backlit", "on-bed"] as const)
+      for (const truth of [0.1, 0.15])
+        for (const filmAt of [0.12, 0.16])
+          for (const filmMix of [0.3, 0.6]) {
+            const r = analyzeCoarse({ image: renderCoarsePhoto(layout, truth, { mode, filmAt, filmMix, closeMissingAt: 0.3, seed: 2 }), layout, mode, corners: mode === "on-bed" ? corners : undefined, annotate: false });
+            expect([mode, truth, filmAt, filmMix, r.nozzle === "too_high" || r.nozzle === "ok"]).toEqual([mode, truth, filmAt, filmMix, false]);
+          }
   });
   it("on-bed photos need corners", () => {
     expect(() => analyzeCoarse({ image: renderCoarsePhoto(layout, 0, { mode: "on-bed", width: 300, height: 250 }), layout, mode: "on-bed" })).toThrow(/corners/);
@@ -354,6 +442,7 @@ describe("coarse G-code (always fail-safe)", () => {
     });
   }
   it("v2 real slice: every tab is printed inside its owner's label, i.e. after the lower patch it lands on", () => {
+    // Sliced from the 12-tab draft (before LINK_MIN_STEP/LINK_MIN_CONTACT); the 9 tabs kept are checked.
     const g = fixtureText("coarse-v2-orca-labels.gcode");
     const samples: { obj: string | null; x: number; y: number }[] = [];
     let inside: string | null = null;

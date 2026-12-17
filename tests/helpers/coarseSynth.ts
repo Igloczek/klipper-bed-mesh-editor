@@ -29,6 +29,9 @@ export interface CoarseSynthOptions {
   /** false: no extrusion-line structure; the error shows only as isotropic noise of `noiseAmp` (indistinguishable from bed texture). */
   lines?: boolean;
   noiseAmp?: number;
+  /** Too close by ≥ filmAt: a smooth, see-through film (no ridges), `filmMix` of the way to the background. */
+  filmAt?: number;
+  filmMix?: number;
 }
 
 function hash(a: number, b: number, seed: number) {
@@ -99,7 +102,9 @@ export function renderCoarsePhoto(layout: CoarseLayout, truth: number, opts: Coa
         const phase = (((p.y / PITCH) % 1) + 1) % 1;
         let f = 1;
         let leak = 0;
-        if (opts.lines === false) {
+        if (opts.filmAt !== undefined && pc.err <= -opts.filmAt) {
+          leak = opts.filmMix ?? 0.6;
+        } else if (opts.lines === false) {
           const amp = Math.min(1, Math.abs(pc.err) / 0.15) * (opts.noiseAmp ?? 0.3);
           f = 1 + amp * (hash(Math.floor(p.x / 0.25), Math.floor(p.y / 0.25), seed + 5) - 0.5);
         } else if (pc.err > 0.01) {

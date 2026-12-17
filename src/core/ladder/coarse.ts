@@ -8,14 +8,16 @@
  *
  * Fail-safe design (a ladder print once turned to spaghetti when the nozzle
  * was far too high: high patches peeled and were dragged around):
- *   - patches are separate objects with gaps between them (no shared frame),
- *     so a patch that fails cannot tear the others off;
- *   - version 2 links them into one peelable sheet without giving that up:
- *     every pair of neighbouring patches gets one tab, owned by the HIGHER
- *     (later printed) patch, that crosses the gap and overlaps the lower
- *     neighbour's edge by `LINK_OVERLAP`. Nothing is linked until both are
- *     down, and the tab lands on top of the lower patch (its nozzle is higher
- *     by the offset difference), never below printed plastic;
+ *   - patches are separate objects with gaps between them (no shared frame);
+ *   - version 2 links them into one peelable sheet:
+ *     neighbouring patches get one tab, owned by the HIGHER (later printed)
+ *     patch, that crosses the gap and overlaps the lower neighbour's edge by
+ *     `LINK_OVERLAP`. The tab lands on top of the lower patch (its nozzle is
+ *     higher by the offset difference, LINK_MIN_STEP … layer − LINK_MIN_CONTACT,
+ *     so it neither ploughs through that plastic nor misses it), never below
+ *     printed plastic. While the higher patch prints, its tab bonds to the lower
+ *     one, so a higher patch dragged off can pull at a neighbour's edge: the
+ *     ascending order and travel lifts, not the gaps, are the fail-safe;
  *   - they print from the lowest offset (most squish, most likely to stick)
  *     to the highest: the 3MF lists them in that order and the slice uses
  *     OrcaSlicer's "As object list" intra-layer order; `prepareLadderGcode`
@@ -101,6 +103,13 @@ export const COARSE_LAYOUT_VERSION = 2;
 /** Tab width (mm, at most a quarter of the patch) and how far it reaches onto the lower neighbour. */
 export const LINK_WIDTH = 4;
 export const LINK_OVERLAP = 0.8;
+/**
+ * A tab is laid only between neighbours whose offsets differ by at least LINK_MIN_STEP (closer, the tab's
+ * nozzle would plough through the lower patch's plastic) and by at most the layer height minus
+ * LINK_MIN_CONTACT (higher, the tab would not reach the lower patch's top and could not bond).
+ */
+export const LINK_MIN_STEP = 0.03;
+export const LINK_MIN_CONTACT = 0.1;
 /** Largest |offset| of a coarse test, mm. */
 export const COARSE_MAX_OFFSET = 0.3;
 /** Commanded height of the lowest patch (layer + lowest offset) must be at least this, mm. */
@@ -211,6 +220,8 @@ export function generateCoarseLayout(input: Partial<CoarseParams> & Pick<CoarseP
         const dc = b.col - a.col;
         const dr = b.row - a.row;
         if (Math.abs(dc) + Math.abs(dr) !== 1) continue;
+        const rise = r3(b.offset - a.offset);
+        if (rise < LINK_MIN_STEP - 1e-9 || rise > params.layerHeight - LINK_MIN_CONTACT + 1e-9) continue;
         let rect: Rect;
         if (dr === 0) {
           const cy = (a.rect.y0 + a.rect.y1) / 2;
@@ -221,6 +232,24 @@ export function generateCoarseLayout(input: Partial<CoarseParams> & Pick<CoarseP
         }
         links.push({ owner: b.name, onto: a.name, rect: { x0: r3(rect.x0), y0: r3(rect.y0), x1: r3(rect.x1), y1: r3(rect.y1) } });
       }
+  }
+  if (params.links) {
+    // Every patch must hang in the one sheet.
+    const seen = new Set([patches[0].name]);
+    for (let grew = true; grew; ) {
+      grew = false;
+      for (const l of links)
+        if (seen.has(l.owner) !== seen.has(l.onto)) {
+          seen.add(l.owner);
+          seen.add(l.onto);
+          grew = true;
+        }
+    }
+    const loose = patches.filter((p) => !seen.has(p.name));
+    if (loose.length)
+      throw new Error(
+        `Patches ${loose.map((p) => p.name).join(", ")} cannot be linked into one sheet: neighbouring offsets must differ by ${LINK_MIN_STEP}…${r3(params.layerHeight - LINK_MIN_CONTACT)} mm (layer ${params.layerHeight} − ${LINK_MIN_CONTACT}). Spread the offsets, use a thicker layer, or links: false (loose patches: photograph them on the bed only)`,
+      );
   }
   return {
     kind: "klipper-bed-mesh-coarse",

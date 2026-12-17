@@ -20,10 +20,13 @@
  * correction +o (+ raises the nozzle).
  *
  * Calibrated on the first real print (tests/fixtures/coarse1-*): a phone
- * photo read right (too high by ~0.12), a printer camera snapshot at ~4 px/mm
+ * photo read right (too high by ~0.12), a printer camera snapshot at ~2.4 px/mm on the block
  * had been read as "too close by 0.17" by v1.4.0's brightness ridge/gap score
  * (PEI sparkle looks like ridges) and is now refused. No reading is given when
- * the lines are not resolved or the texture is not line-shaped.
+ * the lines are not resolved or the texture is not line-shaped, when a texture
+ * window holds an edge (corners off), a patch is missing between printed ones,
+ * the result hangs on one patch (leave-one-out), or a "too high" answer rests
+ * on a smoothest patch that is not solid plastic (a thin too-close film).
  */
 import type { BedMesh } from "@/types/mesh";
 import { serializeMesh } from "@/utils/meshParser";
@@ -62,6 +65,14 @@ export const COARSE_MIN_PX_PER_MM = 7;
 export const COARSE_MIN_LINE_ANISOTROPY = 1.6;
 /** Rise of the line texture (factor) from the smoothest patch to the roughest on a side for full confidence. */
 export const COARSE_FULL_RISE = 2.5;
+/** The smoothest patch must be solid plastic: its window's median level (0 = plastic, 1 = background) at most this. */
+export const COARSE_MAX_SMOOTH_LEVEL = 0.2;
+/** A texture window with more than this share of background (an edge or the bed inside: corners off) is not read. */
+export const COARSE_MAX_WINDOW_BACKGROUND = 0.05;
+/** A window whose texture runs ACROSS the lines' direction this much (anisotropy below it) holds an edge, not lines. */
+export const COARSE_MIN_WINDOW_ANISOTROPY = 0.5;
+/** This many present patches with unreadable windows: the corners are off, no reading. */
+export const COARSE_MAX_UNREADABLE = 2;
 
 export type CoarsePatchState = "present" | "partial" | "missing";
 
@@ -82,6 +93,12 @@ export interface CoarsePatchScore {
   texture?: number;
   /** Texture across the lines / along them (line-shaped texture ≫ 1, bed or JPEG noise ~1). */
   anisotropy?: number;
+  /** Median level of the texture window (0 = plastic, 1 = background): a solid layer is near 0. */
+  level?: number;
+  /** Share of the texture window that looks like background (an edge or the bed inside: misregistered). */
+  bgShare?: number;
+  /** Why the texture was not used in the fit. */
+  unreadable?: string;
 }
 
 export interface CoarseAction {
@@ -329,17 +346,35 @@ export function analyzeCoarse(input: CoarseAnalyzeInput, encodePng?: (img: RgbaI
   // sides). A brightness "ridge" reading is not used: on PEI it is bed sparkle (a real camera snapshot
   // read every patch as a ridge, "too close", the wrong sign), and it was never calibrated on real photos.
   lineTexture(L, S, layout, lv, patches);
-  const present = patches.filter((p) => p.state === "present" && p.anisotropy !== undefined);
+  const present = patches.filter((p) => p.state === "present" && p.anisotropy !== undefined && !p.unreadable);
   const anisotropy = present.length ? median(present.map((p) => p.anisotropy!)) : 0;
   const readable = pxPerMm >= COARSE_MIN_PX_PER_MM && anisotropy >= COARSE_MIN_LINE_ANISOTROPY && present.length >= 3;
+  // Missing/torn patches come in runs from the ends of the range: the lowest offsets (nozzle so close
+  // that nothing came out) and the highest (too high, did not stick). One between present patches
+  // means the corners are off (a misplaced window reads an empty gap) or a patch was knocked off.
+  const byOffset = [...patches].sort((a, b) => a.offset - b.offset);
+  const firstPresent = byOffset.findIndex((p) => p.state === "present");
+  const lastPresent = byOffset.length - 1 - [...byOffset].reverse().findIndex((p) => p.state === "present");
+  const holes = firstPresent < 0 ? [] : byOffset.slice(firstPresent, lastPresent + 1).filter((p) => p.state !== "present");
   let c: TextureFit = { delta: 0, status: "uncertain", confidence: 0 };
-  if (readable) c = textureFit(patches, step);
+  const unreadable = patches.filter((p) => p.state === "present" && p.unreadable);
+  if (readable && unreadable.length >= COARSE_MAX_UNREADABLE) {
+    notes.push(`${unreadable.map((p) => `${p.name}: ${p.unreadable}`).join("; ")}. The corners do not fit the patches: check them (the outer corners of the four corner patches) and rephotograph`);
+  } else if (readable && holes.length) {
+    notes.push(
+      `${holes.map((p) => `${p.name} ${p.state}`).join(", ")} between printed patches of lower and higher offset: a misplaced corner (a window on an empty gap) or a knocked-off patch; check the corners and rephotograph`,
+    );
+  } else if (readable) {
+    c = textureFit(patches, step);
+    if (c.refusal) notes.push(c.refusal);
+  } else if (pxPerMm < COARSE_MIN_PX_PER_MM)
+    notes.push(
+      `the photo has ${pxPerMm.toFixed(1)} px per mm on the patches; the extrusion lines (~0.45 mm apart) need at least ${COARSE_MIN_PX_PER_MM}: take a closer photo (a phone straight above the patches, filling the frame) or peel the sheet and photograph it backlit`,
+    );
   else if (present.length < 3) notes.push(`only ${present.length} patch(es) could be read (at least 3 are needed)`);
   else
     notes.push(
-      pxPerMm < COARSE_MIN_PX_PER_MM
-        ? `the photo has ${pxPerMm.toFixed(1)} px per mm on the patches; the extrusion lines (~0.45 mm apart) need at least ${COARSE_MIN_PX_PER_MM}: take a closer photo (a phone straight above the patches, filling the frame) or peel the sheet and photograph it backlit`
-        : `no line texture can be told from the bed texture or noise (line anisotropy ${anisotropy.toFixed(2)}, need ${COARSE_MIN_LINE_ANISOTROPY}): take a sharper, closer photo with light from the side, or photograph the peeled sheet backlit`,
+      `no line texture can be told from the bed texture or noise (line anisotropy ${anisotropy.toFixed(2)}, need ${COARSE_MIN_LINE_ANISOTROPY}): take a sharper, closer photo with light from the side, or photograph the peeled sheet backlit`,
     );
   // A missing or torn patch reads as "too high" only above the smoothest patch; below it the nozzle
   // was too close (nothing came out, or the patch welded to the bed and tore).
@@ -457,12 +492,25 @@ function lineTexture(L: Float32Array, S: number, layout: CoarseLayout, lv: { bg:
     return e / Math.max(1, a.length);
   };
   const sw = Math.max(2, Math.round(3 * ppm));
+  // Level map (0 = plastic, 1 = background), blurred over ~0.5 mm: separated lines stay below 0.5.
+  const span = Math.abs(lv.bg - lv.plastic) > 1e-6 ? lv.bg - lv.plastic : 1;
+  const Bl = boxBlur(L.map((v) => (v - lv.plastic) / span), S, S, Math.max(1, Math.round(0.5 * ppm)));
   layout.patches.forEach((lp0, idx) => {
     const p = patches[idx];
     if (p.state === "missing") return;
     const body = { x0: lp0.rect.x0 + 2.5, x1: lp0.rect.x1 - 2.5, y0: lp0.rect.y0 + 2.5, y1: (lp0.rank === 0 ? layout.notch.y0 : lp0.rect.y1) - 2.5 };
     if (body.x1 - body.x0 < 4 || body.y1 - body.y0 < 4) return;
     const w = px(layout, body, S);
+    const lvVals: number[] = [];
+    let bgN = 0;
+    for (let y = w.y0; y < w.y1; y += 2)
+      for (let x = w.x0; x < w.x1; x += 2) {
+        const b = Bl[y * S + x];
+        lvVals.push(b);
+        if (b > 0.6) bgN++;
+      }
+    p.level = round2(median(lvVals));
+    p.bgShare = round3(bgN / Math.max(1, lvVals.length));
     const nx = w.x1 - w.x0;
     const ny = w.y1 - w.y0;
     let eAcross = 0;
@@ -494,6 +542,8 @@ function lineTexture(L: Float32Array, S: number, layout: CoarseLayout, lv: { bg:
     const along = Math.sqrt(eAlong / kL);
     p.texture = (100 * across) / contrast;
     p.anisotropy = round2(across / Math.max(1e-6, along));
+    if (p.bgShare! > COARSE_MAX_WINDOW_BACKGROUND) p.unreadable = `${Math.round(p.bgShare! * 100)}% of its window looks like background (an edge inside: corners off, or the patch is torn)`;
+    else if (p.anisotropy < COARSE_MIN_WINDOW_ANISOTROPY) p.unreadable = `its texture runs across the extrusion lines (anisotropy ${p.anisotropy}): an edge inside its window, corners off`;
   });
 }
 
@@ -511,35 +561,33 @@ interface TextureFit {
   /** Offset of the smoothest read patch, and its texture (the "right" level). */
   smoothest?: number;
   floor?: number;
+  /** Why the fit refused (shown in the notes). */
+  refusal?: string;
 }
 
-function textureFit(patches: CoarsePatchScore[], step: number): TextureFit {
-  const read = patches.filter((p) => p.state === "present" && p.texture !== undefined).sort((a, b) => a.offset - b.offset);
-  const none: TextureFit = { delta: 0, status: "uncertain", confidence: 0 };
-  if (read.length < 3) return none;
-  const fit = (pts: { o: number; v: number }[]) => {
-    let bestSse = Infinity;
-    let bestFit: number[] = [];
-    for (let m = 0; m < pts.length; m++) {
-      const left = isotonic(pts.slice(0, m + 1).map((p) => -p.v)).map((v) => -v);
-      const right = isotonic(pts.slice(m).map((p) => p.v));
-      const f = [...left.slice(0, m), Math.min(left[m], right[0]), ...right.slice(1)];
-      const sse = f.reduce((a, v, i) => a + (v - pts[i].v) ** 2, 0);
-      if (sse < bestSse - 1e-12) {
-        bestSse = sse;
-        bestFit = f;
-      }
+type FitPoint = { o: number; v: number; name: string };
+
+function unimodal(pts: FitPoint[]) {
+  let bestSse = Infinity;
+  let bestFit: number[] = [];
+  for (let m = 0; m < pts.length; m++) {
+    const left = isotonic(pts.slice(0, m + 1).map((p) => -p.v)).map((v) => -v);
+    const right = isotonic(pts.slice(m).map((p) => p.v));
+    const f = [...left.slice(0, m), Math.min(left[m], right[0]), ...right.slice(1)];
+    const sse = f.reduce((a, v, i) => a + (v - pts[i].v) ** 2, 0);
+    if (sse < bestSse - 1e-12) {
+      bestSse = sse;
+      bestFit = f;
     }
-    return bestFit;
-  };
-  const first = read.map((p) => ({ o: p.offset, v: Math.log(Math.max(1e-3, p.texture!)) }));
-  const f0 = fit(first);
-  const m0 = f0.indexOf(Math.min(...f0));
-  const maxV = Math.max(...first.map((p) => p.v));
-  // Missing/torn patches above the smoothest: rougher than anything read.
-  const extra = patches.filter((p) => p.state !== "present" && !p.ignored && p.offset > first[m0].o).map((p) => ({ o: p.offset, v: maxV + Math.log(1.5) }));
-  const pts = [...first, ...extra].sort((a, b) => a.o - b.o);
-  const f = fit(pts);
+  }
+  return bestFit;
+}
+
+/** Minimum of the unimodal fit (parabola-refined) and how much the texture rises on each side. */
+function solveFit(pts: FitPoint[], step: number): Omit<TextureFit, "smoothest" | "floor"> {
+  const none = { delta: 0, status: "uncertain" as ZoneStatus, confidence: 0 };
+  if (pts.length < 3) return none;
+  const f = unimodal(pts);
   const lo = Math.min(...f);
   const idx = f.map((v, i) => [v, i] as const).filter(([v]) => v <= lo + 1e-9).map(([, i]) => i);
   const m = idx[Math.floor((idx.length - 1) / 2)];
@@ -558,16 +606,53 @@ function textureFit(patches: CoarsePatchScore[], step: number): TextureFit {
   const full = Math.log(COARSE_FULL_RISE);
   const atLow = idx[0] === 0;
   const atHigh = idx[idx.length - 1] === pts.length - 1;
-  const smoothest = first[m0].o;
-  const floor = Math.exp(Math.min(...first.map((p) => p.v)));
   if (atLow && atHigh) return none;
   if (atLow || atHigh) {
     // The smoothest patch is at an end of the range: the right one may lie beyond it.
     const conf = Math.min(1, (atLow ? riseR : riseL) / full);
-    return { delta: pts[atLow ? 0 : pts.length - 1].o, status: "out_of_range", confidence: round2(conf), direction: atLow ? "lower" : "raise", smoothest, floor };
+    return { delta: pts[atLow ? 0 : pts.length - 1].o, status: "out_of_range", confidence: round2(conf), direction: atLow ? "lower" : "raise" };
   }
-  const conf = Math.min(1, Math.min(riseL, riseR) / full);
-  return { delta, status: "ok", confidence: round2(conf), smoothest, floor };
+  return { delta, status: "ok", confidence: round2(Math.min(1, Math.min(riseL, riseR) / full)) };
+}
+
+/** Which way the nozzle should move: −1 lower (too high), +1 raise (too close), 0 within the deadband. */
+const way = (r: { delta: number; status: ZoneStatus }) => (r.status === "out_of_range" ? (r.delta < 0 ? -1 : 1) : Math.abs(r.delta) < COARSE_NO_CHANGE ? 0 : Math.sign(r.delta));
+
+function textureFit(patches: CoarsePatchScore[], step: number): TextureFit {
+  const read = patches.filter((p) => p.state === "present" && p.texture !== undefined && !p.unreadable).sort((a, b) => a.offset - b.offset);
+  const none: TextureFit = { delta: 0, status: "uncertain", confidence: 0 };
+  if (read.length < 3) return none;
+  const first: FitPoint[] = read.map((p) => ({ o: p.offset, v: Math.log(Math.max(1e-3, p.texture!)), name: p.name }));
+  const f0 = unimodal(first);
+  const m0 = f0.indexOf(Math.min(...f0));
+  const maxV = Math.max(...first.map((p) => p.v));
+  // Missing/torn patches above the smoothest: rougher than anything read.
+  const extra = patches.filter((p) => p.state !== "present" && p.offset > first[m0].o).map((p) => ({ o: p.offset, v: maxV + Math.log(1.5), name: p.name }));
+  const pts = [...first, ...extra].sort((a, b) => a.o - b.o);
+  const smoothest = first[m0].o;
+  const smoothestPatch = read[m0];
+  const floor = Math.exp(Math.min(...first.map((p) => p.v)));
+  const main = solveFit(pts, step);
+  if (main.status === "uncertain") return { ...main, smoothest, floor };
+  // A "too high" answer (lower the nozzle) needs a solid smoothest patch: a see-through film (thin,
+  // nozzle far too close, little came out) is smooth too, and reading it as right would send the
+  // nozzle further down. ("Too close" answers only raise the nozzle: the safe direction.)
+  if (way(main) < 0 && (smoothestPatch.level ?? 0) > COARSE_MAX_SMOOTH_LEVEL)
+    return { delta: 0, status: "uncertain", confidence: 0, smoothest, floor, refusal: `the smoothest patch ${smoothestPatch.name} is not a solid layer (level ${smoothestPatch.level} toward the background, at most ${COARSE_MAX_SMOOTH_LEVEL}): it may be a thin film from a nozzle far too close` };
+  // The reading must not hang on one patch (a blurred, smudged or glare-covered patch looks smooth):
+  // leaving any one out must not reverse the direction nor move the result by more than 1.5 offset steps.
+  let confidence = main.confidence;
+  for (let i = 0; i < pts.length; i++) {
+    const r = solveFit(pts.filter((_, j) => j !== i), step);
+    if (r.status === "uncertain") continue;
+    if (way(main) * way(r) < 0)
+      return { delta: 0, status: "uncertain", confidence: 0, smoothest, floor, refusal: `the reading hangs on ${pts[i].name}: without it the answer reverses (check that patch for blur, glare or a smudge, and the corners)` };
+    // Dropping the right patch of a sharp minimum moves it by up to a step plus the parabola's half step.
+    if (Math.abs(r.delta - main.delta) > 1.5 * step + 1e-9)
+      return { delta: 0, status: "uncertain", confidence: 0, smoothest, floor, refusal: `the reading hangs on ${pts[i].name}: without it the best offset moves by more than 1.5 steps (check that patch for blur, glare or a smudge, and the corners)` };
+    confidence = Math.min(confidence, r.confidence);
+  }
+  return { ...main, confidence: round2(confidence), smoothest, floor };
 }
 
 /** Per-patch coverage, gaps and ridges in its cell. */
