@@ -24,8 +24,11 @@ export interface CoarseSynthOptions {
   closeMissingAt?: number;
   /** Extra patches (by rank) that are gone. */
   dropRanks?: number[];
-  /** Per-patch placement error (mm), as when peeled patches are laid on the screen by hand. */
+  /** Per-patch placement error (mm) (v1 loose pieces laid by hand). */
   jitterMm?: number;
+  /** false: no extrusion-line structure; the error shows only as isotropic noise of `noiseAmp` (indistinguishable from bed texture). */
+  lines?: boolean;
+  noiseAmp?: number;
 }
 
 function hash(a: number, b: number, seed: number) {
@@ -34,21 +37,32 @@ function hash(a: number, b: number, seed: number) {
   return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
 }
 
-export const DEFAULT_COARSE_CORNERS = {
-  frontLeft: { x: 330, y: 1180 },
-  frontRight: { x: 1480, y: 1160 },
-  backRight: { x: 1430, y: 330 },
-  backLeft: { x: 370, y: 310 },
-};
+/** Image corners of the block for a synthetic photo: front at the bottom, slight perspective, the block's aspect. */
+export function synthCorners(layout: CoarseLayout, W = 1800, H = 1500) {
+  const aspect = (layout.block.x1 - layout.block.x0) / (layout.block.y1 - layout.block.y0);
+  const h = Math.min(H * 0.62, (W * 0.62) / aspect);
+  const w = h * aspect;
+  const cx = W / 2;
+  const cy = H / 2;
+  return {
+    frontLeft: { x: Math.round(cx - w / 2 - 20), y: Math.round(cy + h / 2 + 10) },
+    frontRight: { x: Math.round(cx + w / 2 + 15), y: Math.round(cy + h / 2 - 10) },
+    backRight: { x: Math.round(cx + w / 2 - 15), y: Math.round(cy - h / 2) },
+    backLeft: { x: Math.round(cx - w / 2 + 20), y: Math.round(cy - h / 2 - 15) },
+  };
+}
+
+/** Extrusion line pitch, mm. */
+const PITCH = 0.45;
 
 export function renderCoarsePhoto(layout: CoarseLayout, truth: number, opts: CoarseSynthOptions = {}): RgbaImage {
   const W = opts.width ?? 1800;
   const H = opts.height ?? 1500;
   const seed = opts.seed ?? 1;
   const mode = opts.mode ?? "backlit";
-  const partialAt = opts.partialAt ?? 0.11;
-  const missingAt = opts.missingAt ?? 0.16;
-  const c = opts.corners ?? DEFAULT_COARSE_CORNERS;
+  const partialAt = opts.partialAt ?? 0.25;
+  const missingAt = opts.missingAt ?? 0.3;
+  const c = opts.corners ?? synthCorners(layout, W, H);
   const b = layout.block;
   const h = solveHomography([c.frontLeft, c.frontRight, c.backRight, c.backLeft], [
     { x: b.x0, y: b.y0 },
@@ -80,16 +94,22 @@ export function renderCoarsePhoto(layout: CoarseLayout, truth: number, opts: Coa
       const p = applyHomography(h, { x, y });
       for (const pc of pieces) {
         if (!pc.rects.some((r) => p.x >= r.x0 && p.x < r.x1 && p.y >= r.y0 && p.y < r.y1)) continue;
+        // Extrusion lines run along X, PITCH apart. Too high: the lines separate (the background shows
+        // between them, wider with the error). Too close: squish ridges/grooves across the lines.
+        const phase = (((p.y / PITCH) % 1) + 1) % 1;
         let f = 1;
         let leak = 0;
-        if (pc.err > 0) {
-          const prob = Math.min(1, pc.err / 0.1) * 0.08;
-          if (hash(Math.floor(p.x / 0.3), Math.floor(p.y / 0.3), seed + 7) < prob) leak = 0.85;
-        } else if (pc.err < 0) {
-          const amp = Math.min(1, -pc.err / 0.1) * 0.6;
-          const wave = Math.max(0, Math.sin((2 * Math.PI * p.y) / 1.6 + 0.8 * Math.sin((2 * Math.PI * p.x) / 9)));
+        if (opts.lines === false) {
+          const amp = Math.min(1, Math.abs(pc.err) / 0.15) * (opts.noiseAmp ?? 0.3);
+          f = 1 + amp * (hash(Math.floor(p.x / 0.25), Math.floor(p.y / 0.25), seed + 5) - 0.5);
+        } else if (pc.err > 0.01) {
+          const gapShare = Math.min(1, pc.err / 0.15) * 0.45;
+          if (Math.abs(phase - 0.5) < gapShare / 2) leak = mode === "backlit" ? 0.85 : 0.9;
+        } else if (pc.err < -0.01) {
+          const amp = Math.min(1, -pc.err / 0.15);
+          const wave = 0.5 + 0.5 * Math.sin(2 * Math.PI * phase) * (0.7 + 0.3 * Math.sin((2 * Math.PI * p.x) / 7));
           // Thicker plastic: darker against the light, brighter (whiter) on the bed.
-          f = mode === "backlit" ? 1 - amp * wave : 1 + 0.4 * amp * wave;
+          f = mode === "backlit" ? 1 - 0.45 * amp * wave : 1 + 0.25 * amp * (wave - 0.5);
         }
         col = plastic.map((v, i) => Math.min(255, v * f) * (1 - leak) + screen[i] * leak);
         break;

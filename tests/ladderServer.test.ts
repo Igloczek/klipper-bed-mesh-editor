@@ -277,11 +277,12 @@ describe("MCP coarse Z test tools", () => {
     const g = await call(c, "generate_coarse_test", { bed_x: 245, bed_y: 245, out_dir: join(work, "coarse") });
     expect(g.isError).toBeFalsy();
     const layout = validateCoarseLayout(jsonAfter(textOf(g), "Layout JSON:"));
-    expect(layout.patches.length).toBe(11);
+    expect(layout.patches.length).toBe(9);
+    expect(layout.links.length).toBeGreaterThan(0);
     const threemf = join(work, "coarse", "bed-coarse-z.3mf");
     expect(existsSync(threemf)).toBe(true);
     // A minimal one-layer slice in print order (comment labels), prepared through the tool.
-    const lines = ["START_PRINT", "M83", ";LAYER_CHANGE", "G1 Z0.4 F720"];
+    const lines = ["START_PRINT", "M83", ";LAYER_CHANGE", "G1 Z0.3 F720"];
     layout.patches.forEach((p, i) => {
       lines.push(`; printing object ${p.name} id:${i} copy 0`, `G1 X${p.rect.x0 + 1} Y${p.rect.y0 + 1} F9000`, `G1 X${p.rect.x1 - 1} Y${p.rect.y0 + 1} E.5`, `; stop printing object ${p.name} id:${i} copy 0`);
     });
@@ -296,7 +297,7 @@ describe("MCP coarse Z test tools", () => {
     const a = await call(c, "analyze_coarse_test", { image_base64: Buffer.from(png).toString("base64"), layout: threemf, mode: "backlit", mesh_text: block });
     expect(a.isError).toBeFalsy();
     const r = jsonAfter(textOf(a), "Full JSON:");
-    expect(Math.abs(r.bestOffset + 0.12)).toBeLessThanOrEqual(0.015);
+    expect(Math.abs(r.bestOffset + 0.12)).toBeLessThanOrEqual(0.03);
     expect(r.action.positionEndstopDelta).toBeGreaterThan(0);
     expect(textOf(a)).toMatch(/position_endstop/);
     expect(parseMeshText(r.mesh).points[0][0]).toBeCloseTo(parseMeshText(block).points[0][0] + r.action.correction, 5);

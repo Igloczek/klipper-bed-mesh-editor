@@ -19,6 +19,7 @@ import { CAPTURE_GCODE, Moonraker } from "./moonraker";
 import { describeCorrection, runCorrection } from "./service";
 import { describeLadder, generateCoarse, generateLadder, prepareLadderFile, runCoarseAnalysis, runLadderAnalysis } from "./ladder";
 import { COARSE_MAX_OFFSET, DEFAULT_COARSE } from "@/core/ladder/coarse";
+import { COARSE_MIN_LINE_ANISOTROPY, COARSE_MIN_PX_PER_MM } from "@/core/ladder/coarseAnalyze";
 import { FAIL_SAFE_HOP, MAX_HOP } from "@/core/ladder/gcode";
 import { formatZoneGrid, LADDER_DEFAULT_MAX_DELTA, LADDER_MAX_DELTA_CAP } from "@/core/ladder/analyze";
 import { DEFAULT_LADDER, LADDER_MAX_OFFSET, LADDER_MIN_CLEARANCE } from "@/core/ladder/layout";
@@ -230,7 +231,7 @@ export function createMcpServer(
         "Object labels: Klipper EXCLUDE_OBJECT_START/END (Orca 'Exclude objects') or Orca's '; printing object …' comments (Orca 'Label objects').",
         `Fails and writes nothing if labels are missing, an object is unknown, the layout does not match, the offsets would not return to 0, or any |offset| > ${LADDER_MAX_OFFSET}.`,
         `Fail-safe (fail_safe, default true; always on for the coarse test): every travel between objects runs hop (default ${FAIL_SAFE_HOP} mm) above the highest offset instead of at it, so a patch that peeled and curled up is not caught and dragged (Orca's z-hop is often 0 for Klipper profiles); and the patches must be printed in ascending offset (OrcaSlicer: Others > Intra-layer order = 'As object list'; the generated 3MFs list the objects in that order), so a late failure cannot destroy earlier patches: a slice in another order is refused.`,
-        "Also takes the coarse Z test layout (generate_coarse_test); it must be sliced as ONE layer at the layout's layer height (default 0.4 mm: set First layer height for that project).",
+        "Also takes the coarse Z test layout (generate_coarse_test); it must be sliced as ONE layer at the layout's layer height (default 0.3 mm: set First layer height for that project).",
         "This tool does NOT upload or start anything; uploading and starting the print is up to the caller.",
       ].join(" "),
       inputSchema: {
@@ -279,9 +280,11 @@ export function createMcpServer(
       title: "Generate the coarse Z test (3MF + layout)",
       description: [
         "Print 1 of the staged calibration (coarse -> ladder -> verify, at most 3 prints): measures the printer's GLOBAL Z error over a wide range in one quick (~3 min), fail-safe print.",
-        `Independent single-layer patches with gaps (no frame), in the bed centre, one per offset (default ${JSON.stringify(DEFAULT_COARSE.offsets)} mm relative to the current Z; asymmetric because a too-low nozzle still sticks, a too-high one destroys prints), printed from the lowest offset to the highest.`,
+        `Single-layer patches with gaps in the bed centre, one per offset (default ${JSON.stringify(DEFAULT_COARSE.offsets)} mm relative to the current Z), printed from the lowest offset to the highest, each one whole before the next.`,
+        "Linked (links, default true): each pair of neighbouring patches gets one small tab, part of the HIGHER patch (printed later), crossing the gap onto the lower one's edge, so the test peels off as ONE sheet that can be held against a screen; nothing is linked while a patch prints, so a patch that fails cannot tear the others off.",
         "The four corner patches are the four lowest offsets (most likely to stick: they define the photo outline); the lowest one, front-left, misses its inner corner (orientation fiducial).",
-        `Default layer ${DEFAULT_COARSE.layerHeight} mm so the lowest patch is commanded at least 0.08 mm above the bed (layer + lowest offset ≥ 0.08; |offset| ≤ ${COARSE_MAX_OFFSET}).`,
+        `Default layer ${DEFAULT_COARSE.layerHeight} mm (thin enough to be sensitive, thick enough that the lowest patch is commanded at least 0.08 mm above the bed: layer + lowest offset ≥ 0.08; |offset| ≤ ${COARSE_MAX_OFFSET}).`,
+        "Orca warns that the tabs make the objects' paths conflict: expected, the tab is meant to land on the lower patch.",
         "Next: OrcaSlicer project_import of the 3MF; for THIS project set First layer height (initial_layer_print_height) to the layout's layer height and Others > Intra-layer order (print_order) = 'As object list' (revert both afterwards; never save presets); slice, export G-code;",
         "prepare_ladder_gcode(gcode_path, layout) (always fail-safe: travel hop, order checked); print; photograph; analyze_coarse_test.",
       ].join(" "),
@@ -292,13 +295,14 @@ export function createMcpServer(
         layer_height: z.number().positive().optional().describe(`Layer (= first layer) height to slice with, mm. Default ${DEFAULT_COARSE.layerHeight}.`),
         patch_size: z.number().positive().optional().describe(`Patch side, mm. Default ${DEFAULT_COARSE.patchSize}.`),
         gap: z.number().positive().optional().describe(`Gap between patches, mm. Default ${DEFAULT_COARSE.gap}.`),
+        links: z.boolean().optional().describe("Default true: tabs link the patches into one peelable sheet. false = loose patches (v1.4.0)."),
         out_dir: z.string().optional().describe("Directory for the 3MF and layout JSON (default: a new temp directory)."),
       },
     },
     async (a) => {
       try {
         const r = await generateCoarse(
-          { bedX: a.bed_x, bedY: a.bed_y, offsets: a.offsets, layerHeight: a.layer_height, patchSize: a.patch_size, gap: a.gap },
+          { bedX: a.bed_x, bedY: a.bed_y, offsets: a.offsets, layerHeight: a.layer_height, patchSize: a.patch_size, gap: a.gap, links: a.links },
           { outDir: a.out_dir, write: true },
         );
         const l = r.layout;
@@ -309,7 +313,7 @@ export function createMcpServer(
             `Layout: ${r.layoutPath}`,
             `Print order (= 3MF object order): ${l.patches.map((p) => p.name).join(", ")}.`,
             `Slice: First layer height ${l.params.layerHeight} mm and Intra-layer order 'As object list' for this project only; then prepare_ladder_gcode(gcode_path, layout).`,
-            "Photo: backlit (peel the patches, lay them on the screen in their printed arrangement, front row at the bottom) or a camera snapshot of the bed (then pass the corners of the block = outer corners of the four corner patches).",
+            `Photo: either a sharp photo of the bed straight from above, close enough that the extrusion lines show (at least ${COARSE_MIN_PX_PER_MM} px per mm: a phone filling the frame with the block; a printer camera snapshot is usually too coarse) with the corners of the block (outer corners of the four corner patches), or peel the sheet in one piece and hold it flat against a bright screen (Backlight mode), front edge down.`,
             "",
             "Layout JSON:",
             JSON.stringify(l),
@@ -327,8 +331,9 @@ export function createMcpServer(
       title: "Analyse a coarse Z test photo: global Z correction",
       description: [
         "Reads a photo of the coarse Z test and returns the best global offset, what to change and a confidence.",
-        "mode 'backlit': the peeled patches laid on a bright screen in their printed arrangement (front row at the bottom; corners detected automatically, a 180°/mirrored photo is corrected by the fiducial); 'on-bed': a photo/camera snapshot of the bed, corners required.",
-        "Per patch: missing (< 30% of its area left) or partial (< 75%) = too high (it did not stick); gaps showing the background = too high; ridges = too close. The offset where the monotone fit crosses 0 is the global correction (+ raises the nozzle).",
+        "mode 'backlit': the peeled sheet held flat against a bright screen, front edge down (corners detected automatically, a 180°/mirrored photo is corrected by the fiducial); 'on-bed': a sharp top-down photo of the bed, corners required.",
+        `Reading: the right patch is the SMOOTHEST one. Too high shows separated extrusion lines (and wavy, pulled-in edges), too close shows squish ridges/grooves; the line texture (measured across the lines, against the texture along them) rises on both sides of the right offset. Missing (< 30% left) or torn (< 75%) patches above the smoothest one count as too high; below it they are left out (welded/torn when too close).`,
+        `It refuses (uncertain, no action) rather than guess when the lines are not resolved (< ${COARSE_MIN_PX_PER_MM} px per mm on the patches) or the texture is not line-shaped (bed sparkle, JPEG noise: anisotropy < ${COARSE_MIN_LINE_ANISOTROPY}). The result's resolution field says which.`,
         "Action: [stepper_z] position_endstop by −correction (raising position_endstop lowers the nozzle), or shift the whole mesh by +correction (returned when mesh_text is given), or SET_GCODE_OFFSET Z_ADJUST for a quick check. |correction| < 0.025: no change, go on with the ladder.",
         "out_of_range: the right patch lies beyond the tested range; the correction is a lower bound: apply it and run the coarse test again.",
       ].join(" "),
@@ -357,7 +362,8 @@ export function createMcpServer(
           `Coarse Z: best offset ${r.bestOffset >= 0 ? "+" : ""}${r.bestOffset.toFixed(3)} mm, status ${r.status}${r.direction ? ` (${r.direction})` : ""}, confidence ${r.confidence}; nozzle ${r.nozzle}.`,
           `Action: ${r.action.text}`,
           `position_endstop delta ${r.action.positionEndstopDelta >= 0 ? "+" : ""}${r.action.positionEndstopDelta.toFixed(3)} mm; mesh shift ${r.action.correction >= 0 ? "+" : ""}${r.action.correction.toFixed(3)} mm${r.action.atLeast ? " (at least)" : ""}.`,
-          `Patches: ${r.patches.map((p) => `${p.offset >= 0 ? "+" : ""}${p.offset.toFixed(2)} ${p.state === "present" ? p.score.toFixed(2) : p.state}`).join(" | ")}`,
+          `Patches (line texture, lowest = smoothest): ${r.patches.map((p) => `${p.offset >= 0 ? "+" : ""}${p.offset.toFixed(2)} ${p.state === "present" ? (p.texture !== undefined ? p.texture.toFixed(1) : "?") : p.state}${p.ignored ? " (left out)" : ""}`).join(" | ")}`,
+          `Photo: ${r.resolution.pxPerMm} px/mm, line anisotropy ${r.resolution.anisotropy}${r.resolution.readable ? "" : " (not readable)"}.`,
           `Corners (${r.cornersSource}): ${JSON.stringify(r.corners)}${r.orientation.note ? `; ${r.orientation.note}` : ""}.`,
           r.suggestion ? `Notes: ${r.suggestion}` : "",
           `Annotated image: ${res.annotatedPath}`,

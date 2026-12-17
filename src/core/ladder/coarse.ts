@@ -2,14 +2,20 @@
  * Coarse Z test layout (pure): the first print of the staged calibration.
  *
  * Answers one question fast (~3 min) and fail-safe: how far off is the
- * printer's GLOBAL Z? A centred grid of independent single-layer patches, each printed
- * at its own Z offset over a wide range (default −0.30 … +0.20 mm in 0.05
+ * printer's GLOBAL Z? A centred grid of single-layer patches, each printed
+ * at its own Z offset over a wide range (default −0.20 … +0.20 mm in 0.05
  * steps), in the centre of the bed where the mesh error is smallest.
  *
  * Fail-safe design (a ladder print once turned to spaghetti when the nozzle
  * was far too high: high patches peeled and were dragged around):
  *   - patches are separate objects with gaps between them (no shared frame),
  *     so a patch that fails cannot tear the others off;
+ *   - version 2 links them into one peelable sheet without giving that up:
+ *     every pair of neighbouring patches gets one tab, owned by the HIGHER
+ *     (later printed) patch, that crosses the gap and overlaps the lower
+ *     neighbour's edge by `LINK_OVERLAP`. Nothing is linked until both are
+ *     down, and the tab lands on top of the lower patch (its nozzle is higher
+ *     by the offset difference), never below printed plastic;
  *   - they print from the lowest offset (most squish, most likely to stick)
  *     to the highest: the 3MF lists them in that order and the slice uses
  *     OrcaSlicer's "As object list" intra-layer order; `prepareLadderGcode`
@@ -19,13 +25,16 @@
  *   - the lowest-offset patch (front-left) misses its inner corner: the
  *     orientation fiducial.
  *
- * The range is asymmetric on purpose: a nozzle that is too low still prints
- * something that sticks, one that is too high is what destroys prints. To
- * test 0.30 mm lower without driving the nozzle into the bed, the default
- * layer is 0.4 mm thick (slice it with First layer height 0.4): the lowest
- * patch is then commanded at 0.10 mm. The "looks right" criterion is the same
- * at any layer height (gap = the layer the slicer planned), so the offset
- * that looks right is the global Z error.
+ * Layer height: the lowest patch is commanded at layer + lowest offset, which
+ * must stay ≥ COARSE_MIN_CLEARANCE. v1 used 0.4 mm (−0.30 … +0.20); on the
+ * first real print (nozzle ~0.12 mm too high) every patch up to +0.15 still
+ * stuck, i.e. 0.27 mm too high on a 0.4 mm layer: a thick layer forgives too
+ * much. v2 uses 0.3 mm (−0.20 … +0.20, slice with First layer height 0.3):
+ * ±0.05 mm is a 17% change of the layer instead of 12%, and −0.20 is still
+ * commanded 0.10 mm above the bed. The "looks right" criterion is the same at
+ * any layer height (gap = the layer the slicer planned), so the offset that
+ * looks right is the global Z error; a result at the range's end says "at
+ * least" and asks for a second coarse test with shifted offsets.
  *
  * Coordinates are bed mm, x right, y to the BACK, origin front-left.
  */
@@ -42,6 +51,17 @@ export interface CoarseParams {
   gap: number;
   /** Layer (= first layer) height the test is sliced with, mm. */
   layerHeight: number;
+  /** Tabs linking neighbouring patches into one peelable sheet (layout version 2). */
+  links: boolean;
+}
+
+/** A tab joining two neighbouring patches; part of the higher (later printed) patch's object. */
+export interface CoarseLink {
+  /** The patch whose object includes the tab (the higher offset). */
+  owner: string;
+  /** The lower neighbour it overlaps. */
+  onto: string;
+  rect: Rect;
 }
 
 export interface CoarsePatch {
@@ -60,7 +80,8 @@ export interface CoarsePatch {
 
 export interface CoarseLayout {
   kind: "klipper-bed-mesh-coarse";
-  version: 1;
+  /** 1: v1.4.0 (loose patches, no `links`); 2: linked patches. */
+  version: 1 | 2;
   params: CoarseParams;
   cols: number;
   rows: number;
@@ -72,9 +93,14 @@ export interface CoarseLayout {
   notch: Rect;
   /** No binding frame (patches are independent). */
   frame: null;
+  /** Tabs between neighbouring patches (empty without `links`). */
+  links: CoarseLink[];
 }
 
-export const COARSE_LAYOUT_VERSION = 1;
+export const COARSE_LAYOUT_VERSION = 2;
+/** Tab width (mm, at most a quarter of the patch) and how far it reaches onto the lower neighbour. */
+export const LINK_WIDTH = 4;
+export const LINK_OVERLAP = 0.8;
 /** Largest |offset| of a coarse test, mm. */
 export const COARSE_MAX_OFFSET = 0.3;
 /** Commanded height of the lowest patch (layer + lowest offset) must be at least this, mm. */
@@ -85,10 +111,11 @@ const r3 = (v: number) => Math.round(v * 1000) / 1000;
 export const DEFAULT_COARSE: CoarseParams = {
   bedX: 220,
   bedY: 220,
-  offsets: Array.from({ length: 11 }, (_, i) => r3(-0.3 + 0.05 * i)),
+  offsets: Array.from({ length: 9 }, (_, i) => r3(-0.2 + 0.05 * i)),
   patchSize: 18,
   gap: 5,
-  layerHeight: 0.4,
+  layerHeight: 0.3,
+  links: true,
 };
 const PARAM_KEYS = Object.keys(DEFAULT_COARSE) as (keyof CoarseParams)[];
 
@@ -114,6 +141,7 @@ function validate(p: CoarseParams): CoarseParams {
   num("patchSize", 8, 40);
   num("gap", 2, 20);
   num("layerHeight", 0.1, 0.6);
+  if (typeof p.links !== "boolean") throw new Error("links must be true or false");
   if (!Array.isArray(p.offsets) || p.offsets.length < 4 || p.offsets.length > 16) throw new Error("offsets must list 4 to 16 values");
   for (const o of p.offsets) {
     if (typeof o !== "number" || !Number.isFinite(o)) throw new Error(`Offset ${o} is not a number`);
@@ -174,6 +202,26 @@ export function generateCoarseLayout(input: Partial<CoarseParams> & Pick<CoarseP
   const p0 = patches[0].rect;
   const ns = r3(ps * 0.35);
   const notch: Rect = { x0: r3(p0.x1 - ns), y0: r3(p0.y1 - ns), x1: p0.x1, y1: p0.y1 };
+  const links: CoarseLink[] = [];
+  if (params.links) {
+    const tw = Math.min(LINK_WIDTH, ps / 4); // < 0.15 × patch from the edge's middle: clear of the notch
+    for (const a of patches)
+      for (const b of patches) {
+        if (b.offset <= a.offset) continue; // b is the higher one: it owns the tab
+        const dc = b.col - a.col;
+        const dr = b.row - a.row;
+        if (Math.abs(dc) + Math.abs(dr) !== 1) continue;
+        let rect: Rect;
+        if (dr === 0) {
+          const cy = (a.rect.y0 + a.rect.y1) / 2;
+          rect = dc > 0 ? { x0: a.rect.x1 - LINK_OVERLAP, x1: b.rect.x0, y0: cy - tw / 2, y1: cy + tw / 2 } : { x0: b.rect.x1, x1: a.rect.x0 + LINK_OVERLAP, y0: cy - tw / 2, y1: cy + tw / 2 };
+        } else {
+          const cx = (a.rect.x0 + a.rect.x1) / 2;
+          rect = dr > 0 ? { y0: a.rect.y1 - LINK_OVERLAP, y1: b.rect.y0, x0: cx - tw / 2, x1: cx + tw / 2 } : { y0: b.rect.y1, y1: a.rect.y0 + LINK_OVERLAP, x0: cx - tw / 2, x1: cx + tw / 2 };
+        }
+        links.push({ owner: b.name, onto: a.name, rect: { x0: r3(rect.x0), y0: r3(rect.y0), x1: r3(rect.x1), y1: r3(rect.y1) } });
+      }
+  }
   return {
     kind: "klipper-bed-mesh-coarse",
     version: COARSE_LAYOUT_VERSION,
@@ -184,17 +232,23 @@ export function generateCoarseLayout(input: Partial<CoarseParams> & Pick<CoarseP
     patches,
     notch,
     frame: null,
+    links,
   };
 }
 
-/** The printed footprint of a patch as a union of rects (the rank-0 patch is an L). */
-export function coarsePatchRects(layout: CoarseLayout, p: CoarsePatch): Rect[] {
+/** The patch body without its tabs, as a union of rects (the rank-0 patch is an L). */
+export function coarseBodyRects(layout: CoarseLayout, p: CoarsePatch): Rect[] {
   if (p.rank !== 0) return [p.rect];
   const n = layout.notch;
   return [
     { x0: p.rect.x0, y0: p.rect.y0, x1: p.rect.x1, y1: n.y0 },
     { x0: p.rect.x0, y0: n.y0, x1: n.x0, y1: p.rect.y1 },
   ];
+}
+
+/** The printed footprint of a patch's object: its body plus the tabs it owns. */
+export function coarsePatchRects(layout: CoarseLayout, p: CoarsePatch): Rect[] {
+  return [...coarseBodyRects(layout, p), ...(layout.links ?? []).filter((l) => l.owner === p.name).map((l) => l.rect)];
 }
 
 export function isCoarseLayout(v: unknown): boolean {
@@ -205,8 +259,18 @@ export function isCoarseLayout(v: unknown): boolean {
 export function validateCoarseLayout(value: unknown): CoarseLayout {
   const l = (typeof value === "string" ? JSON.parse(value) : value) as CoarseLayout;
   if (!l || l.kind !== "klipper-bed-mesh-coarse") throw new Error("Not a coarse test layout");
-  if (l.version !== COARSE_LAYOUT_VERSION) throw new Error(`Unsupported coarse layout version ${l.version}; regenerate it`);
+  if (l.version !== 1 && l.version !== COARSE_LAYOUT_VERSION) throw new Error(`Unsupported coarse layout version ${l.version}; regenerate it`);
   if (!l.params) throw new Error("Coarse layout is incomplete");
+  if (l.version === 1) {
+    // v1.4.0 layouts: loose patches (no links), compared in their own shape.
+    if (Object.prototype.hasOwnProperty.call(l.params, "links") || Object.prototype.hasOwnProperty.call(l, "links")) throw new Error("Coarse layout does not match its own params (edited?); regenerate it");
+    const v2 = generateCoarseLayout({ ...l.params, links: false });
+    const { links: _l, ...params } = v2.params;
+    const { links: _k, ...rest } = v2;
+    const v1 = { ...rest, version: 1, params };
+    if (JSON.stringify(sortKeys(v1)) !== JSON.stringify(sortKeys(l))) throw new Error("Coarse layout does not match its own params (edited?); regenerate it");
+    return { ...v2, version: 1 };
+  }
   const regenerated = generateCoarseLayout(l.params);
   if (JSON.stringify(sortKeys(regenerated)) !== JSON.stringify(sortKeys(l))) throw new Error("Coarse layout does not match its own params (edited?); regenerate it");
   return regenerated;

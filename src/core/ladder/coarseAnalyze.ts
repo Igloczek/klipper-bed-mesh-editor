@@ -2,27 +2,28 @@
  * Coarse Z test analysis (pure): photo of the coarse test -> the printer's
  * global Z error and what to change.
  *
- * Works on a backlit photo (the patches peeled and laid on a bright screen in
- * their printed arrangement, front at the bottom) or on a photo of the bed
- * (a camera snapshot; give the corners of the patch block). The photo is
- * rectified on the block's four outer corners. Each patch is looked for in
- * its whole cell (patch + half the gap around it), so a hand-placed patch a
- * few mm off still counts.
+ * Works on a backlit photo (the peeled sheet held against a bright screen,
+ * front edge down; corners found automatically) or on a sharp top-down photo
+ * of the bed (give the corners of the patch block). The photo is rectified on
+ * the block's four outer corners. Each patch is looked for in its whole cell.
  *
- * Per patch, against the two levels of this photo (the plastic: the patches
- * that differ most from the background; the background: the gaps between
- * the cells):
+ * Per patch:
  *   - coverage: share of the patch's area that is plastic. Under 30%: the
  *     patch is MISSING (it never stuck, or peeled and was dragged off); under
- *     75%: PARTIAL. Both are read as too high (the nozzle was too far away);
- *   - gaps: background showing through the plastic (light leaks when backlit,
- *     the plate when on the bed): too high;
- *   - ridges: texture toward "more plastic" (darker backlit, brighter on the
- *     bed): too close.
- * Score > 0 = too high, < 0 = too close (as in the ladder). The offset where
- * the monotone fit of the scores crosses zero is the one that looks right:
- * the nozzle is too close by that much (sign convention of the ladder: a
- * patch at offset o that looks right -> correction +o, + raises the nozzle).
+ *     75%: PARTIAL;
+ *   - line texture: band-pass energy across the extrusion lines (they run
+ *     along X), against the same along the lines. Too high = separated lines,
+ *     too close = squish ridges/grooves, right = the smoothest.
+ * The offset that looks right is the minimum of a unimodal fit of the texture
+ * over the offsets (missing/torn patches above it count as rougher than any);
+ * sign convention of the ladder: a patch at offset o that looks right ->
+ * correction +o (+ raises the nozzle).
+ *
+ * Calibrated on the first real print (tests/fixtures/coarse1-*): a phone
+ * photo read right (too high by ~0.12), a printer camera snapshot at ~4 px/mm
+ * had been read as "too close by 0.17" by v1.4.0's brightness ridge/gap score
+ * (PEI sparkle looks like ridges) and is now refused. No reading is given when
+ * the lines are not resolved or the texture is not line-shaped.
  */
 import type { BedMesh } from "@/types/mesh";
 import { serializeMesh } from "@/utils/meshParser";
@@ -33,7 +34,7 @@ import { applyHomography, solveHomography, type Point, type SheetCorners } from 
 import { boxBlur, createImage, luma, type RgbaImage } from "../image";
 import { rectify } from "../rectify";
 import type { PhotoMode } from "../types";
-import { LADDER_DEADBAND, zoneCrossing, type ZoneStatus } from "./analyze";
+import { isotonic, LADDER_DEADBAND, type ZoneStatus } from "./analyze";
 import type { CoarseLayout, CoarsePatch } from "./coarse";
 import type { Rect } from "./layout";
 
@@ -51,6 +52,16 @@ export const COARSE_NO_CHANGE = 0.025;
 export const COARSE_MIN_CONFIDENCE = 0.25;
 /** Auto-detected outline vs the block: opposite edges and the aspect ratio must agree within 15%. */
 export const OUTLINE_TOLERANCE = 0.85;
+/**
+ * Line texture (the patches' extrusion lines run along X): a too-high patch shows separated lines,
+ * a too-close one squish ridges/grooves, the right one is the smoothest. Lines are only visible when
+ * the photo resolves them (~0.45 mm pitch: at least this many photo pixels per mm) ...
+ */
+export const COARSE_MIN_PX_PER_MM = 7;
+/** ... and when the texture is line-shaped: energy across the lines / along them (bed sparkle and JPEG noise are isotropic, ~1). */
+export const COARSE_MIN_LINE_ANISOTROPY = 1.6;
+/** Rise of the line texture (factor) from the smoothest patch to the roughest on a side for full confidence. */
+export const COARSE_FULL_RISE = 2.5;
 
 export type CoarsePatchState = "present" | "partial" | "missing";
 
@@ -67,6 +78,10 @@ export interface CoarsePatchScore {
   ridge: number;
   /** Left out of the fit: missing or torn below a patch that reads right or too close (nozzle too close: welded or torn, not "too high"). */
   ignored?: true;
+  /** Line texture across the extrusion lines, in % of the plastic/background contrast (low = smooth = right). */
+  texture?: number;
+  /** Texture across the lines / along them (line-shaped texture ≫ 1, bed or JPEG noise ~1). */
+  anisotropy?: number;
 }
 
 export interface CoarseAction {
@@ -96,6 +111,8 @@ export interface CoarseAnalysis {
   orientation: { fiducial: number; margin: number; flipped: "none" | "x" | "y" | "xy"; note: string | null };
   /** Plastic vs background contrast of the photo, 0..1 (low: nothing printed was seen). */
   contrast: number;
+  /** Photo pixels per mm on the block, and the median line anisotropy of the present patches. */
+  resolution: { pxPerMm: number; anisotropy: number; readable: boolean };
   /** The input mesh with every point shifted by the correction (when a mesh was given and the result is ok). */
   mesh: string | null;
   suggestion: string | null;
@@ -256,7 +273,7 @@ export function analyzeCoarse(input: CoarseAnalyzeInput, encodePng?: (img: RgbaI
   } else {
     if (mode !== "backlit") {
       throw new Error(
-        "On-bed photos need the corners of the patch block (the outer corners of the four corner patches): pass corners. Automatic corners only work backlit (patches laid on a bright screen).",
+        "On-bed photos need the corners of the patch block (the outer corners of the four corner patches): pass corners. Automatic corners only work backlit (the peeled sheet against a bright screen).",
       );
     }
     // Close the gaps between patches (in the ~480 px work image) so the block is one blob.
@@ -269,7 +286,16 @@ export function analyzeCoarse(input: CoarseAnalyzeInput, encodePng?: (img: RgbaI
   }
   const outline = cornersSource === "auto" ? outlineMismatch(layout, corners) : null;
 
-  const S = COARSE_ANALYSIS_SIZE;
+  // Photo resolution on the block; the rectified view keeps up to ~16 px/mm so extrusion lines stay visible.
+  const blockMmW = layout.block.x1 - layout.block.x0;
+  const blockMmH = layout.block.y1 - layout.block.y0;
+  const dist = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y);
+  const pxPerMm = Math.min(
+    (dist(corners.frontLeft, corners.frontRight) + dist(corners.backLeft, corners.backRight)) / 2 / blockMmW,
+    (dist(corners.frontLeft, corners.backLeft) + dist(corners.frontRight, corners.backRight)) / 2 / blockMmH,
+  );
+  const areaMm = Math.max(coarseArea(layout).x1 - coarseArea(layout).x0, coarseArea(layout).y1 - coarseArea(layout).y0);
+  const S = Math.max(COARSE_ANALYSIS_SIZE, Math.min(1800, Math.round(areaMm * Math.min(16, pxPerMm * 1.3))));
   let rect = rectify(image, areaCorners(layout, corners), S);
   let L = luma(rect);
   let lv = levels(L, S, layout);
@@ -294,23 +320,42 @@ export function analyzeCoarse(input: CoarseAnalyzeInput, encodePng?: (img: RgbaI
   const contrast = Math.min(1, Math.abs(lv.bg - lv.plastic) / Math.max(1, Math.max(lv.bg, lv.plastic)));
 
   const patches = scorePatches(L, S, layout, lv);
-  // A missing or torn patch reads as "too high" only above every patch that reads right or too close:
-  // below one, the nozzle was too close (nothing came out, or it welded and tore when peeled).
-  const notTooHigh = patches.filter((p) => p.state === "present" && p.score < LADDER_DEADBAND).map((p) => p.offset);
-  const lowestRight = notTooHigh.length ? Math.max(...notTooHigh) : -Infinity;
-  for (const p of patches) if (p.state !== "present" && p.offset < lowestRight) p.ignored = true;
-  const used = patches.filter((p) => !p.ignored);
-  const offsets = used.map((p) => p.offset);
-  const scores = used.map((p) => p.score);
   const all = layout.patches.map((p) => p.offset);
   const step = (all[all.length - 1] - all[0]) / (all.length - 1);
-  let c = used.length >= 3 ? zoneCrossing(offsets, scores, step, LADDER_DEADBAND) : { delta: 0, status: "uncertain" as ZoneStatus, twoSided: false, confidence: 0, residual: 0 };
   const notes: string[] = [];
   if (note) notes.push(note);
+  // The offset that looks right is read from the extrusion-line texture only: the right patch is the
+  // smoothest, too high shows separated lines, too close squish ridges/grooves (texture rises on both
+  // sides). A brightness "ridge" reading is not used: on PEI it is bed sparkle (a real camera snapshot
+  // read every patch as a ridge, "too close", the wrong sign), and it was never calibrated on real photos.
+  lineTexture(L, S, layout, lv, patches);
+  const present = patches.filter((p) => p.state === "present" && p.anisotropy !== undefined);
+  const anisotropy = present.length ? median(present.map((p) => p.anisotropy!)) : 0;
+  const readable = pxPerMm >= COARSE_MIN_PX_PER_MM && anisotropy >= COARSE_MIN_LINE_ANISOTROPY && present.length >= 3;
+  let c: TextureFit = { delta: 0, status: "uncertain", confidence: 0 };
+  if (readable) c = textureFit(patches, step);
+  else if (present.length < 3) notes.push(`only ${present.length} patch(es) could be read (at least 3 are needed)`);
+  else
+    notes.push(
+      pxPerMm < COARSE_MIN_PX_PER_MM
+        ? `the photo has ${pxPerMm.toFixed(1)} px per mm on the patches; the extrusion lines (~0.45 mm apart) need at least ${COARSE_MIN_PX_PER_MM}: take a closer photo (a phone straight above the patches, filling the frame) or peel the sheet and photograph it backlit`
+        : `no line texture can be told from the bed texture or noise (line anisotropy ${anisotropy.toFixed(2)}, need ${COARSE_MIN_LINE_ANISOTROPY}): take a sharper, closer photo with light from the side, or photograph the peeled sheet backlit`,
+    );
+  // A missing or torn patch reads as "too high" only above the smoothest patch; below it the nozzle
+  // was too close (nothing came out, or the patch welded to the bed and tore).
+  if (c.smoothest !== undefined) for (const p of patches) if (p.state !== "present" && p.offset < c.smoothest) p.ignored = true;
+  // Per-patch sign for the annotation: below the right offset too close, above it too high (no reading: 0).
+  if (c.status === "uncertain") for (const p of patches) if (p.state === "present") p.score = 0;
+  if (c.status !== "uncertain")
+    for (const p of patches) {
+      if (p.state !== "present") continue;
+      const rough = c.floor !== undefined && p.texture !== undefined ? Math.max(0, Math.log(Math.max(1e-3, p.texture) / c.floor)) : 0;
+      p.score = round3((p.offset > c.delta ? 1 : -1) * Math.min(COARSE_MISSING_SCORE, rough));
+    }
   const ignored = patches.filter((p) => p.ignored);
   if (ignored.length)
     notes.push(
-      `${ignored.map((p) => p.name).join(", ")} missing or torn below patches that read right or too close: the nozzle may be too CLOSE (nothing came out, or the patch welded to the bed and tore); left out of the fit`,
+      `${ignored.map((p) => p.name).join(", ")} missing or torn below the smoothest patch: the nozzle may be too CLOSE there (nothing came out, or the patch welded to the bed and tore); left out of the fit`,
     );
   // Automatic corners are trusted only when the outline has the block's shape and the fiducial was found:
   // a missing corner patch shrinks the outline, a missing fiducial leaves the orientation open.
@@ -324,7 +369,7 @@ export function analyzeCoarse(input: CoarseAnalyzeInput, encodePng?: (img: RgbaI
   }
   // Nothing printed seen at all: every patch failed (far too high) or the photo/corners are wrong.
   if (contrast < 0.08) {
-    c = { delta: 0, status: "uncertain", twoSided: false, confidence: 0, residual: 0 };
+    c = { delta: 0, status: "uncertain", confidence: 0 };
     notes.push("no printed patch was found in the photo (no contrast between the cells and the gaps): check the photo and the corners; if nothing stuck at all, the nozzle is more than " + Math.abs(all[0]).toFixed(2) + " mm too high");
   }
   const cornerMissing = patches.filter((p) => p.rank < 4 && p.state === "missing");
@@ -334,6 +379,7 @@ export function analyzeCoarse(input: CoarseAnalyzeInput, encodePng?: (img: RgbaI
     notes.push(`corner patch(es) ${cornerMissing.map((p) => p.name).join(", ")} missing: automatic corners may be off; pass the corners of the block if the result looks wrong`);
   }
   const status: ZoneStatus = forceUncertain || confidence < COARSE_MIN_CONFIDENCE ? "uncertain" : c.status;
+  if (status === "uncertain") for (const p of patches) if (p.state === "present") p.score = 0;
   const best = status === "uncertain" ? 0 : roundTo(c.delta, 0.005);
   const atLeast = status === "out_of_range";
   const nozzle: CoarseAnalysis["nozzle"] = status === "uncertain" ? "unknown" : Math.abs(best) < COARSE_NO_CHANGE && !atLeast ? "ok" : best < 0 ? "too_high" : "too_close";
@@ -356,6 +402,8 @@ export function analyzeCoarse(input: CoarseAnalyzeInput, encodePng?: (img: RgbaI
   }
   const missing = patches.filter((p) => p.state !== "present" && !p.ignored);
   if (missing.length) notes.push(`${missing.length} patch(es) missing or detached (read as too high): ${missing.map((p) => `${p.name} ${p.state}`).join(", ")}`);
+  const textureOf = (p: CoarsePatchScore) => (p.texture !== undefined ? round2(p.texture) : undefined);
+  for (const p of patches) if (p.texture !== undefined) p.texture = textureOf(p);
   const result: CoarseAnalysis = {
     bestOffset: best,
     status,
@@ -369,11 +417,157 @@ export function analyzeCoarse(input: CoarseAnalyzeInput, encodePng?: (img: RgbaI
     cornersSource,
     orientation: { fiducial: round3(os[FLIPS.indexOf(flipped)]), margin: round3(order[0][0] - order[1][0]), flipped, note },
     contrast: round3(contrast),
+    resolution: { pxPerMm: round2(pxPerMm), anisotropy: round2(anisotropy), readable },
     mesh: meshOut,
     suggestion: notes.length ? notes.join("; ") + "." : null,
   };
   if (input.annotate !== false && encodePng) result.annotatedPng = encodePng(annotateCoarse(rect, layout, patches, best, status));
   return result;
+}
+
+/**
+ * Line texture of every patch body (inset 2.5 mm): band-pass energy (0.15–1.2 mm) of profiles ACROSS the
+ * extrusion lines (each averaged along 3 mm of line, so misaligned corners do not cancel the lines), and of
+ * profiles ALONG them as the isotropic reference. In % of the plastic/background contrast.
+ */
+function lineTexture(L: Float32Array, S: number, layout: CoarseLayout, lv: { bg: number; plastic: number }, patches: CoarsePatchScore[]) {
+  const area = coarseArea(layout);
+  const ppm = (S - 1) / Math.max(area.x1 - area.x0, area.y1 - area.y0);
+  const contrast = Math.max(1, Math.abs(lv.bg - lv.plastic));
+  const hp = Math.max(1, Math.round(0.6 * ppm));
+  const lp = Math.max(0, Math.round(0.08 * ppm));
+  const ma = (a: Float64Array, r: number) => {
+    const out = new Float64Array(a.length);
+    for (let i = 0; i < a.length; i++) {
+      let sum = 0;
+      let n = 0;
+      for (let j = Math.max(0, i - r); j <= Math.min(a.length - 1, i + r); j++) {
+        sum += a[j];
+        n++;
+      }
+      out[i] = sum / n;
+    }
+    return out;
+  };
+  const energy = (prof: Float64Array) => {
+    const a = ma(prof, lp);
+    const b = ma(prof, hp);
+    let e = 0;
+    for (let i = 0; i < a.length; i++) e += (a[i] - b[i]) ** 2;
+    return e / Math.max(1, a.length);
+  };
+  const sw = Math.max(2, Math.round(3 * ppm));
+  layout.patches.forEach((lp0, idx) => {
+    const p = patches[idx];
+    if (p.state === "missing") return;
+    const body = { x0: lp0.rect.x0 + 2.5, x1: lp0.rect.x1 - 2.5, y0: lp0.rect.y0 + 2.5, y1: (lp0.rank === 0 ? layout.notch.y0 : lp0.rect.y1) - 2.5 };
+    if (body.x1 - body.x0 < 4 || body.y1 - body.y0 < 4) return;
+    const w = px(layout, body, S);
+    const nx = w.x1 - w.x0;
+    const ny = w.y1 - w.y0;
+    let eAcross = 0;
+    let kA = 0;
+    for (let x0 = w.x0; x0 + sw <= w.x1; x0 += sw) {
+      const prof = new Float64Array(ny);
+      for (let y = 0; y < ny; y++) {
+        let sum = 0;
+        for (let x = x0; x < x0 + sw; x++) sum += L[(w.y0 + y) * S + x];
+        prof[y] = sum / sw;
+      }
+      eAcross += energy(prof);
+      kA++;
+    }
+    let eAlong = 0;
+    let kL = 0;
+    for (let y0 = w.y0; y0 + sw <= w.y1; y0 += sw) {
+      const prof = new Float64Array(nx);
+      for (let x = 0; x < nx; x++) {
+        let sum = 0;
+        for (let y = y0; y < y0 + sw; y++) sum += L[y * S + w.x0 + x];
+        prof[x] = sum / sw;
+      }
+      eAlong += energy(prof);
+      kL++;
+    }
+    if (!kA || !kL) return;
+    const across = Math.sqrt(eAcross / kA);
+    const along = Math.sqrt(eAlong / kL);
+    p.texture = (100 * across) / contrast;
+    p.anisotropy = round2(across / Math.max(1e-6, along));
+  });
+}
+
+/**
+ * The smoothest patch: a unimodal fit (non-increasing, then non-decreasing) of log texture over the
+ * offsets. Missing/torn patches above the smoothest one count as rougher than any read patch; below
+ * it they are left out. Its minimum, refined by a parabola through its neighbours, is the offset that
+ * looks right. Confidence: how much the texture rises on both sides (one side for out_of_range).
+ */
+interface TextureFit {
+  delta: number;
+  status: ZoneStatus;
+  confidence: number;
+  direction?: "raise" | "lower";
+  /** Offset of the smoothest read patch, and its texture (the "right" level). */
+  smoothest?: number;
+  floor?: number;
+}
+
+function textureFit(patches: CoarsePatchScore[], step: number): TextureFit {
+  const read = patches.filter((p) => p.state === "present" && p.texture !== undefined).sort((a, b) => a.offset - b.offset);
+  const none: TextureFit = { delta: 0, status: "uncertain", confidence: 0 };
+  if (read.length < 3) return none;
+  const fit = (pts: { o: number; v: number }[]) => {
+    let bestSse = Infinity;
+    let bestFit: number[] = [];
+    for (let m = 0; m < pts.length; m++) {
+      const left = isotonic(pts.slice(0, m + 1).map((p) => -p.v)).map((v) => -v);
+      const right = isotonic(pts.slice(m).map((p) => p.v));
+      const f = [...left.slice(0, m), Math.min(left[m], right[0]), ...right.slice(1)];
+      const sse = f.reduce((a, v, i) => a + (v - pts[i].v) ** 2, 0);
+      if (sse < bestSse - 1e-12) {
+        bestSse = sse;
+        bestFit = f;
+      }
+    }
+    return bestFit;
+  };
+  const first = read.map((p) => ({ o: p.offset, v: Math.log(Math.max(1e-3, p.texture!)) }));
+  const f0 = fit(first);
+  const m0 = f0.indexOf(Math.min(...f0));
+  const maxV = Math.max(...first.map((p) => p.v));
+  // Missing/torn patches above the smoothest: rougher than anything read.
+  const extra = patches.filter((p) => p.state !== "present" && !p.ignored && p.offset > first[m0].o).map((p) => ({ o: p.offset, v: maxV + Math.log(1.5) }));
+  const pts = [...first, ...extra].sort((a, b) => a.o - b.o);
+  const f = fit(pts);
+  const lo = Math.min(...f);
+  const idx = f.map((v, i) => [v, i] as const).filter(([v]) => v <= lo + 1e-9).map(([, i]) => i);
+  const m = idx[Math.floor((idx.length - 1) / 2)];
+  let delta = pts[m].o;
+  if (idx.length > 1) delta = (pts[idx[0]].o + pts[idx[idx.length - 1]].o) / 2;
+  else if (m > 0 && m < pts.length - 1) {
+    // Parabola through the raw neighbours (in log), at most half a step.
+    const a = pts[m - 1].v;
+    const b = pts[m].v;
+    const c = pts[m + 1].v;
+    const den = a - 2 * b + c;
+    if (den > 1e-9) delta += Math.max(-0.5, Math.min(0.5, (a - c) / (2 * den))) * step;
+  }
+  const riseL = Math.max(...f.slice(0, idx[0] + 1)) - lo;
+  const riseR = Math.max(...f.slice(idx[idx.length - 1])) - lo;
+  const full = Math.log(COARSE_FULL_RISE);
+  const atLow = idx[0] === 0;
+  const atHigh = idx[idx.length - 1] === pts.length - 1;
+  const smoothest = first[m0].o;
+  const floor = Math.exp(Math.min(...first.map((p) => p.v)));
+  if (atLow && atHigh) return none;
+  if (atLow || atHigh) {
+    // The smoothest patch is at an end of the range: the right one may lie beyond it.
+    const conf = Math.min(1, (atLow ? riseR : riseL) / full);
+    return { delta: pts[atLow ? 0 : pts.length - 1].o, status: "out_of_range", confidence: round2(conf), direction: atLow ? "lower" : "raise", smoothest, floor };
+  }
+  const conf = Math.min(1, Math.min(riseL, riseR) / full);
+  return { delta, status: "ok", confidence: round2(conf), smoothest, floor };
 }
 
 /** Per-patch coverage, gaps and ridges in its cell. */
@@ -406,8 +600,12 @@ function scorePatches(L: Float32Array, S: number, layout: CoarseLayout, lv: { bg
   const bgP = masked(Math.max(3, Math.round(4.8 * pxPerMm)));
   // Texture in % of the plastic level (the ladder's units: span × b / plastic).
   const unit = (Math.abs(span) / Math.max(1, lv.plastic)) * 100;
+  // Tab pixels (outside the patch bodies) are not the patch's coverage.
+  const tabs = (layout.links ?? []).map((l) => px(layout, l.rect, S));
   const raw = layout.patches.map((p) => {
     const cell = px(layout, p.cell, S);
+    const body = px(layout, p.rect, S);
+    const onTab = (x: number, y: number) => !(x >= body.x0 && x < body.x1 && y >= body.y0 && y < body.y1) && tabs.some((t) => x >= t.x0 && x < t.x1 && y >= t.y0 && y < t.y1);
     const mm2 = layout.patches[0] === p ? (p.rect.x1 - p.rect.x0) * (p.rect.y1 - p.rect.y0) - (layout.notch.x1 - layout.notch.x0) * (layout.notch.y1 - layout.notch.y0) : (p.rect.x1 - p.rect.x0) * (p.rect.y1 - p.rect.y0);
     const pxArea = mm2 * ((S - 1) / (area.x1 - area.x0)) * ((S - 1) / (area.y1 - area.y0));
     let cov = 0;
@@ -417,6 +615,7 @@ function scorePatches(L: Float32Array, S: number, layout: CoarseLayout, lv: { bg
     for (let y = cell.y0; y < cell.y1; y++) {
       for (let x = cell.x0; x < cell.x1; x++) {
         const i = y * S + x;
+        if (tabs.length && onTab(x, y)) continue;
         cov += present[i];
         if (!mask[i]) continue;
         n++;
