@@ -161,9 +161,12 @@ export function patchMeshData(r: Rect, h: number) {
   const n = ring.length;
   const verts: [number, number, number][] = [...ring.map(([x, y]) => [x, y, 0] as [number, number, number]), ...ring.map(([x, y]) => [x, y, h] as [number, number, number])];
   const tris: { v: [number, number, number]; seam?: boolean }[] = [];
-  for (let i = 1; i < n - 1; i++) {
-    tris.push({ v: [0, i + 1, i] }); // bottom (normal -Z)
-    tris.push({ v: [n, n + i, n + i + 1] }); // top (+Z)
+  // Caps: a fan from the back-left corner (the last vertex), which is not on the front edge's line,
+  // so no cap triangle is degenerate (a fan from the front-left corner had four of zero area).
+  const apex = n - 1;
+  for (let i = 0; i < n - 2; i++) {
+    tris.push({ v: [apex, i + 1, i] }); // bottom (normal -Z)
+    tris.push({ v: [n + apex, n + i, n + i + 1] }); // top (+Z)
   }
   for (let i = 0; i < n; i++) {
     const j = (i + 1) % n;
@@ -287,16 +290,24 @@ export function frameSeamSpots(layout: LadderLayout): SeamSpot[] {
     return best.len >= SEAM_WIDTH ? best.at : null;
   };
   const near = (a: number, b: number) => Math.abs(a - b) < 1e-6;
-  for (const r of [...f.layer1, ...f.layer2]) {
-    const wide = r.x1 - r.x0 >= r.y1 - r.y0;
-    if (wide && (near(r.y0, sheet.y0) || near(r.y1, sheet.y1))) {
-      const at = near(r.y0, sheet.y0) ? block.y0 : block.y1;
-      const x = mid(Math.max(r.x0, block.x0), Math.min(r.x1, block.x1), seamsX);
-      if (x !== null && (near(r.y0, sheet.y0) ? near(r.y1, block.y0) : near(r.y0, block.y1))) spots.push({ along: "x", at, from: x - half, to: x + half });
-    } else if (!wide && (near(r.x0, sheet.x0) || near(r.x1, sheet.x1))) {
-      const at = near(r.x0, sheet.x0) ? block.x0 : block.x1;
-      const y = mid(Math.max(r.y0, block.y0), Math.min(r.y1, block.y1), seamsY);
-      if (y !== null && (near(r.x0, sheet.x0) ? near(r.x1, block.x0) : near(r.x0, block.x1))) spots.push({ along: "y", at, from: y - half, to: y + half });
+  // The band's inner face: the block edge on layer 1; on layer 2 the band also carries the half rib
+  // of the block's edge seam, so its inner face lies rib/2 inside the block.
+  const h2 = layout.params.rib / 2;
+  const inner2 = { x0: block.x0 + h2, y0: block.y0 + h2, x1: block.x1 - h2, y1: block.y1 - h2 };
+  for (const [rects, inner] of [[f.layer1, block], [f.layer2, inner2]] as const) {
+    for (const r of rects) {
+      const wide = r.x1 - r.x0 >= r.y1 - r.y0;
+      if (wide && (near(r.y0, sheet.y0) || near(r.y1, sheet.y1))) {
+        const front = near(r.y0, sheet.y0);
+        const at = front ? inner.y0 : inner.y1;
+        const x = mid(Math.max(r.x0, inner.x0), Math.min(r.x1, inner.x1), seamsX);
+        if (x !== null && near(front ? r.y1 : r.y0, at)) spots.push({ along: "x", at, from: x - half, to: x + half });
+      } else if (!wide && (near(r.x0, sheet.x0) || near(r.x1, sheet.x1))) {
+        const left = near(r.x0, sheet.x0);
+        const at = left ? inner.x0 : inner.x1;
+        const y = mid(Math.max(r.y0, inner.y0), Math.min(r.y1, inner.y1), seamsY);
+        if (y !== null && near(left ? r.x1 : r.x0, at)) spots.push({ along: "y", at, from: y - half, to: y + half });
+      }
     }
   }
   return spots;

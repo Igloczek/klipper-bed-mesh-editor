@@ -23,7 +23,7 @@ import { describeCorrection, runCorrection } from "./service";
 import { describeLadder, generateCoarse, generateLadder, prepareLadderFile, runCoarseAnalysis, runLadderAnalysis } from "./ladder";
 import { COARSE_MAX_OFFSET, DEFAULT_COARSE } from "@/core/ladder/coarse";
 import { COARSE_MIN_LINE_ANISOTROPY, COARSE_MIN_PX_PER_MM } from "@/core/ladder/coarseAnalyze";
-import { FAIL_SAFE_HOP, MAX_HEAT_SOAK, MAX_HOP, RAMP_MM, SHORT_TRAVEL_MM, STANDBY_TEMP } from "@/core/ladder/gcode";
+import { COARSE_FAIL_SAFE_HOP, FAIL_SAFE_HOP, MAX_HEAT_SOAK, MAX_HOP, RAMP_MM, SHORT_TRAVEL_MM, STANDBY_TEMP } from "@/core/ladder/gcode";
 import { formatZoneGrid, LADDER_DEFAULT_MAX_DELTA, LADDER_MAX_DELTA_CAP } from "@/core/ladder/analyze";
 import { LADDER_PROJECT_SETTINGS } from "@/core/ladder/threemf";
 import { DEFAULT_LADDER, LADDER_MAX_OFFSET, LADDER_MIN_CLEARANCE } from "@/core/ladder/layout";
@@ -244,8 +244,8 @@ export function createMcpServer(
         "If the print is CANCELLED, the adjustment in effect stays active in Klipper: run SET_GCODE_OFFSET Z=<usual offset> (normally 0) or FIRMWARE_RESTART before the next print.",
         "Object labels: Klipper EXCLUDE_OBJECT_START/END (Orca 'Exclude objects') or Orca's '; printing object …' comments (Orca 'Label objects').",
         `Fails and writes nothing if labels are missing, an object is unknown, the layout does not match, the offsets would not return to 0, or any |offset| > ${LADDER_MAX_OFFSET}.`,
-        `Heat soak (heat_soak_minutes, default ${DEFAULT_HEAT_SOAK}; 0 = none): the patches print in ascending offset, i.e. in time order, so a bed and frame still warming up skew the first (lowest) offsets (a cold start read the -0.06 patches as too high). Inserted before the first object: nozzle at standby (default ${STANDBY_TEMP} °C), G4 one minute at a time, then M109 back to the start G-code's last M104/M109 temperature. The bed keeps the temperature the start G-code set.`,
-        `Fail-safe (fail_safe, default true; always on for the coarse test): every travel between objects runs hop (default ${FAIL_SAFE_HOP} mm) above the highest offset instead of at it, so a patch that peeled and curled up is not caught and dragged (Orca's z-hop is often 0 for Klipper profiles); and the patches must be printed in ascending offset (OrcaSlicer: Others > Intra-layer order = 'As object list'; the generated 3MFs list the objects in that order), so a late failure cannot destroy earlier patches: a slice in another order is refused.`,
+        `Heat soak (heat_soak_minutes, default ${DEFAULT_HEAT_SOAK}; 0 = none): the patches print in ascending offset, i.e. in time order, so a bed and frame still warming up skew the first (lowest) offsets (a cold start read the -0.06 patches as too high). Inserted before the first extrusion: nozzle at standby (default ${STANDBY_TEMP} °C), G4 one minute at a time, then M109 back to the start G-code's last M104/M109 temperature. The bed keeps the temperature the start G-code set.`,
+        `Fail-safe (fail_safe, default true; always on for the coarse test): every travel between objects runs hop (default ${FAIL_SAFE_HOP} mm, ${COARSE_FAIL_SAFE_HOP} mm for the coarse test) above the highest offset instead of at it, so a patch that peeled and curled up is not caught and dragged (Orca's z-hop is often 0 for Klipper profiles); and the patches must be printed in ascending offset (OrcaSlicer: Others > Intra-layer order = 'As object list'; the generated 3MFs list the objects in that order), so a late failure cannot destroy earlier patches: a slice in another order is refused.`,
         "Also takes the coarse Z test layout (generate_coarse_test); it must be sliced as ONE layer at the layout's layer height (default 0.3 mm: set First layer height for that project).",
         "This tool does NOT upload or start anything; uploading and starting the print is up to the caller.",
       ].join(" "),
@@ -256,8 +256,8 @@ export function createMcpServer(
           .describe("The layout from generate_ladder_test or generate_coarse_test: its JSON object/string, the .layout.json path, or the .3mf path."),
         out_path: z.string().optional().describe("Output path (default: <gcode>.ladder.gcode next to the input). Must differ from gcode_path."),
         fail_safe: z.boolean().optional().describe("Default true: travel hop above the highest offset + ascending print order required. false = v1.3 behaviour (travel at the highest offset, any order). Ignored (always on) for the coarse test."),
-        hop: z.number().min(0).max(MAX_HOP).optional().describe(`Fail-safe travel hop above the highest offset, mm (default ${FAIL_SAFE_HOP}).`),
-        heat_soak_minutes: z.number().int().min(0).max(MAX_HEAT_SOAK).optional().describe(`Heat soak before the first object, whole minutes (default ${DEFAULT_HEAT_SOAK}; 0 = none, e.g. when the printer is already warm).`),
+        hop: z.number().min(0).max(MAX_HOP).optional().describe(`Fail-safe travel hop above the highest offset, mm (default ${FAIL_SAFE_HOP}; coarse test ${COARSE_FAIL_SAFE_HOP}).`),
+        heat_soak_minutes: z.number().int().min(0).max(MAX_HEAT_SOAK).optional().describe(`Heat soak before the first extrusion (purge or first object), whole minutes (default ${DEFAULT_HEAT_SOAK}; 0 = none, e.g. when the printer is already warm).`),
         standby_temp: z.number().min(0).max(300).optional().describe(`Nozzle temperature during the heat soak, °C (default ${STANDBY_TEMP}).`),
       },
     },
@@ -273,7 +273,7 @@ export function createMcpServer(
             `Inserted ${r.inserted} SET_GCODE_OFFSET Z_ADJUST lines (apply per patch, travel lift ${r.lift} mm between patches, base height for other extrusions, final reset without a move ${r.resetBeforeEndGcode ? "before the end G-code" : "at the end of the file"}); cumulative Z_ADJUST returns to 0; max |offset| ${r.maxAbsOffset} mm; first-layer Z ${r.firstLayerZ ?? "not found (layout's layer height used)"}.`,
             `Z changes while moving: ${r.slopeMoves} sloped G1 moves; Z moves where the nozzle stands after the first patch: ${r.standstillZMoves}.`,
             r.heatSoakTemps
-              ? `Heat soak: ${r.heatSoakMinutes} min before the first object, nozzle at ${r.heatSoakTemps.standby} °C, then back to ${r.heatSoakTemps.print} °C (adds ${r.heatSoakMinutes} min + reheating to the print time).`
+              ? `Heat soak: ${r.heatSoakMinutes} min before the first extrusion, nozzle at ${r.heatSoakTemps.standby} °C, then back to ${r.heatSoakTemps.print} °C (adds ${r.heatSoakMinutes} min + reheating to the print time).`
               : "No heat soak (heat_soak_minutes 0): if the printer started cold, the first (lowest) offsets print on a bed still warming up.",
             "If the print is cancelled, run SET_GCODE_OFFSET Z=<usual offset> (normally 0) or FIRMWARE_RESTART before the next print.",
             ...(r.settingsWarnings.length

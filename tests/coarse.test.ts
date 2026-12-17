@@ -415,11 +415,11 @@ function coarseGcode(order = layout.patches.map((p) => p.name), z = layout.param
 }
 
 describe("coarse G-code (always fail-safe)", () => {
-  it("each patch at its offset, every travel between patches 0.4 mm above the highest offset, sum 0", () => {
+  it("each patch at its offset, every travel between patches 1 mm above the highest offset, sum 0", () => {
     const r = prepareLadderGcode(coarseGcode(), layout);
     expect(r.failSafe).toBe(true);
-    expect(r.hop).toBe(0.4);
-    expect(r.lift).toBeCloseTo(0.6, 6);
+    expect(r.hop).toBe(1);
+    expect(r.lift).toBeCloseTo(1.2, 6);
     expect(r.printOrder).toEqual(layout.patches.map((p) => p.name));
     let cur = 0;
     let inside: number | null = null;
@@ -441,7 +441,7 @@ describe("coarse G-code (always fail-safe)", () => {
         last = inside;
       } else if (k === "travel" && last !== null && inside === null && !/WIPE/.test(line)) {
         travelsBetween++;
-        expect(cur).toBe(600);
+        expect(cur).toBe(1200);
       }
     }
     expect(travelsBetween).toBeGreaterThan(0);
@@ -456,7 +456,7 @@ describe("coarse G-code (always fail-safe)", () => {
       const r = prepareLadderGcode(input, lay);
       expect(r.printOrder).toEqual(lay.patches.map((p) => p.name));
       expect(r.firstLayerZ).toBeCloseTo(z, 6);
-      expect(r.lift).toBeCloseTo(0.6, 6);
+      expect(r.lift).toBeCloseTo(1.2, 6);
       expect(r.resetBeforeEndGcode).toBe(true);
       // Only tagged lines are added.
       expect(r.gcode.split("\n").filter((l) => !l.includes(LADDER_TAG)).join("\n")).toBe(input);
@@ -468,8 +468,8 @@ describe("coarse G-code (always fail-safe)", () => {
         const m = line.includes(LADDER_TAG) ? /Z_ADJUST=(\S+)/.exec(line) : null;
         if (m) {
           cur += Math.round(Number(m[1]) * 1000);
-          if (cur === 600) lifts++;
-          expect(cur).toBeLessThanOrEqual(600);
+          if (cur === 1200) lifts++;
+          expect(cur).toBeLessThanOrEqual(1200);
           continue;
         }
         const s = /^; printing object (\S+)/.exec(line);

@@ -291,8 +291,8 @@ describe("MCP coarse Z test tools", () => {
     writeFileSync(gc, lines.join("\n"));
     const pr = await call(c, "prepare_ladder_gcode", { gcode_path: gc, layout: threemf, fail_safe: false });
     expect(pr.isError).toBeFalsy();
-    expect(textOf(pr)).toMatch(/Fail-safe: travels between objects at \+0\.6 mm/); // always on for the coarse test
-    expect(textOf(pr)).toMatch(/Heat soak: 15 min before the first object, nozzle at 150 °C, then back to 210 °C/); // from START_PRINT EXTRUDER=210
+    expect(textOf(pr)).toMatch(/Fail-safe: travels between objects at \+1\.2 mm/); // always on for the coarse test
+    expect(textOf(pr)).toMatch(/Heat soak: 15 min before the first extrusion, nozzle at 150 °C, then back to 210 °C/); // from START_PRINT EXTRUDER=210
     expect(verifyLadderOffsets(readFileSync(join(work, "coarse.ladder.gcode"), "utf8"))).toBe(0);
     const png = encodeImagePng(renderCoarsePhoto(layout, -0.12));
     const a = await call(c, "analyze_coarse_test", { image_base64: Buffer.from(png).toString("base64"), layout: threemf, mode: "backlit", mesh_text: block });

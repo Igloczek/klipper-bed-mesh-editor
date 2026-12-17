@@ -281,6 +281,12 @@ describe("ladder layout with the binding frame (default)", () => {
     const { verts, tris } = patchMeshData(p.rect, l.params.layerHeight);
     const vol = closed(verts, tris.map((t) => t.v));
     expect(vol).toBeCloseTo((p.rect.x1 - p.rect.x0) * (p.rect.y1 - p.rect.y0) * l.params.layerHeight, 6);
+    // No degenerate triangle (a cap fan from a corner on the split front edge had four).
+    for (const t of tris) {
+      const [A, B, C] = t.v.map((i) => verts[i]);
+      const cr = [(B[1] - A[1]) * (C[2] - A[2]) - (B[2] - A[2]) * (C[1] - A[1]), (B[2] - A[2]) * (C[0] - A[0]) - (B[0] - A[0]) * (C[2] - A[2]), (B[0] - A[0]) * (C[1] - A[1]) - (B[1] - A[1]) * (C[0] - A[0])];
+      expect(Math.hypot(...cr) / 2).toBeGreaterThan(1e-3);
+    }
     const painted = tris.filter((t) => t.seam);
     expect(painted.length).toBe(2);
     for (const t of painted)
@@ -299,6 +305,28 @@ describe("ladder layout with the binding frame (default)", () => {
     const seamsY = [...new Set(l.patches.flatMap((p) => [p.cell.y0, p.cell.y1]))];
     const painted = tris.filter((_, i) => seam[i]);
     expect(painted.length).toBeGreaterThan(2 * l.patches.length);
+    // The band's inner face is painted on every side and both layers (layer 2's lies rib/2 inside the
+    // block): once per band piece (one piece per side here: continuous band; one per cell when cut).
+    for (const lay of [l, generateLayout({ bedX: 245, bedY: 245 })]) {
+      const mesh = frameMeshData(lay.frame!, lay.params.layerHeight, frameSeamSpots(lay));
+      const paintedL = mesh.tris.filter((_, i) => mesh.seam[i]);
+      const h = lay.params.layerHeight;
+      const h2 = lay.params.rib / 2;
+      const b = lay.block;
+      const pieces = lay.params.bandCut > 0 ? lay.params.zonesX * lay.params.offsets.length : 1;
+      for (const [layer, inset] of [[1, 0], [2, h2]] as const) {
+        const faces = [
+          (v: number[]) => Math.abs(v[1] - (b.y0 + inset)) < 1e-6,
+          (v: number[]) => Math.abs(v[1] - (b.y1 - inset)) < 1e-6,
+          (v: number[]) => Math.abs(v[0] - (b.x0 + inset)) < 1e-6,
+          (v: number[]) => Math.abs(v[0] - (b.x1 - inset)) < 1e-6,
+        ];
+        for (const onFace of faces) {
+          const n = paintedL.filter((t) => t.every((i) => onFace(mesh.verts[i]) && mesh.verts[i][2] >= (layer - 1) * h - 1e-9 && mesh.verts[i][2] <= layer * h + 1e-9)).length;
+          expect(n).toBeGreaterThanOrEqual(2 * pieces);
+        }
+      }
+    }
     for (const t of painted) {
       const vs = t.map((i) => verts[i]);
       const vertical = vs.every((v) => Math.abs(v[0] - vs[0][0]) < 1e-9) || vs.every((v) => Math.abs(v[1] - vs[0][1]) < 1e-9);

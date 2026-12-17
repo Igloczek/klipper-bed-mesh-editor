@@ -687,3 +687,28 @@ describe("analyze_ladder: fail-safe (missing patches, global shift)", () => {
     expect(r.globalShift!.positionEndstopDelta).toBeGreaterThan(0);
   });
 });
+
+describe("v1.5.3 council: a torn patch must not pass as the fiducial", () => {
+  it("fiducial patch gone, a torn patch elsewhere leaves a notch-like strip, faint horizontal ribs: no wrong-sign reading", () => {
+    // Council round 1 (GPT-6.3 Astra): with the missing-fiducial-patch veto dropped, auto corners read
+    // this sheet rotated 90° and zone (1,1) as +0.020 at confidence 0.6 where the truth is -0.030.
+    const layout = generateLayout({ bedX: 245, bedY: 245, zonesX: 2, zonesY: 2, offsets: [-0.06, 0, 0.06] });
+    const truth = (x: number) => (x < 122.5 ? 0.03 : -0.03);
+    const hRibs = [...new Set(layout.frame!.layer2.filter((q) => q.y1 - q.y0 < 2 && q.x1 - q.x0 > 10).map((q) => q.y0))].sort((a, b) => a - b);
+    const centre = hRibs[Math.floor(hRibs.length / 2)];
+    const faint = { ...layout, frame: { ...layout.frame!, layer2: layout.frame!.layer2.filter((q) => !(q.y1 - q.y0 < 2 && q.x1 - q.x0 > 10) || q.y0 === centre) } };
+    const n = layout.params.offsets.length;
+    const fid = layout.patches.find((p) => p.zx === 0 && p.zy === 0 && p.i === n - 1 && p.j === 1)!;
+    const torn = layout.patches.find((p) => p.zx === 1 && p.zy === 0 && p.i === 1 && p.j === 0)!;
+    const img = renderLadderPhoto(faint, (x) => truth(x), {
+      missing: (p, x) => p === fid || (p === torn && !(x >= torn.rect.x0 + 0.4 * (torn.rect.x1 - torn.rect.x0) && x <= torn.rect.x0 + 0.56 * (torn.rect.x1 - torn.rect.x0))),
+    });
+    const r = analyzeLadder({ image: img, layout, mesh, annotate: false });
+    for (const z of r.zones) {
+      if (z.status === "uncertain") continue;
+      const zr = layout.zones.find((q) => q.zx === z.zx && q.zy === z.zy)!;
+      expect(Math.sign(z.delta) === -Math.sign(truth(zr.cx)) && Math.abs(z.delta) > 0.01).toBe(false);
+    }
+    expect(r.globalShift).toBeNull();
+  });
+});

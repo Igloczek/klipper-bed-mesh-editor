@@ -1255,23 +1255,22 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
   const fidIdx = layout.patches.findIndex((p) => p.cell.x0 <= layout.fiducial.x0 && p.cell.x1 >= layout.fiducial.x1 && p.cell.y0 <= layout.fiducial.y0 && p.cell.y1 >= layout.fiducial.y1);
   const fiducialPatchMissing = fidIdx >= 0 && !!scores[fidIdx].missing;
   // The fiducial found by the check itself (before trusting manual corners over a missing fiducial patch).
-  // Its score compares the notch with the plastic just in front of it in the same patch, so a patch that
-  // is really gone scores ~0; a thin, see-through patch at the lowest offset can still be classed
-  // "missing" (bare screen) and show the notch clearly (the real v1.5.2 photo: score 0.155, margin 0.134).
   const fiducialFound = orientation.agreesWithCorners;
   if (cornersSource === "manual" && fiducialPatchMissing) orientation = { ...orientation, agreesWithCorners: true };
   const autoOrientationWeak = cornersSource === "auto" && !orientation.agreesWithCorners;
   const orientationRefused = !orientation.agreesWithCorners;
-  // Absent ribs (not displaced ones): the fiducial itself must be found by the check (not merely trusted
-  // from manual corners over a missing fiducial patch), so it anchors the windows against a whole-cell
-  // error. v1.5.3: a fiducial patch classed missing no longer blocks this when the notch itself is found.
+  // Absent ribs (not displaced ones): the fiducial itself must be found by the check, and its patch must
+  // be there: a "notch" in a patch classed missing can be a torn patch elsewhere on a sheet read rotated
+  // (council v1.5.3: a synthetic damaged sheet gave +0.02 at confidence 0.6 where the truth was -0.03).
+  // The real v1.5.2 photo's fiducial patch is a see-through -0.06 one, classed missing: it is refused too.
   // Only with corners given by hand: an automatic outline of a sheet torn enough to lose its ribs is suspect.
   // Faint ribs found on the corners' grid in every zone (any corners: the ribs found confirm them).
   const noRibsFallback =
     !!layout.frame &&
     !reg.info.applied &&
     ((cornersSource === "manual" && !!reg.info.ribsAbsent) || !!reg.info.ribsOnGrid) &&
-    fiducialFound;
+    fiducialFound &&
+    !fiducialPatchMissing;
   const { offsets } = layout.params;
   const offsetStep = (offsets[offsets.length - 1] - offsets[0]) / (offsets.length - 1);
   const gMax = maxZoneGradient(layout);
@@ -1401,8 +1400,15 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
       (suggestion ? suggestion + " " : "") +
       "The fiducial (the notch in the front-left zone) is not where the given corners put it (they look rotated, mirrored or shifted), so every zone is reported uncertain: check which corner is which (front-left = the bed's front-left), or omit corners to detect them.";
   }
-  if (fiducialPatchMissing && cornersSource === "manual" && !fiducialFound) {
+  if (fiducialPatchMissing && cornersSource === "manual") {
     suggestion = (suggestion ? suggestion + " " : "") + "The fiducial patch is missing: the orientation is taken from the given corners as they are.";
+  }
+  if (layout.frame && !reg.info.applied && (reg.info.ribsOnGrid || (cornersSource === "manual" && reg.info.ribsAbsent)) && fiducialFound && fiducialPatchMissing) {
+    suggestion =
+      (suggestion ? suggestion + " " : "") +
+      "The ribs found sit on the corners' grid, but the fiducial patch (front-left zone, row " +
+      layout.params.offsets.length +
+      ", column 2) looks missing or see-through, so the notch cannot anchor a reading from the corners alone (a torn patch elsewhere could look like it): every zone is reported uncertain. A sharper backlit photo, where more ribs show, lets the lattice registration place the patches.";
   }
   if (noRibsFallback) {
     suggestion =
