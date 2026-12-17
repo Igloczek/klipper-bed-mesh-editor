@@ -167,9 +167,24 @@ class PurgeZone {
   x1 = -Infinity;
   y1 = -Infinity;
   topUm = -Infinity;
-  add(xa: number | null, ya: number | null, xb: number | null, yb: number | null, zUm: number) {
+  add(xa: number | null, ya: number | null, xb: number | null, yb: number | null, zUm: number, line = "") {
     // An unknown end: the purge could be anywhere, so it counts everywhere.
-    const pts = [[xa, ya], [xb, yb]].map(([x, y]) => (x === null || y === null || !Number.isFinite(x) || !Number.isFinite(y) ? null : [x, y]));
+    const pts: (number[] | null)[] = [[xa, ya], [xb, yb]].map(([x, y]) => (x === null || y === null || !Number.isFinite(x) || !Number.isFinite(y) ? null : [x, y]));
+    // An arc bulges past its ends: its whole circle counts (centre start + I/J; R: within 2|R| of the start).
+    const cmd = parseCmd(line);
+    if ((cmd.code === "G2" || cmd.code === "G3") && pts[0]) {
+      const [x0, y0] = pts[0];
+      const { params: q } = cmd;
+      if (q.has("I") || q.has("J")) {
+        const cx = x0 + (q.get("I") ?? 0);
+        const cy = y0 + (q.get("J") ?? 0);
+        const r = Math.hypot(cx - x0, cy - y0);
+        pts.push([cx - r, cy - r], [cx + r, cy + r]);
+      } else if (q.has("R") && Number.isFinite(q.get("R"))) {
+        const r = 2 * Math.abs(q.get("R")!);
+        pts.push([x0 - r, y0 - r], [x0 + r, y0 + r]);
+      } else pts.push(null);
+    }
     if (pts.some((q) => q === null)) {
       this.x0 = this.y0 = -Infinity;
       this.x1 = this.y1 = Infinity;
@@ -497,7 +512,7 @@ export function prepareLadderGcode(gcode: string, layout: OffsetLayout, opts: Pr
       if (segOf[i] >= 0) patchTop = Math.max(patchTop, um(cls.z) + um(byName.get(normalizeLabel(segments[segOf[i]].name))!.offset));
       else otherTop = Math.max(otherTop, um(cls.z));
       if (segOf[i] >= 0 || i > firstLayerChange) slopeTop = Math.max(slopeTop, segOf[i] >= 0 ? patchTop : um(cls.z));
-      else purge.add(i > 0 ? posX[i - 1] : null, i > 0 ? posY[i - 1] : null, posX[i], posY[i], um(cls.z));
+      else purge.add(i > 0 ? posX[i - 1] : null, i > 0 ? posY[i - 1] : null, posX[i], posY[i], um(cls.z), lines[i]);
     }
     if (cls.zSet) zAt[i] = cls.z ?? -Infinity;
     if (kinds[i] === "extrude" && cls.z !== null) maxZ = Math.max(maxZ, cls.z);
@@ -658,8 +673,8 @@ export function prepareLadderGcode(gcode: string, layout: OffsetLayout, opts: Pr
    * following lines run at is unchanged. "" when the line has none (the modal feed is the slicer's).
    */
   const feedOf = (i: number) => {
-    const f = /(?:^|\s)F(\d+(?:\.\d+)?)(?=\s|$)/i.exec(stripComment(lines[i]));
-    return f ? ` F${f[1]}` : "";
+    const f = parseCmd(lines[i]).params.get("F");
+    return f !== undefined && Number.isFinite(f) && f > 0 ? ` F${Number(f.toFixed(3))}` : "";
   };
   /** A straight absolute travel line whose start and end are known and that does not move Z. */
   const flatTravel = (i: number) =>
@@ -692,7 +707,7 @@ export function prepareLadderGcode(gcode: string, layout: OffsetLayout, opts: Pr
       const len = Math.hypot(x1 - x0, y1 - y0);
       // A wipe move that retracts (E) keeps its second half: the climb ends halfway, so the slicer's
       // wipe line still runs (and retracts) while moving instead of standing at the climb's end.
-      const wipeE = inW && /\bE[-+]?[\d.]/i.test(stripComment(lines[i]));
+      const wipeE = inW && parseCmd(lines[i]).params.has("E");
       const use = inW ? (wipeE ? len / 2 : len) : Math.min(RAMP_MM, i === lastTravel ? len / 2 : len);
       const topHere = Math.max(slopeTopBefore[i], purge.floor(x0, y0, x1, y1));
       if (!inW && i !== lastTravel && skipped + len < MIN_RAMP_MM && um(zBefore[i]) + cur >= topHere) {
@@ -978,10 +993,15 @@ export function prepareLadderGcode(gcode: string, layout: OffsetLayout, opts: Pr
     let print = 0;
     for (let i = 0; i < at; i++) {
       const code = stripComment(lines[i]).trim();
-      const m = /^M10[49](?:\s|$)/i.test(code) ? /(?:^|\s)S(\d+(?:\.\d+)?)(?=\s|$)/i.exec(code) : null;
-      if (m) {
-        const t = /(?:^|\s)T(\d+)(?=\s|$)/i.exec(code);
-        if (!t || t[1] === "0") print = Number(m[1]);
+      const cmd = parseCmd(code);
+      if (cmd.code === "M104" || cmd.code === "M109") {
+        // Parsed like Klipper (M109S190 = M109 S190); no S = no target change.
+        const t = cmd.params.get("T");
+        const sv = cmd.params.get("S");
+        if (sv !== undefined && (t === undefined || t === 0)) {
+          if (!Number.isFinite(sv) || sv < 0) throw new Error(`Heat soak: cannot read the nozzle temperature in "${code}"; pass heat_soak_minutes: 0 or fix the start G-code`);
+          print = sv;
+        }
         continue;
       }
       const name = /^([A-Z_][A-Z0-9_]*)(?=\s|$)/i.exec(code)?.[1] ?? "";
@@ -1188,6 +1208,8 @@ export function checkSimulation(gcode: string, layout: OffsetLayout, format: Lab
       if (off(xStart, refX) || off(yStart, refY) || off(zStart, refZ)) fail(`extrusion starts at X${xStart} Y${yStart} Z${zStart}, the slicer's lines put it at X${refX} Y${refY} Z${refZ}`, l);
     }
     if (pending) {
+      // An extrusion never applies an offset change: it would print on a slant.
+      if (kind === "extrude") fail("offset change without MOVE applied by an extrusion (it would print on a slant)", l);
       if (cls.zAbs) {
         applied = cur;
         pending = false;
@@ -1222,7 +1244,7 @@ export function checkSimulation(gcode: string, layout: OffsetLayout, format: Lab
       if (inside) patchTopUm = Math.max(patchTopUm, um(cls.z) + inside.value);
       else otherTopUm = Math.max(otherTopUm, um(cls.z));
       if (inside || layerSeen || !hasLayerChange) slopeTopUm = Math.max(slopeTopUm, um(cls.z) + (inside ? inside.value : 0));
-      else purge.add(xStart, yStart, cls.x, cls.y, um(cls.z) + applied);
+      else purge.add(xStart, yStart, cls.x, cls.y, um(cls.z) + applied, l);
     }
     if (kind === "extrude") {
       travelled = 0;
@@ -1255,7 +1277,9 @@ export function checkSimulation(gcode: string, layout: OffsetLayout, format: Lab
         if (after > before) {
           // Climb: in the first wipe right after an extrusion (over what was just printed), or
           // starting at or above everything printed so far, before any object label; it ends at the lift.
-          const fromWipe = wipeOpen && inWipe && before - (um(zStart!) ) === last.value;
+          const fromWipe = wipeOpen && inWipe && before - um(zStart!) === last.value;
+          // It ends at the slicer's own height there, so the travel after it runs at that height + the lift.
+          if (refZ === null || Math.abs(cls.z! - refZ) > 0.0005) fail(`climb ends at Z${cls.z}, not at the slicer's Z${refZ} (the travel after it would run below the lift)`, l);
           if (!(fromWipe || onTop()) || labelSinceExtrusion || applied !== liftUm) fail(`climb not from the height just printed up to the lift (${before} -> ${after}, ${applied}, ${labelSinceExtrusion})`, l);
           if (!(wipe1Open && inWipe)) {
             movedAway = true;

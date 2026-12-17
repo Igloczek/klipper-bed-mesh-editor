@@ -1397,3 +1397,91 @@ describe("v1.5.3 council round 1 (Opus)", () => {
     }
   });
 });
+
+describe("v1.5.3 council round 2", () => {
+  const ascending = [...layout.patches].sort((a, b) => a.offset - b.offset).map((p) => p.name);
+  const src = fakeGcode(layout, "exclude", { names: ascending });
+  const real = validateLayout(JSON.parse(fixtureText("ladder-small-v153-layout.json")));
+  const realSrc = fixtureText("ladder-small-v153-orca-exclude.gcode");
+  const offsetLiftOf = (l: LadderLayout) => Math.max(0, ...l.patches.map((p) => Math.round(p.offset * 1000)));
+
+  it("a purge arc counts by its whole circle, not just its ends", () => {
+    const py0 = Math.min(...layout.patches.map((p) => p.rect.y0)) + 1;
+    const base = src.split("\n");
+    const lc = base.indexOf(";LAYER_CHANGE");
+    const purgeAt = base.findIndex((l) => l.includes("; purge"));
+    // Ends 10 mm in front of the first row; the arc bulges 45 mm back across it.
+    const head = base.slice(0, lc).concat(["G1 Z.5 F720", `G1 X-5 Y${py0 - 10} F3000`, `G2 X85 Y${py0 - 10} I45 J0 E15 F400 ; purge`]);
+    const g = head.concat(base.slice(lc, purgeAt), base.slice(purgeAt + 1)).join("\n");
+    const r = prepareLadderGcode(g, layout, { failSafe: true });
+    let y = NaN;
+    let z = 0;
+    let checked = 0;
+    for (const { line, offsetUm } of simulate(r.gcode)) {
+      const m = /^G[01]\b([^;]*)/.exec(line);
+      if (!m) continue;
+      const v = (k: string) => {
+        const t = new RegExp(`${k}(-?[\\d.]+)`).exec(m[1]);
+        return t ? Number(t[1]) : null;
+      };
+      const [py, pz] = [y, z];
+      y = v("Y") ?? y;
+      z = v("Z") ?? z;
+      if (!line.includes(LADDER_TAG) || v("Z") === null) continue;
+      if (Math.min(py, y) <= py0 + 2 && Math.max(py, y) >= py0 - 2) {
+        expect(Math.round(Math.min(pz, z) * 1000) + offsetUm).toBeGreaterThanOrEqual(500);
+        checked++;
+      }
+    }
+    expect(checked).toBeGreaterThan(0);
+  });
+
+  it("checker: a climb must end at the slicer's own Z (else the travel after it runs below the lift)", () => {
+    const r = prepareLadderGcode(realSrc, real, { failSafe: true });
+    const lift = Math.round(r.lift * 1000);
+    const lines = r.gcode.split("\n");
+    const k = lines.findIndex((l) => /ladder climb$/.test(l));
+    expect(k).toBeGreaterThan(0);
+    const bad = [...lines];
+    bad[k] = bad[k].replace(/Z[-\d.]+/, "Z-0.310");
+    expect(() => checkSimulation(bad.join("\n"), real, "exclude_object", lift, offsetLiftOf(real))).toThrow(/climb ends at/);
+  });
+
+  it("checker: an offset change applied by the extrusion itself is refused", () => {
+    const r = prepareLadderGcode(realSrc, real, { failSafe: true });
+    const lift = Math.round(r.lift * 1000);
+    const lines = r.gcode.split("\n");
+    const s = lines.findIndex((l) => /descend while moving/.test(l));
+    const e = lines.findIndex((l, i) => i > s && !l.includes(LADDER_TAG) && /^G1 X.*E[\d.]/.test(l));
+    // The SET (no MOVE) right before the extrusion, which now carries the Z that applies it.
+    const moved = lines.flatMap((l, i) => (i >= s && i < e && l.includes(LADDER_TAG) ? [] : i === e ? [lines[s], l.replace(/^G1 /, "G1 Z.2 ")] : [l]));
+    expect(() => checkSimulation(moved.join("\n"), real, "exclude_object", lift, offsetLiftOf(real))).toThrow(/applied by an extrusion/);
+  });
+
+  it("heat soak temperatures are parsed like Klipper (M109S190, M104S0)", () => {
+    const soak = (g: string) => prepareLadderGcode(g, layout, { failSafe: true, heatSoakMinutes: 1 }).heatSoakTemps;
+    expect(soak(src.replace("START_PRINT BED=60 EXTRUDER=210", "M104 S260\nM109S190"))).toEqual({ standby: 150, print: 190 });
+    expect(() => soak(src.replace("START_PRINT BED=60 EXTRUDER=210", "M104 S210\nM104S0"))).toThrow(/no nozzle temperature/);
+  });
+
+  it("a compact wipe that retracts (G1X..Y..E-..) keeps its second half after the climb", () => {
+    const lines = src.split("\n");
+    for (let i = 2; i < lines.length; i++) {
+      const m = /^G1 X([-\d.]+) Y([-\d.]+)$/.exec(lines[i]);
+      if (m && lines[i - 1] === "G1 F6000" && lines[i - 2] === ";WIPE_START") lines[i] = `G1X${m[1]}Y${m[2]}E-.24`;
+    }
+    const r = prepareLadderGcode(lines.join("\n"), layout, { failSafe: true });
+    const out = r.gcode.split("\n");
+    let n = 0;
+    out.forEach((l, i) => {
+      if (!/ladder climb$/.test(l)) return;
+      const next = out.slice(i + 1).find((q) => !q.includes(LADDER_TAG))!;
+      const w = /^G1X([-\d.]+)Y([-\d.]+)E/.exec(next);
+      if (!w) return;
+      const c = /X([-\d.]+) Y([-\d.]+)/.exec(l)!;
+      expect(Math.hypot(Number(c[1]) - Number(w[1]), Number(c[2]) - Number(w[2]))).toBeGreaterThan(0.2);
+      n++;
+    });
+    expect(n).toBeGreaterThan(0);
+  });
+});
