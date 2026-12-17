@@ -8,7 +8,7 @@ A local app for tuning a Klipper bed mesh by hand when the probe can't be truste
 
 It runs as a **local web UI** and as an **MCP server**, so an AI agent can run the same loop. Everything stays on your machine. Nothing is hosted.
 
-**New in 1.1: the ladder test.** One print measures the Z error of every bed zone in millimetres, so a full tuning takes at most three prints (see [Ladder test](#ladder-test-three-print-workflow)). **1.2** adds a binding frame (on by default) so the ladder peels off in one piece. **1.4** makes the test prints fail-safe and adds a quick **coarse Z test** for when the global Z is off (see [Staged calibration](#staged-calibration-coarse--ladder--verify)).
+**New in 1.1: the ladder test.** One print measures the Z error of every bed zone in millimetres, so a full tuning takes at most three prints (see [Ladder test](#ladder-test-three-print-workflow)). **1.2** adds a binding frame (on by default) so the ladder peels off in one piece. **1.4** makes the test prints fail-safe and adds a quick **coarse Z test** for when the global Z is off (see [Staged calibration](#staged-calibration-coarse--ladder--verify)). **1.4.1** links the coarse patches into one peelable sheet, prints them at 0.3 mm, and reads them from the smoothest patch (calibrated on the first real coarse print).
 
 ## What the classifier looks for
 
@@ -71,7 +71,7 @@ At most three prints. Each one finishes, at least partly, and gives a reference 
 
 | Print | Test | Time (245 mm bed, Vyper profile) | Use it when | Result |
 |---|---|---|---|---|
-| 1 | **Coarse Z test** (`generate_coarse_test`) | ~3 min | The global Z may be off: print head re-mounted or re-tightened, nozzle changed, a print that did not stick. Skip it when the last ladder or sheet was fine. | The global Z error (−0.30…+0.20 mm by default) and what to change: `position_endstop` or a uniform mesh shift |
+| 1 | **Coarse Z test** (`generate_coarse_test`) | ~2.5 min | The global Z may be off: print head re-mounted or re-tightened, nozzle changed, a print that did not stick. Skip it when the last ladder or sheet was fine. | The global Z error (−0.20…+0.20 mm by default) and what to change: `position_endstop` or a uniform mesh shift |
 | 2 | **Ladder** (`generate_ladder_test`) | ~43 min | The global Z is within about ±0.05 mm. | Z error per bed zone → corrected mesh |
 | 3 | **Verify**: a uniform sheet (Photo fix) or a second ladder | 10–43 min | After applying the ladder's mesh. | The remaining small errors |
 
@@ -79,26 +79,35 @@ Why: on 2026-12-17 a v1.3 ladder was printed right after the print head had been
 
 ### Coarse Z test
 
-- **Layout:** 11 independent patches of 18 mm, 5 mm apart (no frame), in the bed centre where the mesh error is smallest. Each is printed at one offset: −0.30, −0.25, … +0.20 mm, relative to the current Z (`offsets` changes them). The range is asymmetric on purpose: a nozzle that is too low still prints something that sticks, but one that is too high is what destroys prints.
-- **Print order:** from the lowest offset (most squish, most likely to stick) to the highest. A late failure can't destroy earlier data. The four corner patches are the four lowest offsets, so the outline the photo is registered on survives a nozzle that is too high. The front-left patch (the lowest) is missing its inner corner, which is the orientation fiducial.
-- **0.4 mm layer:** −0.30 mm below a 0.2 mm first layer would put the nozzle into the bed. The coarse test is one 0.4 mm layer instead, so the lowest patch is commanded at 0.10 mm. Slice it with *First layer height* = 0.4 for that project only. The offset that looks right is the same at any layer height: it's where the gap equals the layer the slicer planned.
-- **Slicing (OrcaSlicer, project-only settings, revert afterwards, never save presets):** First layer height 0.4, *Others → Special mode → Intra-layer order* = **As object list**. The 3MF lists the patches in print order and turns brims off. On the Vyper profile the slice takes **2 min 47 s** and 1.8 g. The travel hop adds a few seconds.
+- **Layout:** 9 patches of 18 mm, 5 mm apart, in a 3×3 grid in the bed centre where the mesh error is smallest. Each is printed at one offset: −0.20, −0.15, … +0.20 mm, relative to the current Z (`offsets` changes them, up to ±0.30).
+- **One peelable sheet:** neighbouring patches are joined by one 4 mm tab. The tab is part of the *higher* patch, which prints later, and it crosses the gap onto the lower patch's edge by 0.8 mm. So the test peels off in one piece and can be held against a screen. The tab lands on top of the lower patch (its nozzle is higher by the offset difference), never below printed plastic. Tabs are only laid where the two offsets differ by 0.03 mm up to the layer height − 0.1 mm: closer, the nozzle would plough through the lower patch; further apart, the tab would not reach it. The default 3×3 layout stays one connected sheet (9 tabs), and a custom layout that would not is refused. The fail-safe is the ascending print order and the lifted travels; a higher patch that fails can still pull at a neighbour's edge through its tab. OrcaSlicer warns that the objects' paths conflict; that is the tab landing on its neighbour, as intended. `links: false` gives the 1.4.0 loose patches (photograph those on the bed only).
+- **Print order:** from the lowest offset (most squish, most likely to stick) to the highest, each patch whole before the next. A late failure can't destroy earlier data. The four corner patches are the four lowest offsets, so the outline the photo is registered on survives a nozzle that is too high. The front-left patch (the lowest) is missing its inner corner, which is the orientation fiducial.
+- **0.3 mm layer:** the lowest patch is commanded at layer + lowest offset, which must stay ≥ 0.08 mm. 1.4.0 used a 0.4 mm layer (−0.30…+0.20); on the first real print, with the nozzle ~0.12 mm too high, every patch up to +0.15 still stuck, i.e. 0.27 mm too high on a 0.4 mm layer. A thick layer forgives too much. At 0.3 mm a 0.05 mm step is 17% of the layer instead of 12%, and −0.20 is still 0.10 mm above the bed. If the result is at the end of the range ("at least"), apply it and run the coarse test again.
+- **Slicing (OrcaSlicer, project-only settings, revert afterwards, never save presets):** First layer height 0.3, *Others → Special mode → Intra-layer order* = **As object list**. The 3MF lists the patches in print order and turns brims off. On the Vyper profile the slice takes **2 min 22 s** and 1.2 g (1.4.0's 11 patches at 0.4 mm: 2 min 47 s). The travel hop adds a few seconds.
 - **`prepare_ladder_gcode`** is always fail-safe for the coarse test. It refuses a slice in another order or at another first-layer height.
-- **Photo:** either peel the patches and lay them on a bright screen (Backlight mode) in their printed arrangement, front row at the bottom (corners are found automatically, and a photo rotated 180° or mirrored is corrected by the fiducial), or take a photo or camera snapshot of the bed and pass the corners of the block (the outer corners of the four corner patches).
-- **`analyze_coarse_test`** reads each patch in its whole cell, so a patch laid down a few mm off still counts:
-  - **missing:** less than 30% of the patch is left;
-  - **partial:** less than 75% is left;
-  - **gaps:** the background shows through;
-  - **ridges:** thicker plastic.
+- **Photo**, one of:
+  - **on the bed:** a sharp photo straight from above, close enough that the extrusion lines show: at least 7 px per mm on the patches. A phone filling the frame with the block is fine (the first real one had 12 px/mm); a printer camera snapshot (~2.4 px/mm on the block) is too coarse and is refused. Use diffuse light, no flash: glare washes out the lines, and glared patches are not read. Pass the corners of the block (the outer corners of the four corner patches); a few px off is fine, corners several mm off are refused.
+  - **backlit:** peel the sheet in one piece and hold it flat against a bright screen (Backlight mode), front edge down. Corners are found automatically, and a photo rotated 180° or mirrored is corrected by the fiducial.
+- **`analyze_coarse_test`** reads the offset from the **smoothest patch**:
+  - too high shows separated extrusion lines (and wavy, pulled-in edges); too close shows squish ridges or grooves; the right one is smooth and uniform;
+  - the line texture is measured across the lines (they run along X), each profile averaged along 3 mm of line, against the same along the lines. Bed sparkle and JPEG noise look the same both ways; real lines don't;
+  - a unimodal fit over the offsets finds the minimum; a parabola through its neighbours refines it;
+  - **missing** (under 30% left) or **torn** (under 75%) patches above the smoothest one count as rougher than any; below it they are left out (a too-close patch can weld to the bed and tear).
 
-  Missing and partial patches are read as *too high*. The offset where the monotone fit crosses zero is the global correction, with a confidence. It returns the action:
+  It returns the action:
   - `[stepper_z] position_endstop` by −correction (raising `position_endstop` lowers the nozzle);
   - or the mesh shifted by +correction (pass `mesh_text`; apply with `apply_mesh`);
   - or `SET_GCODE_OFFSET Z_ADJUST` for a quick check.
 
-  Under ±0.025 mm: no change, go on with the ladder. If even the lowest patch is too high, the result is `out_of_range` with a lower bound: apply it and repeat the coarse test.
-- **When automatic corners are refused:** auto corners need the four corner patches (the four lowest offsets) and the fiducial. If one is missing, the outline does not match the block, or the photo is rotated 90° without `rotation`, the result is *uncertain* with no action: pass the block's corners instead. A missing or torn patch counts as too high only above every patch that reads right or too close. Below one, the nozzle was too *close*: nothing came out, or the patch welded to the bed and tore. Such patches are left out, so a too-close nozzle is never read as too high.
-- **If the nozzle may already be too low:** the −0.30 patch is commanded 0.10 mm above the bed, so a nozzle that is already more than 0.10 mm too low scrapes the bed on that first patch. Shift the range up in that case, e.g. `offsets: [-0.1, -0.05, …, 0.3]`; it allows offsets up to ±0.30.
+  Under ±0.025 mm: no change, go on with the ladder. If the smoothest patch is at the end of the range, the result is `out_of_range` with a bound: apply it and repeat the coarse test.
+- **It refuses rather than guess** (*uncertain*, no action): when the lines are not resolved (under 7 px/mm), when the texture is not line-shaped (anisotropy under 1.6), when fewer than three patches can be read, when automatic corners can't be trusted (a corner patch or the fiducial missing, the outline not the block's shape, a photo rotated 90° without `rotation`), and when the photo or corners look wrong:
+  - two or more patch windows show an edge (corners off) or glare;
+  - a patch is missing between printed patches of lower and higher offset;
+  - the answer hangs on one patch: leaving any one out reverses it, or moves it by more than 1.5 steps;
+  - a "too high" answer rests on a smoothest patch that isn't solid plastic (a thin film from a nozzle far too close also looks smooth).
+
+  The `resolution` field and the notes say which. Blur over two neighbouring patches can still read as "no change" (an under-correction, never the wrong direction); the fine ladder catches it. 1.4.0 read brightness "ridges" as "too close"; on the first real camera snapshot that was PEI sparkle, and it answered *too close by 0.17* when the nozzle was too *high* by ~0.12. That reading is gone; the real photos are now regression tests.
+- **If the nozzle may already be too low:** the −0.20 patch is commanded 0.10 mm above the bed, so a nozzle that is already more than 0.10 mm too low scrapes the bed on that first patch. Shift the range up in that case, e.g. `offsets: [-0.1, -0.05, …, 0.3]`.
 
 ### Fail-safe ladder (1.4)
 
@@ -202,7 +211,7 @@ Claude Desktop, Cursor, or any client with a JSON config:
 | `correct_mesh(mesh_text, image_path \| image_base64, mode, corners?, rotation?, flip?, session?, max_delta?, mm_per_unit?)` | Corrected `[bed_mesh]` block, delta grid, per-cell class and confidence, and the path of an annotated PNG (also attached as an image) |
 | `get_history(session)` | Stored iterations (and ladder analyses) of a session |
 | `generate_ladder_test(bed_x, bed_y, zones_x?, zones_y?, offsets?, patch_size?, layer_height?, gap?, margin?, frame?, band?, strip?, rib?, out_dir?)` | Writes the ladder 3MF (one named object per patch, plus the binding frame `L_frame` unless `frame: false`) and its layout JSON |
-| `generate_coarse_test(bed_x, bed_y, offsets?, layer_height?, patch_size?, gap?, out_dir?)` | Writes the coarse Z test 3MF (one object per offset, in print order) and its layout JSON |
+| `generate_coarse_test(bed_x, bed_y, offsets?, layer_height?, patch_size?, gap?, links?, out_dir?)` | Writes the coarse Z test 3MF (one object per offset, in print order, linked by tabs into one peelable sheet) and its layout JSON |
 | `analyze_coarse_test(image_path \| image_base64, layout, mode, mesh_text?, corners?, rotation?, flip?)` | Global Z correction (best offset, status, confidence), the `position_endstop` change, the shifted mesh, per-patch state and an annotated PNG |
 | `prepare_ladder_gcode(gcode_path, layout, out_path?, fail_safe?, hop?)` | Writes a **new** G-code file with per-patch `SET_GCODE_OFFSET Z_ADJUST=… MOVE=1` lines, for the ladder or the coarse test. `fail_safe` (default true, always on for the coarse test): travel hop (default 1 mm) above the highest offset, and ascending print order required. Fails and writes nothing when labels are missing, an object is unknown, the layout does not match, the order is wrong in fail-safe mode, the offsets would not return to 0, or any \|offset\| exceeds 0.20 mm (0.30 for the coarse test). Does not upload or start anything |
 | `analyze_ladder(image_path \| image_base64, layout, mesh_text, corners?, max_delta?, session?)` | Per-zone error (plane fit, confidence, out-of-range direction), mesh delta grid, corrected mesh and annotated PNG; clamp ±0.15 mm by default (max 0.20). Missing patches are read as too high; a global shift is reported instead of a local mesh |
