@@ -5,6 +5,7 @@ import { latinSquare } from "@/core/ladder/layout";
 import { generateLayout } from "@/core/ladder/layout";
 import { fixtureText } from "./helpers/fixtures";
 import { renderLadderPhoto, type SynthOptions } from "./helpers/ladderSynth";
+import { serializeMesh } from "@/utils/meshParser";
 
 // Rendering and analysing a synthetic photo takes seconds per test (more on a loaded machine).
 setDefaultTimeout(120_000);
@@ -392,7 +393,10 @@ describe("analyze_ladder on a synthetic backlit photo", () => {
     expect(r.summary.outOfRange).toBe(layout.zones.length);
     expect(r.zones.every((z) => z.direction === "raise" && z.delta === HI)).toBe(true);
     expect(r.suggestion).toMatch(/wider ladder/);
-    expect(r.summary.maxRaise).toBe(HI);
+    // Every zone beyond the same end: a global shift, not a mesh error (no local correction).
+    expect(r.globalShift).toMatchObject({ direction: "raise", atLeast: HI, positionEndstopDelta: -HI });
+    expect(r.suggestion).toMatch(/^GLOBAL SHIFT/);
+    expect(r.summary.maxRaise).toBe(0);
   });
 
   it("with the frame at its offset limit, says it cannot go higher instead of suggesting the same ladder", () => {
@@ -415,13 +419,16 @@ describe("analyze_ladder on a synthetic backlit photo", () => {
     const img = renderLadderPhoto(layout, () => -0.15);
     const r = analyzeLadder({ image: img, layout, mesh, annotate: false });
     expect(r.zones.every((z) => (z.direction ?? z.edge) === "lower" && z.delta <= LO + step / 4)).toBe(true);
-    expect(r.summary.maxLower).toBeLessThanOrEqual(LO + step / 4);
+    expect(r.globalShift).toMatchObject({ direction: "lower", atLeast: LO });
+    expect(r.deltas.flat().every((v) => v === 0)).toBe(true);
   });
 
   it("clamps mesh deltas to max_delta and rejects a cap above 0.20", () => {
-    const img = renderLadderPhoto(layout, () => 0.18);
+    // One column of zones out of range: local, not a global shift.
+    const img = renderLadderPhoto(layout, (x) => (x < layout.zones[0].rect.x1 ? 0.18 : 0));
     const r = analyzeLadder({ image: img, layout, mesh, annotate: false, options: { maxDelta: 0.05 } });
-    expect(Math.max(...r.deltas.flat())).toBeLessThanOrEqual(0.05);
+    expect(r.globalShift).toBeNull();
+    expect(Math.max(...r.deltas.flat())).toBe(0.05);
     expect(() => analyzeLadder({ image: img, layout, mesh, options: { maxDelta: 0.25 } })).toThrow(/max_delta/);
   });
 });
@@ -455,5 +462,50 @@ describe("analyze_ladder: non-square bed and unreadable zones (council review)",
     // The others still read about -0.05.
     const others = r.zones.filter((q) => q !== z);
     expect(others.every((q) => Math.abs(q.delta + 0.05) <= 0.04)).toBe(true);
+  });
+});
+
+describe("analyze_ladder: fail-safe (missing patches, global shift)", () => {
+  const layout = generateLayout({ bedX: 245, bedY: 245 });
+  const step = 0.04;
+
+  it("~40% of the patches missing (too high ones peeled + random losses): still a correction from the readable zones", () => {
+    // A tilted bed: the front is too high (the high patches there did not stick), the back is close to right.
+    const field = (_x: number, y: number) => -0.03 + 0.0004 * (y - 122.5);
+    const rnd = (k: number) => ((Math.imul(k + 17, 2654435761) >>> 0) % 1000) / 1000;
+    const missing = (p: (typeof layout.patches)[number]) => p.offset - field((p.cell.x0 + p.cell.x1) / 2, (p.cell.y0 + p.cell.y1) / 2) > 0.06 || rnd(layout.patches.indexOf(p)) < 0.22;
+    const share = layout.patches.filter(missing).length / layout.patches.length;
+    expect(share).toBeGreaterThan(0.33);
+    expect(share).toBeLessThan(0.5);
+    const r = analyzeLadder({ image: renderLadderPhoto(layout, field, { missing }), layout, mesh, annotate: false });
+    expect(r.summary.missingPatches).toBe(layout.patches.filter(missing).length);
+    expect(r.zones.flatMap((z) => z.patches).filter((p) => p.missing).every((p) => p.score > 0)).toBe(true); // read as too high
+    expect(r.globalShift).toBeNull();
+    const readable = r.zones.filter((z) => z.status === "ok");
+    expect(readable.length).toBeGreaterThanOrEqual(5);
+    for (const z of readable) {
+      const zr = layout.zones.find((q) => q.zx === z.zx && q.zy === z.zy)!;
+      expect(Math.abs(z.delta - field(zr.cx, zr.cy))).toBeLessThanOrEqual(step / 2 + 1e-9);
+    }
+    expect(r.deltas.flat().some((v) => v !== 0)).toBe(true);
+    expect(r.suggestion).toMatch(/missing or detached/);
+  });
+
+  it("a uniform +0.10 shift (nozzle 0.10 too close everywhere) is reported as a global shift, not a local mesh", () => {
+    const r = analyzeLadder({ image: renderLadderPhoto(layout, () => 0.1), layout, mesh, annotate: false });
+    expect(r.globalShift).not.toBeNull();
+    expect(r.globalShift!.direction).toBe("raise");
+    expect(r.globalShift!.atLeast).toBeCloseTo(layout.params.offsets[layout.params.offsets.length - 1], 6);
+    expect(r.globalShift!.positionEndstopDelta).toBeLessThan(0); // raise the nozzle = lower position_endstop
+    expect(r.deltas.flat().every((v) => v === 0)).toBe(true);
+    expect(r.mesh.trim()).toBe(serializeMesh(mesh).trim());
+    expect(r.suggestion).toMatch(/GLOBAL SHIFT.*coarse/);
+  });
+
+  it("and a nozzle too high everywhere, with every high patch missing, the same the other way", () => {
+    const missing = (p: (typeof layout.patches)[number]) => p.offset >= 0;
+    const r = analyzeLadder({ image: renderLadderPhoto(layout, () => -0.1, { missing }), layout, mesh, annotate: false });
+    expect(r.globalShift).toMatchObject({ direction: "lower" });
+    expect(r.globalShift!.positionEndstopDelta).toBeGreaterThan(0);
   });
 });

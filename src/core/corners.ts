@@ -53,7 +53,13 @@ function otsu(values: Float32Array, mask?: Uint8Array): number {
 }
 
 /** Largest 4-connected component of a binary mask. */
-export function largestComponent(mask: Uint8Array, w: number, h: number): Uint8Array {
+/**
+ * Largest 4-connected component of a binary mask; with `keepShare` < 1, every
+ * component at least that share of the largest one's size (pieces laid out
+ * with wide gaps, e.g. a coarse test with whole rows of patches missing).
+ */
+export function largestComponent(mask: Uint8Array, w: number, h: number, keepShare = 1): Uint8Array {
+  const sizes: number[] = [0];
   const label = new Int32Array(w * h);
   const stack: number[] = [];
   let bestLabel = 0,
@@ -78,13 +84,15 @@ export function largestComponent(mask: Uint8Array, w: number, h: number): Uint8A
         }
       }
     }
+    sizes.push(size);
     if (size > bestSize) {
       bestSize = size;
       bestLabel = next;
     }
   }
+  const keep = sizes.map((s, l) => l > 0 && (l === bestLabel || (keepShare < 1 && s >= keepShare * bestSize)));
   const out = new Uint8Array(w * h);
-  for (let i = 0; i < w * h; i++) out[i] = label[i] === bestLabel && bestLabel ? 1 : 0;
+  for (let i = 0; i < w * h; i++) out[i] = keep[label[i]] ? 1 : 0;
   return out;
 }
 
@@ -113,7 +121,7 @@ export function openMask(mask: Uint8Array, w: number, h: number, r: number): Uin
   return out;
 }
 
-function foregroundMask(img: RgbaImage, mode: PhotoMode, closeRadius = 0): Uint8Array {
+function foregroundMask(img: RgbaImage, mode: PhotoMode, closeRadius = 0, keepShare = 1): Uint8Array {
   const { width: w, height: h, data } = img;
   const n = w * h;
   const mask = new Uint8Array(n);
@@ -162,7 +170,7 @@ function foregroundMask(img: RgbaImage, mode: PhotoMode, closeRadius = 0): Uint8
       mask.set(opened);
     }
     // A ladder sheet is many strips with thin gaps: close them into one blob.
-    if (closeRadius > 0) return largestComponent(closeMask(mask, w, h, closeRadius), w, h);
+    if (closeRadius > 0) return largestComponent(closeMask(mask, w, h, closeRadius), w, h, keepShare);
   } else {
     // Bed plate + sheet are much brighter than the dark printer frame.
     const L = luma(img);
@@ -288,11 +296,11 @@ function intersect(l1: Line, l2: Line): Point {
 }
 
 /** Detect the sheet quad in image pixel coordinates (TL, TR, BR, BL as seen in the image). */
-export function detectQuad(img: RgbaImage, mode: PhotoMode, opts: { closeRadius?: number } = {}): QuadTLTRBRBL {
+export function detectQuad(img: RgbaImage, mode: PhotoMode, opts: { closeRadius?: number; keepShare?: number } = {}): QuadTLTRBRBL {
   const { image: small, scale } = downscale(img, WORK_SIZE);
   const w = small.width;
   const h = small.height;
-  const mask = foregroundMask(small, mode, opts.closeRadius ?? 0);
+  const mask = foregroundMask(small, mode, opts.closeRadius ?? 0, opts.keepShare ?? 1);
   const coarse = diagonalExtremes(mask, w, h);
   const L = boxBlur(luma(small), w, h, 1);
   const c = {

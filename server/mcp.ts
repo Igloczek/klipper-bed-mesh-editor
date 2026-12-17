@@ -1,6 +1,7 @@
 /**
  * MCP server over stdio. Tools:
  *   correct_mesh, get_history                                     (always)
+ *   generate_coarse_test, analyze_coarse_test                      (always; no printer access)
  *   generate_ladder_test, prepare_ladder_gcode, analyze_ladder    (always; no printer access)
  *   printer_status, get_mesh, capture_bed, apply_mesh             (only with MOONRAKER_URL)
  * Nothing here can start a print or send arbitrary G-code.
@@ -16,7 +17,9 @@ import { base64ToBytes, bytesToBase64 } from "@/core/image";
 import { loadSession, sanitizeSessionName } from "./historyStore";
 import { CAPTURE_GCODE, Moonraker } from "./moonraker";
 import { describeCorrection, runCorrection } from "./service";
-import { describeLadder, generateLadder, prepareLadderFile, runLadderAnalysis } from "./ladder";
+import { describeLadder, generateCoarse, generateLadder, prepareLadderFile, runCoarseAnalysis, runLadderAnalysis } from "./ladder";
+import { COARSE_MAX_OFFSET, DEFAULT_COARSE } from "@/core/ladder/coarse";
+import { FAIL_SAFE_HOP, MAX_HOP } from "@/core/ladder/gcode";
 import { formatZoneGrid, LADDER_DEFAULT_MAX_DELTA, LADDER_MAX_DELTA_CAP } from "@/core/ladder/analyze";
 import { DEFAULT_LADDER, LADDER_MAX_OFFSET, LADDER_MIN_CLEARANCE } from "@/core/ladder/layout";
 import { APPLY_MAX_STEP, APPLY_MAX_STEP_CAP } from "./moonraker";
@@ -146,6 +149,8 @@ export function createMcpServer(
         "By default a binding frame object L_frame (printed at offset 0, two layers: an outer band + narrow strips on every seam in layer 1, the band + wider ribs centred on every seam in layer 2) holds the patches together so the sheet peels as one piece; the band is also the photo border. frame=false gives the v1.1 sheet of touching patches.",
         "Patches are named L_z<zx>_<zy>_r<i>c<j>_<p|m><digits> (e.g. L_z1_2_r3c0_p04 = zone column 1, row 2, patch row 3, column 0, +0.04 mm; rows count from the bed FRONT, columns from the LEFT).",
         "The missing back part of patch r(N-1)c1 in the front-left zone is the orientation fiducial. Also writes the layout JSON (every patch's rectangle in bed mm, zone, position and offset).",
+        "Staged calibration (at most 3 prints): if the global Z may be off (head re-mounted, nozzle changed, a print that did not stick), run the coarse Z test first (generate_coarse_test); the ladder measures ±0.06 mm around the current Z.",
+        "The 3MF lists the objects in ascending offset (the frame, at 0, in its place): slice with OrcaSlicer's Others > Special mode > Intra-layer order (print_order) = 'As object list' for this project (revert it afterwards; never save presets), so the lowest patches, most likely to stick, print first; prepare_ladder_gcode (fail_safe, the default) checks the order.",
         "Next: open the 3MF in OrcaSlicer (Orca MCP project_import), slice with the current profiles (layer height and first layer height = layer_height; no saved profile needs to change; 'Label objects' or 'Exclude objects' must be on, they are by default for Klipper),",
         "export G-code, then call prepare_ladder_gcode(gcode_path, layout_path).",
         `Offsets: mm, positive raises the nozzle, |offset| <= ${LADDER_MAX_OFFSET}; choose the step from your Z homing repeatability.`,
@@ -198,7 +203,7 @@ export function createMcpServer(
               ? `Frame ${r.layout.frame.name} (offset 0, ${r.layout.frame.height} mm = 2 layers): band ${p.band} mm, strips ${p.strip} mm (layer 1), ribs ${p.rib} mm (layer 2) on every seam; each patch keeps a ${(r.layout.patch - p.rib).toFixed(2)} mm clear interior. Slice with layer height ${p.layerHeight} mm (first layer too).`
               : "No frame (frame=false): touching patches only; the sheet may break apart along the seams when peeled.",
             `Patch ${r.layout.patch} mm; zone ${(r.layout.patch * p.offsets.length).toFixed(1)} mm (each zone a ${p.offsets.length}×${p.offsets.length} Latin square: every offset once per row and column). Fiducial (empty): ${JSON.stringify(r.layout.fiducial)}`,
-            "Next: slice the 3MF in OrcaSlicer with the current profiles, export G-code, then prepare_ladder_gcode(gcode_path, layout).",
+            "Next: slice the 3MF in OrcaSlicer with the current profiles and Others > Intra-layer order (print_order) = 'As object list' for this project (fail-safe order: lowest offsets first; revert it afterwards), export G-code, then prepare_ladder_gcode(gcode_path, layout).",
             "",
             "Layout JSON:",
             JSON.stringify(r.layout),
@@ -224,19 +229,23 @@ export function createMcpServer(
         "If the print is CANCELLED, the adjustment in effect stays active in Klipper: run SET_GCODE_OFFSET Z=<usual offset> (normally 0) or FIRMWARE_RESTART before the next print.",
         "Object labels: Klipper EXCLUDE_OBJECT_START/END (Orca 'Exclude objects') or Orca's '; printing object …' comments (Orca 'Label objects').",
         `Fails and writes nothing if labels are missing, an object is unknown, the layout does not match, the offsets would not return to 0, or any |offset| > ${LADDER_MAX_OFFSET}.`,
+        `Fail-safe (fail_safe, default true; always on for the coarse test): every travel between objects runs hop (default ${FAIL_SAFE_HOP} mm) above the highest offset instead of at it, so a patch that peeled and curled up is not caught and dragged (Orca's z-hop is often 0 for Klipper profiles); and the patches must be printed in ascending offset (OrcaSlicer: Others > Intra-layer order = 'As object list'; the generated 3MFs list the objects in that order), so a late failure cannot destroy earlier patches: a slice in another order is refused.`,
+        "Also takes the coarse Z test layout (generate_coarse_test); it must be sliced as ONE layer at the layout's layer height (default 0.4 mm: set First layer height for that project).",
         "This tool does NOT upload or start anything; uploading and starting the print is up to the caller.",
       ].join(" "),
       inputSchema: {
         gcode_path: z.string().describe("Path of the G-code exported by the slicer."),
         layout: z
           .union([z.string(), z.record(z.string(), z.unknown())])
-          .describe("The layout from generate_ladder_test: its JSON object/string, the .layout.json path, or the ladder .3mf path."),
+          .describe("The layout from generate_ladder_test or generate_coarse_test: its JSON object/string, the .layout.json path, or the .3mf path."),
         out_path: z.string().optional().describe("Output path (default: <gcode>.ladder.gcode next to the input). Must differ from gcode_path."),
+        fail_safe: z.boolean().optional().describe("Default true: travel hop above the highest offset + ascending print order required. false = v1.3 behaviour (travel at the highest offset, any order). Ignored (always on) for the coarse test."),
+        hop: z.number().min(0).max(MAX_HOP).optional().describe(`Fail-safe travel hop above the highest offset, mm (default ${FAIL_SAFE_HOP}).`),
       },
     },
     async (a) => {
       try {
-        const r = await prepareLadderFile(a.gcode_path, a.layout, a.out_path);
+        const r = await prepareLadderFile(a.gcode_path, a.layout, a.out_path, { failSafe: a.fail_safe ?? true, hop: a.hop });
         const byOffset = new Map<number, number>();
         for (const o of r.objects) byOffset.set(o.offset, (byOffset.get(o.offset) ?? 0) + 1);
         return text(
@@ -249,12 +258,120 @@ export function createMcpServer(
               ? ["The file uses EXCLUDE_OBJECT_* commands: if printer.cfg has no [exclude_object] section, Klipper prints harmless 'Unknown command' messages for them (the print and the offsets are unaffected); add an empty [exclude_object] section to printer.cfg to silence them (and to be able to cancel single patches)."]
               : []),
             ...(!r.resetBeforeEndGcode && r.lift > 0 ? [`The end G-code runs at the lift (+${r.lift} mm); the final reset (Z_ADJUST=-${r.lift}, no MOVE) is the file's last line. If the end G-code or PRINT_END macro sets an absolute SET_GCODE_OFFSET Z=, the offset is ${-r.lift} mm off after the print: run SET_GCODE_OFFSET Z=<usual offset> (normally 0) before the next print.`] : []),
+            r.failSafe
+              ? `Fail-safe: travels between objects at +${r.lift} mm (${r.hop} mm above the highest offset); patches print in ascending offset (${r.printOrder.length} checked: ${r.printOrder[0]} first, ${r.printOrder[r.printOrder.length - 1]} last).`
+              : "Fail-safe off: travel at the highest offset, print order not checked.",
             `Patches per offset: ${[...byOffset].map(([o, n]) => `${o >= 0 ? "+" : ""}${o}: ${n}`).join(", ")}`,
             "",
             "JSON:",
             JSON.stringify(r),
           ].join("\n"),
         );
+      } catch (e) {
+        return fail(e);
+      }
+    },
+  );
+
+  server.registerTool(
+    "generate_coarse_test",
+    {
+      title: "Generate the coarse Z test (3MF + layout)",
+      description: [
+        "Print 1 of the staged calibration (coarse -> ladder -> verify, at most 3 prints): measures the printer's GLOBAL Z error over a wide range in one quick (~5 min), fail-safe print.",
+        `Independent single-layer patches with gaps (no frame), in the bed centre, one per offset (default ${JSON.stringify(DEFAULT_COARSE.offsets)} mm relative to the current Z; asymmetric because a too-low nozzle still sticks, a too-high one destroys prints), printed from the lowest offset to the highest.`,
+        "The four corner patches are the four lowest offsets (most likely to stick: they define the photo outline); the lowest one, front-left, misses its inner corner (orientation fiducial).",
+        `Default layer ${DEFAULT_COARSE.layerHeight} mm so the lowest patch is commanded at least 0.08 mm above the bed (layer + lowest offset ≥ 0.08; |offset| ≤ ${COARSE_MAX_OFFSET}).`,
+        "Next: OrcaSlicer project_import of the 3MF; for THIS project set First layer height (initial_layer_print_height) to the layout's layer height and Others > Intra-layer order (print_order) = 'As object list' (revert both afterwards; never save presets); slice, export G-code;",
+        "prepare_ladder_gcode(gcode_path, layout) (always fail-safe: travel hop, order checked); print; photograph; analyze_coarse_test.",
+      ].join(" "),
+      inputSchema: {
+        bed_x: z.number().positive().describe("Bed size X in mm (e.g. 245)."),
+        bed_y: z.number().positive().describe("Bed size Y in mm."),
+        offsets: z.array(z.number()).min(4).max(16).optional().describe(`Z offsets in mm (positive raises the nozzle), one patch each. Default ${JSON.stringify(DEFAULT_COARSE.offsets)}.`),
+        layer_height: z.number().positive().optional().describe(`Layer (= first layer) height to slice with, mm. Default ${DEFAULT_COARSE.layerHeight}.`),
+        patch_size: z.number().positive().optional().describe(`Patch side, mm. Default ${DEFAULT_COARSE.patchSize}.`),
+        gap: z.number().positive().optional().describe(`Gap between patches, mm. Default ${DEFAULT_COARSE.gap}.`),
+        out_dir: z.string().optional().describe("Directory for the 3MF and layout JSON (default: a new temp directory)."),
+      },
+    },
+    async (a) => {
+      try {
+        const r = await generateCoarse(
+          { bedX: a.bed_x, bedY: a.bed_y, offsets: a.offsets, layerHeight: a.layer_height, patchSize: a.patch_size, gap: a.gap },
+          { outDir: a.out_dir, write: true },
+        );
+        const l = r.layout;
+        return text(
+          [
+            `Coarse Z test: ${l.patches.length} patches (${l.cols}×${l.rows} grid, ${l.params.patchSize} mm, ${l.params.gap} mm gaps), offsets ${JSON.stringify(l.params.offsets)} mm, layer ${l.params.layerHeight} mm; block X ${l.block.x0}–${l.block.x1}, Y ${l.block.y0}–${l.block.y1}.`,
+            `3MF: ${r.threemfPath}`,
+            `Layout: ${r.layoutPath}`,
+            `Print order (= 3MF object order): ${l.patches.map((p) => p.name).join(", ")}.`,
+            `Slice: First layer height ${l.params.layerHeight} mm and Intra-layer order 'As object list' for this project only; then prepare_ladder_gcode(gcode_path, layout).`,
+            "Photo: backlit (peel the patches, lay them on the screen in their printed arrangement, front row at the bottom) or a camera snapshot of the bed (then pass the corners of the block = outer corners of the four corner patches).",
+            "",
+            "Layout JSON:",
+            JSON.stringify(l),
+          ].join("\n"),
+        );
+      } catch (e) {
+        return fail(e);
+      }
+    },
+  );
+
+  server.registerTool(
+    "analyze_coarse_test",
+    {
+      title: "Analyse a coarse Z test photo: global Z correction",
+      description: [
+        "Reads a photo of the coarse Z test and returns the best global offset, what to change and a confidence.",
+        "mode 'backlit': the peeled patches laid on a bright screen in their printed arrangement (front row at the bottom; corners detected automatically, a 180°/mirrored photo is corrected by the fiducial); 'on-bed': a photo/camera snapshot of the bed, corners required.",
+        "Per patch: missing (< 30% of its area left) or partial (< 75%) = too high (it did not stick); gaps showing the background = too high; ridges = too close. The offset where the monotone fit crosses 0 is the global correction (+ raises the nozzle).",
+        "Action: [stepper_z] position_endstop by −correction (raising position_endstop lowers the nozzle), or shift the whole mesh by +correction (returned when mesh_text is given), or SET_GCODE_OFFSET Z_ADJUST for a quick check. |correction| < 0.025: no change, go on with the ladder.",
+        "out_of_range: the right patch lies beyond the tested range; the correction is a lower bound: apply it and run the coarse test again.",
+      ].join(" "),
+      inputSchema: {
+        image_path: z.string().optional().describe("Path to a JPEG/PNG photo."),
+        image_base64: z.string().optional().describe("Base64 JPEG/PNG (data: URL prefix allowed)."),
+        layout: z.union([z.string(), z.record(z.string(), z.unknown())]).describe("The layout from generate_coarse_test: JSON object/string, .layout.json path or the coarse .3mf path."),
+        mode: z.enum(["backlit", "on-bed"]).describe("backlit (patches on a bright screen) or on-bed (camera/photo of the bed; corners required)."),
+        mesh_text: z.string().optional().describe("The active `#*# [bed_mesh <profile>]` block: returned shifted by the correction (for apply_mesh)."),
+        corners: z
+          .object({ frontLeft: point, frontRight: point, backRight: point, backLeft: point })
+          .optional()
+          .describe("Image pixels of the block's outer corners (outer corners of the four corner patches), named by bed position. Required on-bed."),
+        rotation: z.number().optional().describe("Automatic corners: clockwise degrees (0/90/180/270) that put the bed front at the bottom of the photo."),
+        flip: z.boolean().optional().describe("Automatic corners: the photo is mirrored left/right."),
+      },
+    },
+    async (a) => {
+      try {
+        if (!a.image_path && !a.image_base64) throw new Error("Provide image_path or image_base64");
+        const image = a.image_path ? new Uint8Array(await readFile(a.image_path)) : base64ToBytes(a.image_base64!);
+        const res = await runCoarseAnalysis({ image, layout: a.layout, mode: a.mode, meshText: a.mesh_text, corners: a.corners, rotation: a.rotation, flip: a.flip });
+        const r = res.result;
+        const { annotatedPng: _png, ...json } = r;
+        const lines = [
+          `Coarse Z: best offset ${r.bestOffset >= 0 ? "+" : ""}${r.bestOffset.toFixed(3)} mm, status ${r.status}${r.direction ? ` (${r.direction})` : ""}, confidence ${r.confidence}; nozzle ${r.nozzle}.`,
+          `Action: ${r.action.text}`,
+          `position_endstop delta ${r.action.positionEndstopDelta >= 0 ? "+" : ""}${r.action.positionEndstopDelta.toFixed(3)} mm; mesh shift ${r.action.correction >= 0 ? "+" : ""}${r.action.correction.toFixed(3)} mm${r.action.atLeast ? " (at least)" : ""}.`,
+          `Patches: ${r.patches.map((p) => `${p.offset >= 0 ? "+" : ""}${p.offset.toFixed(2)} ${p.state === "present" ? p.score.toFixed(2) : p.state}`).join(" | ")}`,
+          `Corners (${r.cornersSource}): ${JSON.stringify(r.corners)}${r.orientation.note ? `; ${r.orientation.note}` : ""}.`,
+          r.suggestion ? `Notes: ${r.suggestion}` : "",
+          `Annotated image: ${res.annotatedPath}`,
+          r.mesh ? `\nShifted mesh (apply with apply_mesh(mesh_text, max_delta: ${Math.min(APPLY_MAX_STEP_CAP, Math.max(APPLY_MAX_STEP, Math.ceil(Math.abs(r.action.correction) * 100) / 100))}); larger shifts: position_endstop):\n${r.mesh}` : "",
+          "",
+          "Full JSON:",
+          JSON.stringify(json),
+        ].filter((l) => l !== "");
+        return {
+          content: [
+            { type: "text" as const, text: lines.join("\n") },
+            { type: "image" as const, data: bytesToBase64(r.annotatedPng!), mimeType: "image/png" },
+          ],
+        };
       } catch (e) {
         return fail(e);
       }
@@ -274,6 +391,8 @@ export function createMcpServer(
         `The zone planes are blended continuously onto the mesh points, clamped to ±max_delta (default ${LADDER_DEFAULT_MAX_DELTA}, max ${LADDER_MAX_DELTA_CAP}) and rounded to 0.005 mm.`,
         "Returns the corrected mesh, the delta grid, per-zone delta/confidence/status and an annotated PNG (also attached). The mesh must be the one that was loaded when the ladder was printed.",
         "To apply: apply_mesh(mesh_text, max_delta) — ladder corrections can exceed apply_mesh's default 0.10 limit.",
+        "Fail-safe reading: a patch that is missing or detached (peeled off, never stuck) is read as too high when no other patch of its offset in the zone could be read; zones that can be read still give a correction.",
+        "Global shift: when most readable zones lie beyond the ladder on the same side, the printer's global Z is off: globalShift is returned (at least how much, and the position_endstop change), with NO local correction (deltas 0, mesh unchanged); fix the global Z (coarse test) and print the ladder again.",
       ].join(" "),
       inputSchema: {
         image_path: z.string().optional().describe("Path to a JPEG/PNG photo."),
@@ -314,6 +433,7 @@ export function createMcpServer(
               : `WARNING: frame lattice not found (${d.registration.note}).`
             : "",
           d.cornersSource === "auto" && d.orientation.margin < 0.05 ? "WARNING: orientation is ambiguous (fiducial not clearly visible); check the annotated image or pass corners." : "",
+          d.globalShift ? `GLOBAL SHIFT: nozzle too ${d.globalShift.direction === "lower" ? "high" : "close"} everywhere by at least ${Math.abs(d.globalShift.atLeast).toFixed(3)} mm (position_endstop ${d.globalShift.positionEndstopDelta >= 0 ? "+" : ""}${d.globalShift.positionEndstopDelta.toFixed(3)} mm); no local correction returned.` : "",
           d.suggestion ? `Suggestion: ${d.suggestion}` : "",
           d.mmPerUnit ? `Measured mm per uniform-sheet badness unit: ${d.mmPerUnit}${d.session ? " (stored in the session for correct_mesh)" : ""}.` : "",
           `Annotated image: ${d.annotatedImagePath}`,

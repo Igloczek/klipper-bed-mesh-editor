@@ -49,9 +49,29 @@ export interface PatchScore {
   score: number;
   gap: number;
   ridge: number;
+  /** The patch is gone (peeled off or never stuck): read as too high (score MISSING_SCORE). */
+  missing?: boolean;
 }
 
+/** Score of a missing/detached patch: clearly too high (the nozzle was too far from the bed to make it stick). */
+export const MISSING_SCORE = 3;
+
 export type ZoneStatus = "ok" | "out_of_range" | "uncertain";
+
+export interface GlobalShift {
+  /** "lower": the nozzle is too high everywhere; "raise": too close everywhere. */
+  direction: "raise" | "lower";
+  /** Global correction of at least this much, mm (+ raises the nozzle); the ladder cannot see how much further. */
+  atLeast: number;
+  /** The same as a [stepper_z] position_endstop change, mm (raising position_endstop lowers the nozzle). */
+  positionEndstopDelta: number;
+  /** Zones beyond the ladder on this side / readable zones. */
+  zones: number;
+  readable: number;
+}
+
+/** Share of the readable zones that must lie beyond the ladder on one side to call it a global shift. */
+export const GLOBAL_SHIFT_SHARE = 0.6;
 
 export interface ZoneResult {
   zx: number;
@@ -88,7 +108,14 @@ export interface LadderAnalysis {
   annotatedPng?: Uint8Array;
   /** mm per uniform-sheet badness unit, measured from the ladder's own patches (null if too few). */
   mmPerUnit: number | null;
-  summary: { zones: number; ok: number; outOfRange: number; uncertain: number; maxRaise: number; maxLower: number };
+  summary: { zones: number; ok: number; outOfRange: number; uncertain: number; maxRaise: number; maxLower: number; missingPatches: number };
+  /**
+   * Most readable zones lie beyond the ladder on the same side: the printer's
+   * global Z is off, not the mesh. Then no local correction is returned
+   * (deltas 0, mesh unchanged): apply the global shift first (or run the
+   * coarse test), then print the ladder again.
+   */
+  globalShift: GlobalShift | null;
   suggestion: string | null;
   options: LadderOptions;
 }
@@ -494,7 +521,15 @@ export function patchScores(rect: RgbaImage, layout: LadderLayout, shift: ShiftF
     return { x0: r.x0 + d.dx, x1: r.x1 + d.dx, y0: r.y0 + d.dy, y1: r.y1 + d.dy };
   };
   const windows = layout.patches.map((s) => (layout.frame ? frameWindow(layout, moved(s.clear), S) : rectPx(layout, s.clear, S, 0.15, 0.15)));
-  for (const wdw of windows) for (let y = wdw.y0; y < wdw.y1; y++) mask.fill(1, y * S + wdw.x0, y * S + wdw.x1);
+  // Missing patches (peeled off, never stuck, dragged away): the window shows the
+  // bare screen. Compare each window with the plastic level (a low percentile
+  // of the window medians: most patches are present) and the screen level (the
+  // brightest pixels); a window mostly brighter than halfway is empty.
+  const missing = missingWindows(L, S, windows);
+  windows.forEach((wdw, idx) => {
+    if (missing[idx]) return; // an empty window must not set the background or the median of the others
+    for (let y = wdw.y0; y < wdw.y1; y++) mask.fill(1, y * S + wdw.x0, y * S + wdw.x1);
+  });
   const pxPerMm = (S - 1) / (layout.sheet.x1 - layout.sheet.x0);
   const masked = (src: Float32Array, r: number) => {
     const LM = new Float32Array(N);
@@ -548,11 +583,46 @@ export function patchScores(rect: RgbaImage, layout: LadderLayout, shift: ShiftF
   const smooth = raw.filter((f) => f.speck >= 0.3 && f.speck <= 5).map((f) => f.mid).sort((x, y) => x - y);
   const base = smooth.length >= 3 ? Math.min(0.9, smooth[Math.floor(smooth.length / 2)] + 0.1) : 0.9;
   return layout.patches.map((s, idx) => {
+    if (missing[idx]) return { name: s.name, offset: s.offset, i: s.i, j: s.j, score: MISSING_SCORE, gap: MISSING_SCORE, ridge: 0, missing: true };
     const f = raw[idx];
     // A few stray bright pixels (dust, glare) are not a gap.
     const gap = Math.max(0, f.speck - 0.3) / 3;
     const ridge = Math.max(0, f.mid - base - RIDGE_TEXTURE_MARGIN) / 0.8;
     return { name: s.name, offset: s.offset, i: s.i, j: s.j, score: round3(gap - ridge), gap: round3(gap), ridge: round3(ridge) };
+  });
+}
+
+/** A window is empty when more than this share of its pixels is closer to the screen than to the plastic. */
+const MISSING_SHARE = 0.6;
+
+/** Windows that show (mostly) bare screen: the patch is missing. */
+export function missingWindows(L: Float32Array, S: number, windows: { x0: number; x1: number; y0: number; y1: number }[]): boolean[] {
+  const medians: number[] = [];
+  const all: number[] = [];
+  for (const w of windows) {
+    const v: number[] = [];
+    for (let y = w.y0; y < w.y1; y += 2) for (let x = w.x0; x < w.x1; x += 2) v.push(L[y * S + x]);
+    v.sort((a, b) => a - b);
+    medians.push(v.length ? v[v.length >> 1] : 0);
+    for (let i = 0; i < v.length; i += 3) all.push(v[i]);
+  }
+  if (!all.length) return windows.map(() => false);
+  all.sort((a, b) => a - b);
+  const sortedMed = [...medians].sort((a, b) => a - b);
+  const plastic = sortedMed[Math.floor(sortedMed.length * 0.25)];
+  const screen = all[Math.min(all.length - 1, Math.floor(all.length * 0.995))];
+  // No clearly brighter screen in view: nothing is missing.
+  if (!(screen > plastic * 1.15 + 8)) return windows.map(() => false);
+  const half = (plastic + screen) / 2;
+  return windows.map((w) => {
+    let n = 0;
+    let bright = 0;
+    for (let y = w.y0; y < w.y1; y += 2)
+      for (let x = w.x0; x < w.x1; x += 2) {
+        n++;
+        if (L[y * S + x] > half) bright++;
+      }
+    return n > 0 && bright / n > MISSING_SHARE;
   });
 }
 
@@ -1050,7 +1120,12 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
   const gMax = maxZoneGradient(layout);
   const zones: ZoneResult[] = layout.zones.map((zone) => {
     const idx = layout.patches.map((p, i) => (p.zx === zone.zx && p.zy === zone.zy ? i : -1)).filter((i) => i >= 0);
-    const samples = idx.map((i) => {
+    // A missing patch says only "did not stick" (too high, or lost for another reason): it counts as too
+    // high only when no other patch of the same offset in this zone could be read, since a sibling read
+    // directly is better evidence (a randomly lost low patch must not drag the zone down).
+    const readAt = new Set(idx.filter((i) => !scores[i].missing).map((i) => layout.patches[i].offset));
+    const used = idx.filter((i) => !scores[i].missing || !readAt.has(layout.patches[i].offset));
+    const samples = used.map((i) => {
       const p = layout.patches[i];
       return {
         offset: p.offset,
@@ -1083,8 +1158,10 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
       patches: idx.map((i) => scores[i]),
     };
   });
+  const globalShift = detectGlobalShift(zones);
   const raw = zonesToMesh(layout, zones, mesh);
-  const deltas = raw.map((row) => row.map((v) => roundTo(Math.max(-maxDelta, Math.min(maxDelta, v)), step)));
+  // A global shift is not a mesh error: no local correction (it would be distorted by the clamp at the ladder's end).
+  const deltas = raw.map((row) => row.map((v) => (globalShift ? 0 : roundTo(Math.max(-maxDelta, Math.min(maxDelta, v)), step))));
   const corrected: BedMesh = {
     ...mesh,
     points: mesh.points.map((row, r) => row.map((v, c) => Number((v + deltas[r][c]).toFixed(6)))),
@@ -1133,15 +1210,29 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
       (suggestion ? suggestion + " " : "") +
       `Lattice registration: ${reg.info.note}. If the zone results look implausible, pass the sheet's corners manually (corners) or rephotograph flatter and sharper.`;
   }
+  const missingPatches = zones.reduce((a, z) => a + z.patches.filter((p) => p.missing).length, 0);
+  if (missingPatches) {
+    suggestion =
+      (suggestion ? suggestion + " " : "") +
+      `${missingPatches} of ${layout.patches.length} patches are missing or detached; they are read as too high (the nozzle was too far from the bed for them to stick).`;
+  }
+  if (globalShift) {
+    const x = globalShift.atLeast;
+    suggestion =
+      `GLOBAL SHIFT: ${globalShift.zones} of ${globalShift.readable} readable zones are beyond the ladder on the same side: the nozzle is too ${globalShift.direction === "lower" ? "HIGH" : "CLOSE"} everywhere, by at least ${Math.abs(x).toFixed(3)} mm. ` +
+      `No local mesh correction is returned (deltas 0, mesh unchanged). Fix the global Z first: run the coarse Z test (generate_coarse_test) to measure it, or apply at least ${x > 0 ? "+" : ""}${x.toFixed(3)} mm ` +
+      `([stepper_z] position_endstop ${globalShift.positionEndstopDelta > 0 ? "+" : ""}${globalShift.positionEndstopDelta.toFixed(3)} mm, or shift every mesh point by ${x > 0 ? "+" : ""}${x.toFixed(3)} mm), then print the ladder again.` +
+      (suggestion ? ` (Details: ${suggestion})` : "");
+  }
   const unread = zones.filter((z) => z.status === "uncertain").length;
-  if (unread) {
+  if (unread && !globalShift) {
     suggestion =
       (suggestion ? suggestion + " " : "") +
       `${unread} zone(s) could not be read (too little contrast) and get no correction; check the annotated image, or rephotograph backlit.`;
   }
   const flat = deltas.flat();
   const result: LadderAnalysis = {
-    mesh: serializeMesh(corrected),
+    mesh: serializeMesh(globalShift ? mesh : corrected),
     meshName: mesh.name,
     deltas,
     zones,
@@ -1157,7 +1248,9 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
       uncertain: zones.filter((z) => z.status === "uncertain").length,
       maxRaise: Math.max(0, ...flat),
       maxLower: Math.min(0, ...flat),
+      missingPatches,
     },
+    globalShift,
     suggestion,
     options: { maxDelta, step },
   };
@@ -1165,6 +1258,25 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
     result.annotatedPng = encodePng(annotateLadder(rectify(image, corners, LADDER_ANNOTATED_SIZE), layout, zones));
   }
   return result;
+}
+
+/**
+ * Most readable zones beyond the ladder on one side = a global Z error (a
+ * re-tightened print head, a changed nozzle), not a mesh error. At least
+ * half the zones must be readable.
+ */
+export function detectGlobalShift(zones: ZoneResult[]): GlobalShift | null {
+  const readable = zones.filter((z) => z.status !== "uncertain");
+  if (readable.length < Math.max(2, Math.ceil(zones.length / 2))) return null;
+  for (const dir of ["lower", "raise"] as const) {
+    const beyond = readable.filter((z) => z.status === "out_of_range" && z.direction === dir);
+    if (beyond.length >= GLOBAL_SHIFT_SHARE * readable.length) {
+      // The ladder's end on that side: the true value lies beyond it.
+      const atLeast = round3(dir === "lower" ? Math.max(...beyond.map((z) => z.delta)) : Math.min(...beyond.map((z) => z.delta)));
+      return { direction: dir, atLeast, positionEndstopDelta: round3(-atLeast) || 0, zones: beyond.length, readable: readable.length };
+    }
+  }
+  return null;
 }
 
 /**

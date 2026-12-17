@@ -3,7 +3,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultZones, generateLayout, latinSquare, offsetCode, parsePatchName, patchName, validateLayout } from "@/core/ladder/layout";
-import { LADDER_FRAME_SETTINGS, LADDER_PATCH_SETTINGS, frameMeshData, frameSettings, ladder3mf, unzipStore } from "@/core/ladder/threemf";
+import { LADDER_FRAME_SETTINGS, LADDER_PATCH_SETTINGS, frameMeshData, frameSettings, ladder3mf, ladderObjectOrder, unzipStore } from "@/core/ladder/threemf";
 import type { Rect } from "@/core/ladder/layout";
 
 /** Exact area of a union of axis-aligned rects (coordinate compression). */
@@ -291,11 +291,16 @@ describe("ladder 3MF", () => {
     for (const [, id, name] of objs) expect(model).toContain(`<object id="${id}" name="${name}" type="model">`);
     const xml = new TextDecoder().decode(files.get("3D/3dmodel.model"));
     const names = [...xml.matchAll(/<object id="\d+" name="([^"]+)"/g)].map((m) => m[1]);
-    expect(names).toEqual([...l.patches.map((s) => s.name), "L_frame"]);
+    // Fail-safe print order (with Orca's "As object list"): ascending offset, the frame (offset 0) in its place.
+    const order = ladderObjectOrder(l).map((p) => (p === "frame" ? "L_frame" : p.name));
+    expect(names).toEqual(order);
+    expect(new Set(names).size).toBe(l.patches.length + 1);
+    const offs = names.map((n) => (n === "L_frame" ? 0 : l.patches.find((p) => p.name === n)!.offset));
+    expect(offs).toEqual([...offs].sort((a, b) => a - b));
     expect((xml.match(/<triangle /g) ?? []).length).toBe(12 * l.patches.length + frameMeshData(l.frame!, l.params.layerHeight).tris.length);
     const noFrame = new TextDecoder().decode(unzipStore(ladder3mf(generateLayout({ bedX: 245, bedY: 245, frame: false }))).get("3D/3dmodel.model"));
     expect([...noFrame.matchAll(/name="(L_frame)"/g)].length).toBe(0);
-    const s0 = l.patches[0];
+    const s0 = ladderObjectOrder(l)[0] as (typeof l.patches)[number];
     const t = xml.match(/<item objectid="1" transform="([^"]+)"/)![1].split(" ").map(Number);
     expect(t[9]).toBeCloseTo((s0.rect.x0 + s0.rect.x1) / 2, 3);
     expect(t[10]).toBeCloseTo((s0.rect.y0 + s0.rect.y1) / 2, 3);
