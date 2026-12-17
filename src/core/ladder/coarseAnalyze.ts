@@ -71,6 +71,11 @@ export const COARSE_MAX_SMOOTH_LEVEL = 0.2;
 export const COARSE_MAX_WINDOW_BACKGROUND = 0.05;
 /** A window whose texture runs ACROSS the lines' direction this much (anisotropy below it) holds an edge, not lines. */
 export const COARSE_MIN_WINDOW_ANISOTROPY = 0.5;
+/** Luma at or above this is blown out (glare on the bed). */
+export const COARSE_SATURATED = 245;
+export const COARSE_MAX_SATURATED_SHARE = 0.03;
+/** On the bed, a window this far past the plastic level (brighter, away from the bed) is glare. (Backlit, darker = thicker plastic.) */
+export const COARSE_MIN_WINDOW_LEVEL = -0.4;
 /** This many present patches with unreadable windows: the corners are off, no reading. */
 export const COARSE_MAX_UNREADABLE = 2;
 
@@ -345,7 +350,7 @@ export function analyzeCoarse(input: CoarseAnalyzeInput, encodePng?: (img: RgbaI
   // smoothest, too high shows separated lines, too close squish ridges/grooves (texture rises on both
   // sides). A brightness "ridge" reading is not used: on PEI it is bed sparkle (a real camera snapshot
   // read every patch as a ridge, "too close", the wrong sign), and it was never calibrated on real photos.
-  lineTexture(L, S, layout, lv, patches);
+  lineTexture(L, S, layout, lv, patches, mode);
   const present = patches.filter((p) => p.state === "present" && p.anisotropy !== undefined && !p.unreadable);
   const anisotropy = present.length ? median(present.map((p) => p.anisotropy!)) : 0;
   const readable = pxPerMm >= COARSE_MIN_PX_PER_MM && anisotropy >= COARSE_MIN_LINE_ANISOTROPY && present.length >= 3;
@@ -465,7 +470,7 @@ export function analyzeCoarse(input: CoarseAnalyzeInput, encodePng?: (img: RgbaI
  * extrusion lines (each averaged along 3 mm of line, so misaligned corners do not cancel the lines), and of
  * profiles ALONG them as the isotropic reference. In % of the plastic/background contrast.
  */
-function lineTexture(L: Float32Array, S: number, layout: CoarseLayout, lv: { bg: number; plastic: number }, patches: CoarsePatchScore[]) {
+function lineTexture(L: Float32Array, S: number, layout: CoarseLayout, lv: { bg: number; plastic: number }, patches: CoarsePatchScore[], mode: PhotoMode) {
   const area = coarseArea(layout);
   const ppm = (S - 1) / Math.max(area.x1 - area.x0, area.y1 - area.y0);
   const contrast = Math.max(1, Math.abs(lv.bg - lv.plastic));
@@ -503,14 +508,17 @@ function lineTexture(L: Float32Array, S: number, layout: CoarseLayout, lv: { bg:
     const w = px(layout, body, S);
     const lvVals: number[] = [];
     let bgN = 0;
+    let satN = 0;
     for (let y = w.y0; y < w.y1; y += 2)
       for (let x = w.x0; x < w.x1; x += 2) {
         const b = Bl[y * S + x];
         lvVals.push(b);
         if (b > 0.6) bgN++;
+        if (L[y * S + x] >= COARSE_SATURATED) satN++;
       }
     p.level = round2(median(lvVals));
     p.bgShare = round3(bgN / Math.max(1, lvVals.length));
+    const satShare = satN / Math.max(1, lvVals.length);
     const nx = w.x1 - w.x0;
     const ny = w.y1 - w.y0;
     let eAcross = 0;
@@ -542,7 +550,11 @@ function lineTexture(L: Float32Array, S: number, layout: CoarseLayout, lv: { bg:
     const along = Math.sqrt(eAlong / kL);
     p.texture = (100 * across) / contrast;
     p.anisotropy = round2(across / Math.max(1e-6, along));
-    if (p.bgShare! > COARSE_MAX_WINDOW_BACKGROUND) p.unreadable = `${Math.round(p.bgShare! * 100)}% of its window looks like background (an edge inside: corners off, or the patch is torn)`;
+    // Glare (a lamp, a flash): washed-out plastic reads smooth. On the bed the plastic is lit from the
+    // front, so blown-out pixels are glare (backlit they are the screen between separated lines).
+    if (mode === "on-bed" && satShare > COARSE_MAX_SATURATED_SHARE) p.unreadable = `${Math.round(satShare * 100)}% of its window is blown out (glare): retake the photo with diffuse light, no flash`;
+    else if (mode === "on-bed" && p.level < COARSE_MIN_WINDOW_LEVEL) p.unreadable = `its window is far brighter than the plastic (level ${p.level}): glare`;
+    else if (p.bgShare! > COARSE_MAX_WINDOW_BACKGROUND) p.unreadable = `${Math.round(p.bgShare! * 100)}% of its window looks like background (an edge inside: corners off, or the patch is torn)`;
     else if (p.anisotropy < COARSE_MIN_WINDOW_ANISOTROPY) p.unreadable = `its texture runs across the extrusion lines (anisotropy ${p.anisotropy}): an edge inside its window, corners off`;
   });
 }

@@ -234,21 +234,25 @@ export function generateCoarseLayout(input: Partial<CoarseParams> & Pick<CoarseP
       }
   }
   if (params.links) {
-    // Every patch must hang in the one sheet.
-    const seen = new Set([patches[0].name]);
+    // Every patch must hang in the one sheet: list the pieces it would fall into.
+    const piece = new Map(patches.map((p, i) => [p.name, i]));
     for (let grew = true; grew; ) {
       grew = false;
-      for (const l of links)
-        if (seen.has(l.owner) !== seen.has(l.onto)) {
-          seen.add(l.owner);
-          seen.add(l.onto);
+      for (const l of links) {
+        const a = piece.get(l.owner)!;
+        const b = piece.get(l.onto)!;
+        if (a !== b) {
+          const lo = Math.min(a, b);
+          for (const [k, v] of piece) if (v === a || v === b) piece.set(k, lo);
           grew = true;
         }
+      }
     }
-    const loose = patches.filter((p) => !seen.has(p.name));
-    if (loose.length)
+    const groups = new Map<number, string[]>();
+    for (const p of patches) groups.set(piece.get(p.name)!, [...(groups.get(piece.get(p.name)!) ?? []), p.name]);
+    if (groups.size > 1)
       throw new Error(
-        `Patches ${loose.map((p) => p.name).join(", ")} cannot be linked into one sheet: neighbouring offsets must differ by ${LINK_MIN_STEP}…${r3(params.layerHeight - LINK_MIN_CONTACT)} mm (layer ${params.layerHeight} − ${LINK_MIN_CONTACT}). Spread the offsets, use a thicker layer, or links: false (loose patches: photograph them on the bed only)`,
+        `The patches cannot be linked into one sheet: it would fall into ${groups.size} pieces (${[...groups.values()].map((g) => `[${g.join(", ")}]`).join(" ")}); neighbouring offsets must differ by ${LINK_MIN_STEP}…${r3(params.layerHeight - LINK_MIN_CONTACT)} mm (layer ${params.layerHeight} − ${LINK_MIN_CONTACT}). Spread the offsets differently, use a thicker layer, or links: false (loose patches: photograph them on the bed only)`,
       );
   }
   return {

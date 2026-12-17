@@ -86,7 +86,7 @@ Why: on 2026-12-17 a v1.3 ladder was printed right after the print head had been
 - **Slicing (OrcaSlicer, project-only settings, revert afterwards, never save presets):** First layer height 0.3, *Others → Special mode → Intra-layer order* = **As object list**. The 3MF lists the patches in print order and turns brims off. On the Vyper profile the slice takes **2 min 22 s** and 1.2 g (1.4.0's 11 patches at 0.4 mm: 2 min 47 s). The travel hop adds a few seconds.
 - **`prepare_ladder_gcode`** is always fail-safe for the coarse test. It refuses a slice in another order or at another first-layer height.
 - **Photo**, one of:
-  - **on the bed:** a sharp photo straight from above, close enough that the extrusion lines show: at least 7 px per mm on the patches. A phone filling the frame with the block is fine (the first real one had 12 px/mm); a printer camera snapshot (~2.4 px/mm on the block) is too coarse and is refused. Pass the corners of the block (the outer corners of the four corner patches); a few px off is fine.
+  - **on the bed:** a sharp photo straight from above, close enough that the extrusion lines show: at least 7 px per mm on the patches. A phone filling the frame with the block is fine (the first real one had 12 px/mm); a printer camera snapshot (~2.4 px/mm on the block) is too coarse and is refused. Use diffuse light, no flash: glare washes out the lines, and glared patches are not read. Pass the corners of the block (the outer corners of the four corner patches); a few px off is fine, corners several mm off are refused.
   - **backlit:** peel the sheet in one piece and hold it flat against a bright screen (Backlight mode), front edge down. Corners are found automatically, and a photo rotated 180° or mirrored is corrected by the fiducial.
 - **`analyze_coarse_test`** reads the offset from the **smoothest patch**:
   - too high shows separated extrusion lines (and wavy, pulled-in edges); too close shows squish ridges or grooves; the right one is smooth and uniform;
@@ -100,7 +100,13 @@ Why: on 2026-12-17 a v1.3 ladder was printed right after the print head had been
   - or `SET_GCODE_OFFSET Z_ADJUST` for a quick check.
 
   Under ±0.025 mm: no change, go on with the ladder. If the smoothest patch is at the end of the range, the result is `out_of_range` with a bound: apply it and repeat the coarse test.
-- **It refuses rather than guess** (*uncertain*, no action): when the lines are not resolved (under 7 px/mm), when the texture is not line-shaped (anisotropy under 1.6), when fewer than three patches can be read, or when automatic corners can't be trusted (a corner patch or the fiducial missing, the outline not the block's shape, a photo rotated 90° without `rotation`). The `resolution` field says which. 1.4.0 read brightness "ridges" as "too close"; on the first real camera snapshot that was PEI sparkle, and it answered *too close by 0.17* when the nozzle was too *high* by ~0.12. That reading is gone; the real photos are now regression tests.
+- **It refuses rather than guess** (*uncertain*, no action): when the lines are not resolved (under 7 px/mm), when the texture is not line-shaped (anisotropy under 1.6), when fewer than three patches can be read, when automatic corners can't be trusted (a corner patch or the fiducial missing, the outline not the block's shape, a photo rotated 90° without `rotation`), and when the photo or corners look wrong:
+  - two or more patch windows show an edge (corners off) or glare;
+  - a patch is missing between printed patches of lower and higher offset;
+  - the answer hangs on one patch: leaving any one out reverses it, or moves it by more than 1.5 steps;
+  - a "too high" answer rests on a smoothest patch that isn't solid plastic (a thin film from a nozzle far too close also looks smooth).
+
+  The `resolution` field and the notes say which. Blur over two neighbouring patches can still read as "no change" (an under-correction, never the wrong direction); the fine ladder catches it. 1.4.0 read brightness "ridges" as "too close"; on the first real camera snapshot that was PEI sparkle, and it answered *too close by 0.17* when the nozzle was too *high* by ~0.12. That reading is gone; the real photos are now regression tests.
 - **If the nozzle may already be too low:** the −0.20 patch is commanded 0.10 mm above the bed, so a nozzle that is already more than 0.10 mm too low scrapes the bed on that first patch. Shift the range up in that case, e.g. `offsets: [-0.1, -0.05, …, 0.3]`.
 
 ### Fail-safe ladder (1.4)

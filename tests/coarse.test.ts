@@ -201,6 +201,42 @@ describe("coarse analysis: real photos of the first coarse print (v1.4.0, 2026-1
       }
     }
   });
+  it("phone photo with glare (a flash hotspot, or two neighbouring patches washed out): never too close, never 'no change'", () => {
+    const edit = (f: (x: number, y: number, v: number) => number, region: number[]) => {
+      const out: RgbaImage = { width: phone.width, height: phone.height, data: new Uint8Array(phone.data) };
+      const [x0, y0, x1, y1] = region.map(Math.round);
+      for (let y = Math.max(0, y0); y < Math.min(phone.height, y1); y++)
+        for (let x = Math.max(0, x0); x < Math.min(phone.width, x1); x++)
+          for (let c = 0; c < 3; c++) out.data[(y * phone.width + x) * 4 + c] = Math.min(255, f(x, y, phone.data[(y * phone.width + x) * 4 + c]));
+      return out;
+    };
+    const boxOf = (name: string) => {
+      const p = layoutV1.patches.find((q) => q.name === name)!;
+      const a = applyHomography(blockH, { x: p.rect.x0, y: p.rect.y0 });
+      const b = applyHomography(blockH, { x: p.rect.x1, y: p.rect.y1 });
+      return [Math.min(a.x, b.x), Math.min(a.y, b.y), Math.max(a.x, b.x), Math.max(a.y, b.y)];
+    };
+    const cases: RgbaImage[] = [];
+    // Council round 2: a flash at (350, 550) read too close +0.135 at confidence 1.
+    for (const [cx, cy] of [[350, 550], [550, 350], [950, 550], [550, 750]])
+      cases.push(edit((x, y, v) => v + 120 * Math.exp(-((x - cx) ** 2 + (y - cy) ** 2) / (2 * 200 ** 2)), [cx - 600, cy - 600, cx + 600, cy + 600]));
+    for (const pair of [["C07_p05", "C08_p10"], ["C08_p10", "C09_p15"], ["C06_p00", "C07_p05"]]) {
+      let img = phone;
+      for (const n of pair) {
+        const base = img;
+        const [x0, y0, x1, y1] = boxOf(n).map(Math.round);
+        const out: RgbaImage = { width: base.width, height: base.height, data: new Uint8Array(base.data) };
+        for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) for (let c = 0; c < 3; c++) out.data[(y * base.width + x) * 4 + c] = Math.min(255, base.data[(y * base.width + x) * 4 + c] * 0.3 + 200);
+        img = out;
+      }
+      cases.push(img);
+    }
+    for (const image of cases) {
+      const r = analyzeCoarse({ image, layout: layoutV1, mode: "on-bed", corners: phoneCorners, annotate: false });
+      expect(r.nozzle === "too_close" || r.nozzle === "ok").toBe(false);
+      if (r.nozzle === "too_high") expect(Math.abs(r.bestOffset + 0.12)).toBeLessThanOrEqual(0.05);
+    }
+  });
   it("phone photo: corners off by up to ±40-70 px (3-6 mm, an agent's guess) are refused or read right, never the wrong sign", () => {
     let read = 0;
     for (const j of [40, 55, 70])
