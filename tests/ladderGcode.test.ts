@@ -1333,7 +1333,10 @@ describe("v1.5.3 council round 1 (Opus)", () => {
       const purge = lines.findIndex((l) => l.includes("; purge"));
       expect(soak).toBeGreaterThan(lines.findIndex((l) => l.startsWith("START_PRINT")));
       expect(soak).toBeLessThan(purge);
-      expect(lines.slice(soak, purge).filter((l) => !l.includes(LADDER_TAG)).length).toBe(0);
+      // Before the travel, Z move and unretract that lead into the purge: only those lie in between.
+      expect(soak).toBeLessThan(lines.indexOf("G1 Z.2 F720"));
+      expect(soak).toBeGreaterThan(lines.indexOf(";LAYER_CHANGE"));
+      for (const l of lines.slice(soak, purge).filter((q) => !q.includes(LADDER_TAG))) expect(l).toMatch(/^(;|G1 [XYZF][^E]*$)/);
       assertSafe(r.gcode, layout, Math.round(r.lift * 1000));
     }
     // Without anything extruded before the first object, it stays before the first object.
@@ -1483,5 +1486,85 @@ describe("v1.5.3 council round 2", () => {
       n++;
     });
     expect(n).toBeGreaterThan(0);
+  });
+});
+
+describe("v1.5.3 council round 3", () => {
+  const ascending = [...layout.patches].sort((a, b) => a.offset - b.offset).map((p) => p.name);
+  const src = fakeGcode(layout, "exclude", { names: ascending });
+  const real = validateLayout(JSON.parse(fixtureText("ladder-small-v153-layout.json")));
+  const realSrc = fixtureText("ladder-small-v153-orca-exclude.gcode");
+  const offsetLiftOf = (l: LadderLayout) => Math.max(0, ...l.patches.map((p) => Math.round(p.offset * 1000)));
+  const prepared = prepareLadderGcode(realSrc, real, { failSafe: true });
+  const lift = Math.round(prepared.lift * 1000);
+  const check = (g: string) => checkSimulation(g, real, "exclude_object", lift, offsetLiftOf(real));
+
+  it("checker: a climb flattened by its own offset change, or moved off the slicer's next move, is refused", () => {
+    const lines = prepared.gcode.split("\n");
+    const ks = lines.map((l, i) => (/ladder climb$/.test(l) ? i : -1)).filter((i) => i >= 0);
+    expect(ks.length).toBeGreaterThan(3);
+    for (const k of ks.slice(0, 4)) {
+      const z = Number(/Z([-\d.]+)/.exec(lines[k])![1]);
+      const flat = [...lines];
+      flat[k] = flat[k].replace(/Z[-\d.]+/, `Z${(z - prepared.lift).toFixed(3)}`);
+      expect(() => check(flat.join("\n"))).toThrow(/climb ends at/);
+      const away = [...lines];
+      away[k] = away[k].replace(/X[-\d.]+ Y[-\d.]+/, "X1 Y1");
+      expect(() => check(away.join("\n"))).toThrow(/climb/);
+    }
+  });
+
+  it("checker: offset changes finer than 1 µm are refused (Klipper sums them exactly)", () => {
+    const fine = prepared.gcode.replace(/Z_ADJUST=([-\d.]+)/, (_m, v) => `Z_ADJUST=${(Number(v) - 0.0004).toFixed(4)}`);
+    expect(() => check(fine)).toThrow(/Malformed/);
+    expect(() => verifyLadderOffsets(fine)).toThrow(/Malformed/);
+  });
+
+  it("a purge line that slopes down counts at its higher end", () => {
+    const py0 = Math.min(...layout.patches.map((p) => p.rect.y0)) + 1;
+    const base = src.split("\n");
+    const lc = base.indexOf(";LAYER_CHANGE");
+    const purgeAt = base.findIndex((l) => l.includes("; purge"));
+    const head = base.slice(0, lc).concat(["G1 Z.5 F720", `G1 X-5 Y${py0} F3000`, `G1 X85 Y${py0} Z.14 E15 F400 ; purge`]);
+    const g = head.concat(base.slice(lc, purgeAt), base.slice(purgeAt + 1)).join("\n");
+    const r = prepareLadderGcode(g, layout, { failSafe: true });
+    let y = NaN;
+    let z = 0;
+    let checked = 0;
+    for (const { line, offsetUm } of simulate(r.gcode)) {
+      const m = /^G[01]\b([^;]*)/.exec(line);
+      if (!m) continue;
+      const v = (k: string) => {
+        const t = new RegExp(`${k}(-?[\\d.]+)`).exec(m[1]);
+        return t ? Number(t[1]) : null;
+      };
+      const [py, pz] = [y, z];
+      y = v("Y") ?? y;
+      z = v("Z") ?? z;
+      if (!line.includes(LADDER_TAG) || v("Z") === null) continue;
+      if (Math.min(py, y) <= py0 + 2 && Math.max(py, y) >= py0 - 2) {
+        expect(Math.round(Math.min(pz, z) * 1000) + offsetUm).toBeGreaterThanOrEqual(500);
+        checked++;
+      }
+    }
+    expect(checked).toBeGreaterThan(0);
+  });
+
+  it("heat soak: M104/M109 without S turn the heater off, as in Klipper", () => {
+    const soak = (g: string) => prepareLadderGcode(g, layout, { failSafe: true, heatSoakMinutes: 1 }).heatSoakTemps;
+    expect(() => soak(src.replace("START_PRINT BED=60 EXTRUDER=210", "M109 S190\nM104"))).toThrow(/no nozzle temperature/);
+    expect(() => soak(src.replace("START_PRINT BED=60 EXTRUDER=210", "M109 S190\nM109 T0"))).toThrow(/no nozzle temperature/);
+    expect(soak(src.replace("START_PRINT BED=60 EXTRUDER=210", "M109 S190\nM104 T1"))).toEqual({ standby: 150, print: 190 });
+  });
+
+  it("heat soak with a skirt as the first extrusion: before the travel, Z move and unretract into it", () => {
+    for (const fmt of ["exclude", "comment"] as const) {
+      const g = fakeGcode(layout, fmt, { names: ascending }).replace("\nG1 X65 E15 F400 ; purge", "\nG1 X0 Y-1\nG1 E.8 F1800");
+      const lines = prepareLadderGcode(g, layout, { failSafe: true, heatSoakMinutes: 1 }).gcode.split("\n");
+      const soak = lines.findIndex((l) => l.startsWith("M104 S150") && l.includes(LADDER_TAG));
+      expect(soak).toBeGreaterThan(lines.indexOf(";LAYER_CHANGE"));
+      expect(soak).toBeLessThan(lines.indexOf("G1 Z.2 F720"));
+      expect(soak).toBeLessThan(lines.indexOf("G1 E.8 F1800"));
+    }
   });
 });

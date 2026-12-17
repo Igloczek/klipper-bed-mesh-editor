@@ -512,7 +512,8 @@ export function prepareLadderGcode(gcode: string, layout: OffsetLayout, opts: Pr
       if (segOf[i] >= 0) patchTop = Math.max(patchTop, um(cls.z) + um(byName.get(normalizeLabel(segments[segOf[i]].name))!.offset));
       else otherTop = Math.max(otherTop, um(cls.z));
       if (segOf[i] >= 0 || i > firstLayerChange) slopeTop = Math.max(slopeTop, segOf[i] >= 0 ? patchTop : um(cls.z));
-      else purge.add(i > 0 ? posX[i - 1] : null, i > 0 ? posY[i - 1] : null, posX[i], posY[i], um(cls.z), lines[i]);
+      // The higher end of the line: a purge that slopes down is that high at its start.
+      else purge.add(i > 0 ? posX[i - 1] : null, i > 0 ? posY[i - 1] : null, posX[i], posY[i], um(Math.max(cls.z, zStart ?? cls.z)), lines[i]);
     }
     if (cls.zSet) zAt[i] = cls.z ?? -Infinity;
     if (kinds[i] === "extrude" && cls.z !== null) maxZ = Math.max(maxZ, cls.z);
@@ -663,7 +664,8 @@ export function prepareLadderGcode(gcode: string, layout: OffsetLayout, opts: Pr
     }
     push(at, `SET_GCODE_OFFSET Z_ADJUST=${fmtUm(delta)}${move ? " MOVE=1" : ""} ${LADDER_TAG} ${note}${move ? "" : " (applied by the next Z move)"}`);
     inserted++;
-    if (move && delta !== 0 && patchSeen) standstill++;
+    // Applied by the slicer's own Z-only move (MOVE=1 or not): the nozzle moves in Z where it stands.
+    if (delta !== 0 && patchSeen) standstill++;
     cur = target;
   };
   const fmtXY = (v: number) => String(Number(v.toFixed(4)));
@@ -722,7 +724,7 @@ export function prepareLadderGcode(gcode: string, layout: OffsetLayout, opts: Pr
       const x = x0 + ((x1 - x0) * use) / len;
       const y = y0 + ((y1 - y0) * use) / len;
       push(i, `SET_GCODE_OFFSET Z_ADJUST=${fmtUm(target - cur)} ${LADDER_TAG} ${note} (climb while moving)`);
-      push(i, `G1 X${fmtXY(x)} Y${fmtXY(y)} Z${fmtUm(um(zBefore[i]))}${inW ? "" : feedOf(i)} ${LADDER_TAG} climb`);
+      push(i, `G1 X${fmtXY(x)} Y${fmtXY(y)} Z${fmtUm(um(zBefore[i]))}${feedOf(i)} ${LADDER_TAG} climb`);
       inserted++;
       rampMoves++;
       cur = target;
@@ -984,6 +986,15 @@ export function prepareLadderGcode(gcode: string, layout: OffsetLayout, opts: Pr
     for (let i = 0; i < first; i++) {
       if (kinds[i] === "extrude") {
         at = i;
+        // Before the slicer's moves that lead into it (travel, Z move, unretract, comments): soaking
+        // after them would leave the nozzle 0.2 mm over the plate, primed, for the whole soak.
+        while (at > 0) {
+          const prevLine = lines[at - 1];
+          const code = parseCmd(prevLine).code;
+          const lead = code === "" ? !LAYER_CHANGE.test(prevLine) && !/^\s*;\s*(printing object|stop printing object)/i.test(prevLine) : (code === "G0" || code === "G1") && kinds[at - 1] !== "extrude";
+          if (!lead) break;
+          at--;
+        }
         break;
       }
     }
@@ -995,10 +1006,10 @@ export function prepareLadderGcode(gcode: string, layout: OffsetLayout, opts: Pr
       const code = stripComment(lines[i]).trim();
       const cmd = parseCmd(code);
       if (cmd.code === "M104" || cmd.code === "M109") {
-        // Parsed like Klipper (M109S190 = M109 S190); no S = no target change.
+        // Parsed like Klipper (M109S190 = M109 S190; no S = S0, the heater off).
         const t = cmd.params.get("T");
-        const sv = cmd.params.get("S");
-        if (sv !== undefined && (t === undefined || t === 0)) {
+        const sv = cmd.params.get("S") ?? 0;
+        if (t === undefined || t === 0) {
           if (!Number.isFinite(sv) || sv < 0) throw new Error(`Heat soak: cannot read the nozzle temperature in "${code}"; pass heat_soak_minutes: 0 or fix the start G-code`);
           print = sv;
         }
@@ -1138,13 +1149,15 @@ export function checkSimulation(gcode: string, layout: OffsetLayout, format: Lab
   const limit = (l: string) => {
     if (cur < -maxUm || cur > Math.max(maxUm, liftUm)) throw new Error(`Cumulative Z_ADJUST would reach ${fmtUm(cur)} mm (limit -${fmtUm(maxUm)}..+${fmtUm(Math.max(maxUm, liftUm))}): ${l}`);
   };
-  for (const raw of gcode.split("\n")) {
-    const l = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+  const all = gcode.split("\n").map((raw) => (raw.endsWith("\r") ? raw.slice(0, -1) : raw));
+  for (let li = 0; li < all.length; li++) {
+    const l = all[li];
     let tagged = false;
     if (l.includes(LADDER_TAG)) {
       if (l.startsWith(LADDER_TAG)) continue; // header comment
       if (ended) fail("ladder line after the final reset", l);
-      const m = /^SET_GCODE_OFFSET Z_ADJUST=([-+]?\d+\.\d+)( MOVE=1)? ;/.exec(l);
+      // Whole µm only (what this tool writes): finer values would be rounded per line here but summed exactly by Klipper.
+      const m = /^SET_GCODE_OFFSET Z_ADJUST=([-+]?\d+\.\d{1,3})( MOVE=1)? ;/.exec(l);
       if (m) {
         const d = um(Number(m[1]));
         if (pending || descending) fail("offset change while another one is still being applied", l);
@@ -1203,6 +1216,23 @@ export function checkSimulation(gcode: string, layout: OffsetLayout, format: Lab
     if (!tagged) ref.classify(l);
     const before = zStart === null ? null : um(zStart) + applied;
     const kind = cls.classify(l);
+    if (tagged && / climb$/.test(l)) {
+      // A climb stands in for the start of the slicer's next move: it starts where the slicer's lines
+      // put the nozzle, ends on that move's line (no further than its end) at the slicer's own Z, so
+      // the travel after it runs at that Z + the lift.
+      if (refZ === null || cls.z === null || Math.abs(cls.z - refZ) > 0.0005) fail(`climb ends at Z${cls.z}, not at the slicer's Z${refZ} (the travel after it would run below the lift)`, l);
+      const next = all.slice(li + 1).find((q) => !q.includes(LADDER_TAG) || q.startsWith(LADDER_TAG)) ?? "";
+      const nc = parseCmd(next);
+      const ok = (v: number | null): v is number => v !== null && Number.isFinite(v);
+      if (!ok(refX) || !ok(refY) || !ok(xStart) || !ok(yStart) || Math.hypot(xStart - refX, yStart - refY) > 0.0005 || (nc.code !== "G0" && nc.code !== "G1") || !(nc.params.has("X") || nc.params.has("Y"))) fail("climb not on the slicer's next move", l);
+      const bx = nc.params.get("X") ?? refX!;
+      const by = nc.params.get("Y") ?? refY!;
+      const [ax, ay, px, py] = [refX!, refY!, cls.x!, cls.y!];
+      const len = Math.hypot(bx - ax, by - ay);
+      const along = len > 0 ? ((px - ax) * (bx - ax) + (py - ay) * (by - ay)) / len : 0;
+      const across = len > 0 ? Math.abs((px - ax) * (by - ay) - (py - ay) * (bx - ax)) / len : Math.hypot(px - ax, py - ay);
+      if (along < -0.0005 || along > len + 0.0005 || across > 0.0005) fail("climb leaves the slicer's next move", l);
+    }
     if (kind === "extrude") {
       const off = (a: number | null, b: number | null) => (a === null) !== (b === null) || (a !== null && b !== null && Math.abs(a - b) > 0.0005);
       if (off(xStart, refX) || off(yStart, refY) || off(zStart, refZ)) fail(`extrusion starts at X${xStart} Y${yStart} Z${zStart}, the slicer's lines put it at X${refX} Y${refY} Z${refZ}`, l);
@@ -1244,7 +1274,7 @@ export function checkSimulation(gcode: string, layout: OffsetLayout, format: Lab
       if (inside) patchTopUm = Math.max(patchTopUm, um(cls.z) + inside.value);
       else otherTopUm = Math.max(otherTopUm, um(cls.z));
       if (inside || layerSeen || !hasLayerChange) slopeTopUm = Math.max(slopeTopUm, um(cls.z) + (inside ? inside.value : 0));
-      else purge.add(xStart, yStart, cls.x, cls.y, um(cls.z) + applied, l);
+      else purge.add(xStart, yStart, cls.x, cls.y, um(Math.max(cls.z, zStart ?? cls.z)) + applied, l);
     }
     if (kind === "extrude") {
       travelled = 0;
@@ -1279,7 +1309,6 @@ export function checkSimulation(gcode: string, layout: OffsetLayout, format: Lab
           // starting at or above everything printed so far, before any object label; it ends at the lift.
           const fromWipe = wipeOpen && inWipe && before - um(zStart!) === last.value;
           // It ends at the slicer's own height there, so the travel after it runs at that height + the lift.
-          if (refZ === null || Math.abs(cls.z! - refZ) > 0.0005) fail(`climb ends at Z${cls.z}, not at the slicer's Z${refZ} (the travel after it would run below the lift)`, l);
           if (!(fromWipe || onTop()) || labelSinceExtrusion || applied !== liftUm) fail(`climb not from the height just printed up to the lift (${before} -> ${after}, ${applied}, ${labelSinceExtrusion})`, l);
           if (!(wipe1Open && inWipe)) {
             movedAway = true;
@@ -1329,7 +1358,7 @@ export function verifyLadderOffsets(gcode: string): number {
   for (const l of gcode.split("\n")) {
     if (!l.includes(LADDER_TAG) || l.startsWith(LADDER_TAG)) continue;
     if (/^(G1 |M104 |M109 |G4 |M117 )/.test(l)) continue; // slopes and heat soak
-    const m = /^SET_GCODE_OFFSET Z_ADJUST=([-+]?\d+\.\d+)/.exec(l);
+    const m = /^SET_GCODE_OFFSET Z_ADJUST=([-+]?\d+\.\d{1,3})(?=\s|$)/.exec(l);
     if (!m) throw new Error(`Malformed ladder line: ${l}`);
     sum += um(Number(m[1]));
   }
