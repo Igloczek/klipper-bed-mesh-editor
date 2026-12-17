@@ -983,6 +983,23 @@ export function prepareLadderGcode(gcode: string, layout: OffsetLayout, opts: Pr
   let heatSoakTemps: { standby: number; print: number } | null = null;
   if (soak > 0) {
     const first = Math.min(...segments.map((sg) => sg.start));
+    // Height the nozzle is known to be at before each line of the start G-code: unknown after any
+    // command that may move Z (G28, G29, a macro such as CLEAN_NOZZLE or QUAD_GANTRY_LEVEL),
+    // known again after an absolute Z move.
+    const NO_MOTION = new Set(["M104", "M109", "M140", "M190", "M300", "M117", "M106", "M107", "M82", "M83", "G90", "G21", "G4", "M73", "M204", "M205", "M220", "M221", "M400", "SET_VELOCITY_LIMIT", "SET_PRESSURE_ADVANCE", "SET_FAN_SPEED"]);
+    const knownZ = new Float64Array(first + 1).fill(NaN);
+    let kz = NaN;
+    for (let i = 0; i < first; i++) {
+      knownZ[i] = kz;
+      const cmd = parseCmd(lines[i]);
+      if (cmd.code === "") continue;
+      if (cmd.code === "G0" || cmd.code === "G1" || cmd.code === "G2" || cmd.code === "G3") {
+        if (cmd.params.has("Z")) kz = absZ[i] && Number.isFinite(zBefore[i + 1]) ? zBefore[i + 1] : NaN;
+      } else if (cmd.code === "G92") {
+        if (cmd.params.has("Z")) kz = NaN;
+      } else if (!NO_MOTION.has(cmd.code)) kz = NaN;
+    }
+    knownZ[first] = kz;
     let at = first;
     for (let i = 0; i < first; i++) {
       if (kinds[i] === "extrude") {
@@ -999,8 +1016,8 @@ export function prepareLadderGcode(gcode: string, layout: OffsetLayout, opts: Pr
           else if (cmd.code === "M82" || cmd.code === "M83") lead = true;
           else if (cmd.code === "G92") lead = cmd.params.size > 0 && [...cmd.params.keys()].every((k) => k === "E");
           else if ((cmd.code === "G0" || cmd.code === "G1") && kinds[j] !== "extrude") {
-            const zFrom = zBefore[j];
-            const zTo = j + 1 < zBefore.length ? zBefore[j + 1] : NaN;
+            const zFrom = knownZ[j];
+            const zTo = zBefore[j + 1];
             lead = !cmd.params.has("Z") || (Number.isFinite(zFrom) && Number.isFinite(zTo) && zFrom >= zTo);
           } else lead = false;
           if (!lead) break;

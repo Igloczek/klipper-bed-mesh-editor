@@ -1634,3 +1634,28 @@ describe("v1.5.3 council round 4", () => {
     expect(at).toBeLessThan(lines.findIndex((q) => q.startsWith("G1 X0 Y-2 F1000")));
   });
 });
+
+describe("v1.5.3 council round 5", () => {
+  const ascending = [...layout.patches].sort((a, b) => a.offset - b.offset).map((p) => p.name);
+  const src = fakeGcode(layout, "exclude", { names: ascending });
+  const real = validateLayout(JSON.parse(fixtureText("ladder-small-v153-layout.json")));
+  const realSrc = fixtureText("ladder-small-v153-orca-exclude.gcode");
+  const soakAt = (g: string, l: LadderLayout = layout) => {
+    const lines = prepareLadderGcode(g, l, { failSafe: true, heatSoakMinutes: 15 }).gcode.split("\n");
+    return { lines, at: lines.findIndex((q) => /^M104 S\d+ ; klipper-bed-mesh ladder heat soak/.test(q)) };
+  };
+  it("heat soak: a re-home or a macro between a Z move and the lowering makes the height unknown again", () => {
+    // Real Vyper start with a G28 Z after G1 Z5: the soak stays after the lowering to Z0.35.
+    const rehomed = realSrc.replace(/^(G1 Z5 F1000.*)$/m, "$1\nG28 Z");
+    let { lines, at } = soakAt(rehomed, real);
+    expect(at).toBeGreaterThan(lines.findIndex((q) => q.startsWith("G1 Z0.35")));
+    // A nozzle-cleaning macro.
+    const macro = src.replace("START_PRINT BED=60 EXTRUDER=210", "M109 S210\nG1 Z10 F600\nCLEAN_NOZZLE\nG1 X0 Y-2 Z0.3 F3000\nG1 X60 Y-2 E10 F400 ; purge2");
+    ({ lines, at } = soakAt(macro));
+    expect(at).toBeGreaterThan(lines.indexOf("G1 X0 Y-2 Z0.3 F3000"));
+    // Without them the real start still soaks at Z5.
+    ({ lines, at } = soakAt(realSrc, real));
+    expect(at).toBeGreaterThan(lines.findIndex((q) => q.startsWith("G1 Z5 F1000")));
+    expect(at).toBeLessThan(lines.findIndex((q) => q.startsWith("G1 X0 Y-2 F1000")));
+  });
+});
