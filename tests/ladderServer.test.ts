@@ -77,7 +77,7 @@ describe("MCP ladder tools", () => {
   it("are registered without MOONRAKER_URL (they never touch the printer)", async () => {
     const c = await connect({});
     const names = (await c.listTools()).tools.map((t) => t.name).sort();
-    expect(names).toEqual(["analyze_coarse_test", "analyze_ladder", "correct_mesh", "generate_coarse_test", "generate_ladder_test", "get_history", "prepare_ladder_gcode"]);
+    expect(names).toEqual(["analyze_coarse_test", "analyze_ladder", "calibrate_probe_offset", "correct_mesh", "generate_coarse_test", "generate_ladder_test", "get_history", "merge_probe", "plan_probe", "prepare_ladder_gcode"]);
   });
 
   it("generate_ladder_test writes a 3MF and a layout", async () => {

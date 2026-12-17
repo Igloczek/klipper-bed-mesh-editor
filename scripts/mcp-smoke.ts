@@ -45,6 +45,7 @@ const { tools } = await client.listTools();
 const names = tools.map((t) => t.name).sort();
 console.log("tools:", names.join(", "));
 assert(names.includes("correct_mesh") && names.includes("get_history"), "core tools listed");
+assert(["plan_probe", "merge_probe", "calibrate_probe_offset"].every((n) => names.includes(n)), "probe tools listed");
 assert(!names.includes("apply_mesh"), "printer tools hidden without MOONRAKER_URL");
 for (const n of ["generate_coarse_test", "analyze_coarse_test", "generate_ladder_test", "prepare_ladder_gcode", "analyze_ladder"]) assert(names.includes(n), `${n} listed`);
 
