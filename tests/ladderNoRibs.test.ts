@@ -65,7 +65,8 @@ describe("real ladder photo without ribs (v1.4 print cancelled during frame laye
           expect(Math.abs(z.delta)).toBeLessThanOrEqual(0.06);
           const b = base.zones.find((q) => q.zx === z.zx && q.zy === z.zy)!;
           if (b.status !== "uncertain" && Math.abs(b.delta) >= 0.01) expect(Math.sign(z.delta)).toBe(Math.sign(b.delta));
-          // Zones the base reading leaves uncertain must not read the opposite way to the base's other zones.
+          // Zones the base reading leaves uncertain must not read the opposite way to the base's other zones
+          // (this photo's zones all read negative: the assumption is specific to this fixture).
           else expect(z.delta).toBeLessThan(0);
         }
       }

@@ -506,6 +506,8 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
         let exp = 0;
         for (const p of pos) for (const [a0, a1] of spans) if (vertical ? inZ(p, (a0 + a1) / 2) : inZ((a0 + a1) / 2, p)) exp++;
         const mine = got.filter((m) => inZ(m.x, m.y)).map((m) => Math.abs(m.v)).sort((p, q) => p - q);
+        // A zone with no rib found on this axis has no evidence there (median 0 = not checked): it then rests
+        // on the other axis's 50% rule, the fiducial and the 3 mm stability re-read.
         return { exp, n: mine.length, med: mine.length ? mine[Math.floor(mine.length / 2)] : 0 };
       });
     const zx = zoneStats(mx, xs, rowsY, true);

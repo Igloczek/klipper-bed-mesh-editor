@@ -6,6 +6,10 @@
  * reading (orchestrator): ±0.02 smooth everywhere, +0.06 too high in 11 of 36, −0.06 smooth or
  * slightly close: the mesh is within ~±0.02, so the expected answer is no correction.
  * Cropped above the monitor's bezel branding.
+ *
+ * Note: here the fallback reads no zone as "ok" (5 show no clear defect at any offset, 4 are uncertain), so
+ * this fixture checks that the photo is not refused and gives ~0; that the fallback reads correctly is
+ * shown on synthetic photos (tests/ladderAnalyze.test.ts).
  */
 import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import { analyzeLadder, NO_RIBS_CONFIDENCE } from "@/core/ladder/analyze";
