@@ -100,10 +100,49 @@ describe("probe plan", () => {
 });
 
 describe("probe log parsing", () => {
+  /** Klipper's console for one PROBE_ACCURACY run (header, a "probe at" line per sample, the result). */
+  const gateRun = (zs: number[], range: number, stdev: number) => [
+    `// PROBE_ACCURACY at X:122.500 Y:122.500 Z:10.000 (samples=${zs.length} retract=2.000 speed=5.0 lift_speed=5.0)`,
+    ...zs.map((z) => `// probe at 122.500,122.500 is z=${z.toFixed(6)}`),
+    `// probe accuracy results: maximum ${Math.max(...zs).toFixed(6)}, minimum ${Math.min(...zs).toFixed(6)}, range ${range.toFixed(6)}, average -0.713750, median -0.717500, standard deviation ${stdev.toFixed(6)}`,
+  ];
+  const grid = (pts: ProbePoint[]) => pts.flatMap((p) => [`G1 X${p.x} Y${p.y} F6000`, `// probe at ${p.x.toFixed(3)},${p.y.toFixed(3)} is z=${p.z.toFixed(6)}`, "ok"]);
+
+  it("the gate's own samples are not points; only readings after the LAST gate count (a failed attempt before it is ignored)", () => {
+    // Council: a failed gate (2.37), then a clean one, then 25 points; the bed is +0.10 off. v1.5.0-rc merged the
+    // gate samples as points and answered +0.362.
+    const pts = synthProbe(() => 0.1, OFFSET, 0.008, 11);
+    const dirty = Array.from({ length: 10 }, (_, i) => -0.7 + (i % 2 ? 1.2 : -1.17));
+    const clean = Array.from({ length: 10 }, (_, i) => -0.714 + ((i % 3) - 1) * 0.01);
+    const log = [...gateRun(dirty, 2.37, 0.7), ...grid(pts.slice(0, 5)), ...gateRun(clean, 0.0375, 0.0106), ...grid(pts)].join("\n");
+    const parsed = parseProbeLog(log);
+    expect(parsed.gates.map((g) => g.range)).toEqual([2.37, 0.0375]);
+    expect(parsed.gate).toEqual({ range: 0.0375, stdev: 0.0106, average: -0.71375, samples: 10 });
+    expect(parsed.points.length).toBe(25);
+    expect(parsed.discarded).toBe(5);
+    const r = mergeProbe({ mesh, points: parsed.points, gate: parsed.gate, offset: OFFSET });
+    expect(r.status).toBe("ok");
+    expect(Math.abs(r.globalCorrection - 0.1)).toBeLessThanOrEqual(0.02);
+    // The failed gate as the LAST one: refused.
+    const failedLast = parseProbeLog([...gateRun(clean, 0.0375, 0.0106), ...gateRun(dirty, 2.37, 0.7), ...grid(pts)].join("\n"));
+    expect(mergeProbe({ mesh, points: failedLast.points, gate: failedLast.gate, offset: OFFSET }).status).toBe("refused");
+    // Newest-first (Mainsail) text is read in reverse.
+    const rev = parseProbeLog(log.split("\n").reverse().join("\n"));
+    expect(rev.reversed).toBe(true);
+    expect(rev.gate!.range).toBe(0.0375);
+    expect(rev.points.length).toBe(25);
+    // Without the header lines the gate samples are the run at one X,Y right before the result.
+    const bare = parseProbeLog([...gateRun(clean, 0.0375, 0.0106).slice(1), ...grid(pts)].join("\n"));
+    expect(bare.gate!.samples).toBe(10);
+    expect(bare.points.length).toBe(25);
+    // A run cut off before its result: reported.
+    expect(parseProbeLog(gateRun(clean, 0.0375, 0.0106).slice(0, 5).join("\n")).problems.length).toBe(1);
+  });
+
   it("reads PROBE and PROBE_ACCURACY replies (today's gate line)", () => {
-    const log = [today.gate_console, "// probe at 93.000,112.000 is z=-0.723000", "// probe at 73.000,14.000 is z=-0.948000", "ok"].join("\n");
+    const log = [today.gate_console, "// probe at 93.000,112.000 is z=-0.723000", "// probe at 73.000,14.000 is z=-0.948000", "ok", "// probe: open"].join("\n");
     const r = parseProbeLog(log);
-    expect(r.gate).toEqual({ range: 0.0375, stdev: 0.010562, average: -0.71375 });
+    expect(r.gate).toEqual({ range: 0.0375, stdev: 0.010562, average: -0.71375, samples: undefined });
     expect(r.points).toEqual([
       { x: 93, y: 112, z: -0.723 },
       { x: 73, y: 14, z: -0.948 },
@@ -185,12 +224,38 @@ describe("probe merge", () => {
     expect(r.warnings.join(" ")).toMatch(/left out/);
   });
 
-  it("shape corrections are clamped to ±0.10 per point; a large global correction is flagged", () => {
-    const r = mergeProbe({ mesh, points: synthProbe((x) => 0.4 + 0.004 * (x - 122), OFFSET, 0.005, 3), gate: goodGate, offset: OFFSET });
+  it("shape corrections are clamped to ±0.10 per point", () => {
+    const r = mergeProbe({ mesh, points: synthProbe((x) => 0.1 + 0.004 * (x - 122), OFFSET, 0.005, 3), gate: goodGate, offset: OFFSET });
     expect(r.status).toBe("ok");
     expect(Math.max(...r.shapeDeltas.flat().map(Math.abs))).toBeLessThanOrEqual(PROBE_MAX_SHAPE);
     expect(r.clamped).toBeGreaterThan(0);
-    expect(r.warnings.join(" ")).toMatch(/large global correction/);
+  });
+
+  it("a global correction beyond ±0.25 is refused (a sign slip on the offset gives 2 × 0.309)", () => {
+    const pts = synthProbe(() => 0, OFFSET, 0.01, 3);
+    const slip = mergeProbe({ mesh, points: pts, gate: goodGate, offset: -OFFSET });
+    expect(slip.status).toBe("refused");
+    expect(slip.reason).toMatch(/beyond ±0.25.*coarse test/);
+    expect([slip.mesh, slip.meshWithGlobal, slip.positionEndstopDelta]).toEqual([null, null, 0]);
+    expect(mergeProbe({ mesh, points: synthProbe(() => 0.3, OFFSET, 0.01, 3), gate: goodGate, offset: OFFSET }).status).toBe("refused");
+    expect(mergeProbe({ mesh, points: synthProbe(() => -0.2, OFFSET, 0.01, 3), gate: goodGate, offset: OFFSET }).status).toBe("ok");
+  });
+
+  it("repeated readings at one X,Y are merged by median; a gate with too few samples is refused", () => {
+    const pts = synthProbe(() => 0.05, OFFSET, 0.005, 2);
+    const twice = [...pts, ...pts.map((p) => ({ ...p, z: p.z + 0.004 }))];
+    const r = mergeProbe({ mesh, points: twice, gate: goodGate, offset: OFFSET });
+    expect(r.stats.n).toBe(25);
+    expect(r.warnings.join(" ")).toMatch(/50|25 repeated/);
+    expect(mergeProbe({ mesh, points: pts, gate: { ...goodGate, samples: 3 }, offset: OFFSET }).reason).toMatch(/only 3 samples/);
+  });
+
+  it("keep-outs leaving a quadrant without points: the shape is limited to a plane", () => {
+    const plan = planProbe({ bedX: 245, bedY: 245, meshMin: { x: mesh.minX, y: mesh.minY }, meshMax: { x: mesh.maxX, y: mesh.maxY }, keepOut: [{ x0: 125, y0: 125, x1: 245, y1: 245 }] });
+    const r = mergeProbe({ mesh, points: synthProbe((x, y) => 0.06 * (((x - 122) / 100) ** 2 + ((y - 122) / 100) ** 2), OFFSET, 0.01, 2, plan), gate: goodGate, offset: OFFSET });
+    expect(r.status).toBe("ok");
+    expect(r.model === "quadratic").toBe(false);
+    expect(r.warnings.join(" ")).toMatch(/quadrant/);
   });
 
   it("refuses points outside the mesh and too few points", () => {
@@ -208,13 +273,12 @@ describe("probe offset calibration (today's 6 points)", () => {
     expect(c.min).toBeCloseTo(-0.373, 3);
     expect(c.max).toBeCloseTo(-0.246, 3);
   });
-  it("today's points merged against the same mesh with that offset: no global change, the scatter reported", () => {
-    // A mesh that is exactly today's mesh at those points: build it from the points' mesh values is not possible
-    // (6 scattered points), so use the per-point mesh values through calibrateOffset's own relation instead.
-    const c = calibrateOffset(today.points);
-    const residuals = today.points.map((p) => p.z - p.mesh - c.offset);
-    expect(Math.abs(residuals.reduce((a, v) => a + v, 0))).toBeLessThan(1e-9);
-    expect(Math.max(...residuals.map(Math.abs))).toBeLessThanOrEqual(0.07);
+  it("calibration from a mesh_text (bilinear meshAt) recovers the offset of synthetic readings", () => {
+    const pts = synthProbe(() => 0, -0.42, 0.006, 5);
+    const c = calibrateOffset(pts, mesh);
+    expect(Math.abs(c.offset + 0.42)).toBeLessThanOrEqual(0.005);
+    expect(c.sd).toBeLessThan(0.01);
+    expect(() => calibrateOffset(pts.map((p) => ({ x: p.x, y: p.y, z: p.z })))).toThrow(/trusted mesh/);
   });
   it("drift: flags a new offset more than 0.03 from the history's median", () => {
     const h = [{ timestamp: "2026-12-17T11:16:00Z", offset: -0.309, sd: 0.043, n: 6, source: "points" as const }];
@@ -231,7 +295,9 @@ describe("probe session store + MCP", () => {
     const none = await runProbeMerge({ meshText, points: synthProbe(() => 0, OFFSET, 0.01, 1), gate: goodGate, session: "vyper-probe" });
     expect(none.status).toBe("refused");
     expect(none.reason).toMatch(/calibrate/);
-    const seed = await runProbeCalibration({ session: "vyper-probe", points: today.points, note: "2026-12-17 seed" });
+    await expect(runProbeCalibration({ session: "vyper-probe", points: today.points })).rejects.toThrow(/no probe gate/);
+    await expect(runProbeCalibration({ session: "vyper-probe", points: today.points, gate: { range: 2.37, stdev: 0.7 } })).rejects.toThrow(/gate failed.*nothing was recorded/);
+    const seed = await runProbeCalibration({ session: "vyper-probe", points: today.points, gate: today.gate, note: "2026-12-17 seed" });
     expect(seed.record.offset).toBeCloseTo(-0.3095, 3);
     expect(seed.drift.warning).toBeNull();
     const merged = await runProbeMerge({ meshText, points: synthProbe(() => -0.1, -0.3095, 0.01, 4), gate: goodGate, session: "vyper-probe" });
@@ -239,6 +305,10 @@ describe("probe session store + MCP", () => {
     expect(merged.offsetSource).toBe("session");
     expect(Math.abs(merged.globalCorrection + 0.1)).toBeLessThanOrEqual(0.02);
     expect(merged.positionEndstopDelta).toBeGreaterThan(0); // nozzle too high (bed reads lower): raise position_endstop
+    // An explicit offset may not silently bypass the calibration.
+    await expect(runProbeMerge({ meshText, points: synthProbe(() => 0, OFFSET, 0.01, 4), gate: goodGate, session: "vyper-probe", offset: -0.25 })).rejects.toThrow(/differs from session/);
+    // An explicit gate cannot override a failed gate in the log.
+    await expect(runProbeMerge({ meshText, probeLog: today.gate_console.replace("range 0.037500", "range 2.370000"), points: synthProbe(() => 0, OFFSET, 0.01, 4), gate: goodGate, session: "vyper-probe" })).rejects.toThrow(/differs from the last one/);
     const drifted = await runProbeCalibration({ session: "vyper-probe", offset: -0.36 });
     expect(drifted.drift.warning).toMatch(/not stable/);
     const s = await loadSession("vyper-probe");
@@ -269,9 +339,9 @@ describe("probe session store + MCP", () => {
     const m = await txt("merge_probe", { mesh_text: meshText, probe_log: log, offset: OFFSET });
     expect(m.err).toBe(false);
     expect(m.text).toMatch(/position_endstop -0\.0[3-5]\d mm/);
-    const dirty = await txt("merge_probe", { mesh_text: meshText, probe_log: log, gate: { range: 2.37, stdev: 0.7 }, offset: OFFSET });
+    const dirty = await txt("merge_probe", { mesh_text: meshText, probe_log: log.replace("range 0.037500", "range 2.370000"), offset: OFFSET });
     expect(dirty.text).toMatch(/^REFUSED: .*Clean the nozzle/);
-    const cal = await txt("calibrate_probe_offset", { session: "mcp-probe", points: today.points });
+    const cal = await txt("calibrate_probe_offset", { session: "mcp-probe", points: today.points, gate: today.gate });
     expect(cal.text).toMatch(/Probe offset -0\.309\d? mm/);
   });
 });

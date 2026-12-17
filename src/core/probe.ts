@@ -66,8 +66,8 @@ export const PROBE_GATE_SAMPLES = 10;
 export const PROBE_MAX_SHAPE = 0.1;
 /** A new offset calibration further than this from the printer's history is flagged, mm. */
 export const PROBE_DRIFT_WARN = 0.03;
-/** A global correction beyond this is flagged (stale offset? run the coarse test), mm. */
-export const PROBE_LARGE_GLOBAL = 0.25;
+/** A global correction beyond this is refused (stale or wrong offset? run the coarse test), mm. */
+export const PROBE_MAX_GLOBAL = 0.25;
 /** The 2026-12-17 Vyper calibration (probe − mesh at 6 points); seed for that printer's history only. */
 export const VYPER_SEED_OFFSET = -0.309;
 
@@ -185,9 +185,9 @@ export function planProbe(input: ProbePlanInput): ProbePlan {
   const gate = free(centre) ?? points.reduce((a, b) => (Math.hypot(a.x - centre.x, a.y - centre.y) <= Math.hypot(b.x - centre.x, b.y - centre.y) ? a : b));
   const f = (v: number) => v.toFixed(1);
   const commands = [
+    ...(input.bedTemp !== undefined ? [`M190 S${Math.round(input.bedTemp)}`] : []),
     "G28",
     "BED_MESH_CLEAR",
-    ...(input.bedTemp !== undefined ? [`M190 S${Math.round(input.bedTemp)}`] : []),
     "G90",
     `G1 Z${liftZ} F600`,
     `G1 X${f(gate.x)} Y${f(gate.y)} F6000`,
@@ -198,7 +198,8 @@ export function planProbe(input: ProbePlanInput): ProbePlan {
   commands.push(`BED_MESH_PROFILE LOAD=${profile}`);
   const notes = [
     "The nozzle must be CLEAN (no plastic: a blob gave a 2.37 mm range) and COLD; the bed at its printing temperature, the bed empty.",
-    `Send the commands in order; stop after PROBE_ACCURACY when its range > ${PROBE_GATE_MAX_RANGE} or standard deviation > ${PROBE_GATE_MAX_STDEV}: clean the nozzle and repeat.`,
+    `Send the commands in order; stop after PROBE_ACCURACY when its range > ${PROBE_GATE_MAX_RANGE} or standard deviation > ${PROBE_GATE_MAX_STDEV}: send the last command (BED_MESH_PROFILE LOAD) anyway, clean the nozzle and start again.`,
+    "Assumes a NOZZLE probe (strain gauge, no x/y offset): Klipper's reported X,Y are taken as the probed spot.",
     "Collect the console lines (\"probe at X,Y is z=Z\" and \"probe accuracy results: …\") and pass them to merge_probe; nothing is sent to the printer by this tool.",
     "BED_MESH_CLEAR is needed so the probe reads the raw bed; the last command loads the mesh profile again.",
   ];
@@ -209,17 +210,94 @@ export function planProbe(input: ProbePlanInput): ProbePlan {
 
 /* ------------------------------------------------------------- parse log */
 
-/** Points ("probe at X,Y is z=Z") and the last "probe accuracy results" from Klipper console text. */
-export function parseProbeLog(text: string): { points: ProbePoint[]; gate: ProbeGate | null } {
-  const points: ProbePoint[] = [];
-  const num = "(-?\\d+(?:\\.\\d+)?)";
-  for (const m of text.matchAll(new RegExp(`probe at ${num}\\s*,\\s*${num} is z=${num}`, "g"))) points.push({ x: Number(m[1]), y: Number(m[2]), z: Number(m[3]) });
-  let gate: ProbeGate | null = null;
-  for (const m of text.matchAll(
-    new RegExp(`probe accuracy results: maximum ${num}, minimum ${num}, range ${num}, average ${num}, median ${num}, standard deviation ${num}`, "g"),
-  ))
-    gate = { range: Number(m[3]), stdev: Number(m[6]), average: Number(m[4]) };
-  return { points, gate };
+export interface ParsedProbeLog {
+  /** PROBE readings after the last gate (repeats at one X,Y merged by median). */
+  points: ProbePoint[];
+  /** The last PROBE_ACCURACY result (null: none in the text). */
+  gate: ProbeGate | null;
+  /** Every PROBE_ACCURACY result, in order. */
+  gates: ProbeGate[];
+  /** PROBE readings dropped because a later gate followed them (an earlier attempt). */
+  discarded: number;
+  /** The text was newest-first (as Mainsail lists it) and was read in reverse. */
+  reversed: boolean;
+  problems: string[];
+}
+
+const NUM = "(-?\\d+(?:\\.\\d+)?)";
+const RE_AT = new RegExp(`probe at ${NUM}\\s*,\\s*${NUM} is z=${NUM}`);
+const RE_HEAD = /PROBE_ACCURACY at X:\s*-?[\d.]+ Y:\s*-?[\d.]+ Z:\s*-?[\d.]+(?: \(samples=(\d+))?/;
+const RE_RES = new RegExp(`probe accuracy results: maximum ${NUM}, minimum ${NUM}, range ${NUM}, average ${NUM}, median ${NUM}, standard deviation ${NUM}`);
+
+/** Median z per X,Y (rounded to 0.01 mm), in first-seen order: [probe] samples > 1 or repeated PROBEs. */
+export function mergeRepeats(points: ProbePoint[]): { points: ProbePoint[]; repeats: number } {
+  const groups = new Map<string, ProbePoint[]>();
+  for (const p of points) {
+    const k = `${Math.round(p.x * 100)},${Math.round(p.y * 100)}`;
+    groups.set(k, [...(groups.get(k) ?? []), p]);
+  }
+  const out = [...groups.values()].map((g) => {
+    const z = g.map((p) => p.z).sort((a, b) => a - b);
+    const m = z.length % 2 ? z[z.length >> 1] : (z[z.length / 2 - 1] + z[z.length / 2]) / 2;
+    return { x: g[0].x, y: g[0].y, z: m };
+  });
+  return { points: out, repeats: points.length - out.length };
+}
+
+/**
+ * Klipper console text -> gate and points. PROBE_ACCURACY prints a "probe at" line per sample: those
+ * are the gate's, not points. Only PROBE readings after the LAST gate count (an earlier, failed gate
+ * and the readings around it belong to an attempt that was repeated). Chronological text expected; a
+ * newest-first log (a result line before its "PROBE_ACCURACY at" header) is read in reverse.
+ */
+export function parseProbeLog(text: string): ParsedProbeLog {
+  let lines = text.split(/\r?\n/);
+  const firstHead = lines.findIndex((l) => RE_HEAD.test(l));
+  const firstRes = lines.findIndex((l) => RE_RES.test(l));
+  const reversed = firstHead >= 0 && firstRes >= 0 && firstRes < firstHead;
+  if (reversed) lines = [...lines].reverse();
+  const gates: ProbeGate[] = [];
+  const problems: string[] = [];
+  let inGate = false;
+  let headSamples: number | undefined;
+  let samples: ProbePoint[] = [];
+  let after: ProbePoint[] = [];
+  let discarded = 0;
+  for (const line of lines) {
+    const h = RE_HEAD.exec(line);
+    if (h) {
+      if (inGate) problems.push("a PROBE_ACCURACY run did not finish");
+      inGate = true;
+      headSamples = h[1] ? Number(h[1]) : undefined;
+      samples = [];
+      continue;
+    }
+    const r = RE_RES.exec(line);
+    if (r) {
+      if (!inGate) {
+        // No header in the text: the gate's samples are the run of readings at one X,Y right before it.
+        let k = after.length;
+        while (k > 0 && Math.abs(after[k - 1].x - (after[after.length - 1]?.x ?? 0)) < 0.01 && Math.abs(after[k - 1].y - after[after.length - 1].y) < 0.01) k--;
+        samples = after.slice(k);
+        after = after.slice(0, k);
+      }
+      gates.push({ range: Number(r[3]), stdev: Number(r[6]), average: Number(r[4]), samples: headSamples ?? (samples.length || undefined) });
+      discarded += after.length;
+      after = [];
+      inGate = false;
+      headSamples = undefined;
+      continue;
+    }
+    const m = RE_AT.exec(line);
+    if (m) {
+      const p = { x: Number(m[1]), y: Number(m[2]), z: Number(m[3]) };
+      if (inGate) samples.push(p);
+      else after.push(p);
+    }
+  }
+  if (inGate) problems.push("the last PROBE_ACCURACY run has no result line (cut off?)");
+  const merged = mergeRepeats(after);
+  return { points: merged.points, gate: gates.length ? gates[gates.length - 1] : null, gates, discarded, reversed, problems };
 }
 
 /* ------------------------------------------------------------ geometry */
@@ -378,11 +456,13 @@ export function mergeProbe(input: MergeInput): MergeResult {
     return empty(
       `probe gate failed (range ${gate.range}, standard deviation ${gate.stdev}; limits ${maxRange} / ${maxStdev}): the probe does not repeat. Clean the nozzle (no plastic on it), let it cool, and run PROBE_ACCURACY again; or calibrate with the coarse test print instead`,
     );
-  if (input.points.length < 4) return empty(`only ${input.points.length} probe point(s); at least 4 are needed`);
+  if (gate.samples !== undefined && gate.samples < PROBE_GATE_SAMPLES) return empty(`the gate had only ${gate.samples} samples; run PROBE_ACCURACY SAMPLES=${PROBE_GATE_SAMPLES}`);
   for (const p of input.points) if (![p.x, p.y, p.z].every(Number.isFinite)) return empty("every probe point needs numeric x, y, z");
+  const { points: unique, repeats } = mergeRepeats(input.points);
+  if (unique.length < 4) return empty(`only ${unique.length} distinct probe point(s); at least 4 are needed`);
   let pts: MergePointResult[];
   try {
-    pts = input.points.map((p) => {
+    pts = unique.map((p) => {
       const m = meshAt(mesh, p.x, p.y);
       return { ...p, mesh: r4(m), r: p.z - offset - m, residual: 0 };
     });
@@ -394,7 +474,9 @@ export function mergeProbe(input: MergeInput): MergeResult {
   const box = { x0: Math.min(...xs), x1: Math.max(...xs), y0: Math.min(...ys), y1: Math.max(...ys) };
   const norm = { cx: (box.x0 + box.x1) / 2, cy: (box.y0 + box.y1) / 2, hx: Math.max(1, (box.x1 - box.x0) / 2), hy: Math.max(1, (box.y1 - box.y0) / 2) };
   const distinct = (v: number[]) => new Set(v.map((a) => Math.round(a))).size;
-  const maxModel = input.maxModel ?? "quadratic";
+  // A quadrant of the probed box without points (a keep-out): a quadratic would be unsupported there.
+  const emptyQuadrant = [0, 1, 2, 3].some((q) => !pts.some((p) => (p.x >= norm.cx) === (q % 2 === 1) && (p.y >= norm.cy) === q >= 2));
+  const maxModel: ShapeModel = emptyQuadrant && (input.maxModel ?? "quadratic") === "quadratic" ? "plane" : (input.maxModel ?? "quadratic");
   const order: ShapeModel[] = ["constant", "plane", "quadratic"].slice(0, ["constant", "plane", "quadratic"].indexOf(maxModel) + 1) as ShapeModel[];
   const choose = (use: MergePointResult[]) => {
     const data = use.map((p) => ({ x: p.x, y: p.y, r: p.r }));
@@ -432,6 +514,15 @@ export function mergeProbe(input: MergeInput): MergeResult {
     fit = f2;
   }
   const g = used.reduce((a, p) => a + p.r, 0) / used.length;
+  // Beyond this the offset is stale or wrong (a sign slip gives 2 × 0.3), or the head moved a lot: no
+  // recommendation; the coarse test print measures it without trusting the offset.
+  if (Math.abs(g) > PROBE_MAX_GLOBAL)
+    return {
+      ...empty(
+        `the global correction would be ${g > 0 ? "+" : ""}${r3(g)} mm, beyond ±${PROBE_MAX_GLOBAL}: the probe offset (${offset}) is probably wrong or stale (check its sign and calibrate_probe_offset), or the global Z is far off: measure it with the coarse test print (generate_coarse_test) instead`,
+      ),
+      points: pts.map((p) => ({ ...p, r: r4(p.r) })),
+    };
   for (const p of pts) p.residual = r4(p.r - fit.at(p.x, p.y));
   for (const p of pts) p.r = r4(p.r);
   // Shape at the mesh points, coordinates clamped to the probed box (no extrapolation), global removed.
@@ -451,9 +542,9 @@ export function mergeProbe(input: MergeInput): MergeResult {
   const maxResidual = Math.max(...used.map((p) => Math.abs(p.residual)));
   const warnings: string[] = [];
   const dropped = pts.filter((p) => p.dropped);
-  if (dropped.length) warnings.push(`${dropped.map((p) => `(${p.x}, ${p.y})`).join(", ")} left out: far off the other points' surface (a blob, a scratch, or a bad reading)`);
-  if (Math.abs(g) > PROBE_LARGE_GLOBAL)
-    warnings.push(`large global correction (${r3(g)} mm): check the probe offset (calibrate_probe_offset after the next ladder) or confirm with the coarse test print before trusting it`);
+  if (dropped.length) warnings.push(`${dropped.map((p) => `(${p.x}, ${p.y})`).join(", ")} left out: far off the other points' smooth surface (a blob, a bad reading, or a local warp the ladder must fix)`);
+  if (repeats) warnings.push(`${repeats} repeated reading(s) at the same X,Y merged by their median`);
+  if (emptyQuadrant && maxModel === "plane" && (input.maxModel ?? "quadratic") === "quadratic") warnings.push("a quadrant of the probed area has no points (keep-outs): the shape is limited to a plane");
   if (clamped) warnings.push(`${clamped} mesh point(s) clamped to ±${maxShape} mm: run the probe again after applying, or let the ladder do the rest`);
   if (fitRms > 0.05) warnings.push(`the probe points scatter ${r3(fitRms)} mm around a smooth surface: local bumps the ladder must fix, or unreliable readings`);
   return {

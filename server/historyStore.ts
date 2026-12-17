@@ -2,7 +2,7 @@
  * Session persistence: <home>/sessions/<name>/session.json plus the photos and
  * annotated images of each iteration next to it.
  */
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -32,7 +32,10 @@ export async function saveSession(session: Session): Promise<string> {
   const dir = sessionDir(session.name);
   await mkdir(dir, { recursive: true });
   const file = join(dir, "session.json");
-  await writeFile(file, JSON.stringify(session, null, 1));
+  // tmp + rename: a crash or a concurrent writer never leaves a half-written session.
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  await writeFile(tmp, JSON.stringify(session, null, 1));
+  await rename(tmp, file);
   return file;
 }
 

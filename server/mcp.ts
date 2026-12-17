@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { formatDeltaGrid, parseMeshText } from "@/core/correct";
-import { planProbe, PROBE_DRIFT_WARN, PROBE_GATE_MAX_RANGE, PROBE_GATE_MAX_STDEV, PROBE_GATE_SAMPLES } from "@/core/probe";
+import { planProbe, PROBE_DRIFT_WARN, PROBE_GATE_MAX_RANGE, PROBE_GATE_MAX_STDEV, PROBE_GATE_SAMPLES, PROBE_MAX_GLOBAL, VYPER_SEED_OFFSET } from "@/core/probe";
 import { runProbeCalibration, runProbeMerge } from "./probe";
 import { base64ToBytes, bytesToBase64 } from "@/core/image";
 import { loadSession, sanitizeSessionName } from "./historyStore";
@@ -538,11 +538,13 @@ export function createMcpServer(
       description: [
         "After plan_probe's commands: refuse unless the gate (PROBE_ACCURACY) passed, then compare each probe reading with the current mesh through the calibrated probe↔mesh offset (probe − mesh, trigger overtravel; the session's latest calibration, or pass offset).",
         "Returns (a) the global correction (+ raises the nozzle) as a [stepper_z] position_endstop change (raising position_endstop lowers the nozzle), (b) a smooth low-order shape correction of the mesh (constant/plane/quadratic, each step kept only if an F-test at 1% says it is more than noise; no extrapolation beyond the probed area; clamped to ±0.10 per point) and the corrected mesh, (c) residual statistics.",
-        "Apply the mesh with apply_mesh (or paste it) AND the position_endstop change; or use mesh_with_global and leave position_endstop. Then print the fine ladder (generate_ladder_test), which only has to fix ~±0.06 mm.",
-        "Pass probe_log (the console lines 'probe at X,Y is z=Z' and 'probe accuracy results: …') or points + gate. With session, the run is kept in the printer's history.",
+        `Refuses (no recommendation) when the global correction would exceed ±${PROBE_MAX_GLOBAL} mm (a wrong or stale offset; measure with the coarse test print instead) and when an explicit offset differs from the session's calibration by more than ${PROBE_DRIFT_WARN} mm.`,
+        "Apply the mesh with apply_mesh (or paste it) AND the position_endstop change; or use mesh_with_global and leave position_endstop (apply_mesh then needs max_delta ≥ the largest change; a uniform shift does nothing when [bed_mesh] sets zero_reference_position). Then print the fine ladder (generate_ladder_test), which only has to fix ~±0.06 mm.",
+        "Pass probe_log (the console text, oldest first: the PROBE_ACCURACY run and the PROBE replies) or points + gate. The gate's own samples are not points; only PROBE readings after the LAST PROBE_ACCURACY count; repeated readings at one X,Y are merged by median. Assumes a nozzle probe (no x/y offset). With session, the run is kept in the printer's history.",
       ].join(" "),
       inputSchema: {
         mesh_text: z.string().describe("The current [bed_mesh] block (or printer.cfg)."),
+        profile: z.string().optional().describe("Mesh profile in mesh_text (default: the first [bed_mesh] block; the plan reloads 'auto')."),
         probe_log: z.string().optional().describe("Klipper console text with the PROBE and PROBE_ACCURACY replies."),
         points: z.array(probePoint).optional().describe("Probe readings (bed mm, z mm); overrides probe_log's."),
         gate: gateSchema.optional().describe("PROBE_ACCURACY range and standard deviation; overrides probe_log's."),
@@ -555,7 +557,7 @@ export function createMcpServer(
     },
     async (a) => {
       try {
-        const r = await runProbeMerge({ meshText: a.mesh_text, probeLog: a.probe_log, points: a.points, gate: a.gate, offset: a.offset, session: a.session, maxRange: a.max_range, maxStdev: a.max_stdev, maxModel: a.max_model });
+        const r = await runProbeMerge({ meshText: a.mesh_text, profile: a.profile, probeLog: a.probe_log, points: a.points, gate: a.gate, offset: a.offset, session: a.session, maxRange: a.max_range, maxStdev: a.max_stdev, maxModel: a.max_model });
         const { mesh, meshWithGlobal, ...json } = r;
         if (r.status !== "ok") return text([`REFUSED: ${r.reason}.`, "No change: do not apply anything from this run.", "", "JSON:", JSON.stringify(json)].join("\n"));
         return text(
@@ -589,12 +591,16 @@ export function createMcpServer(
       title: "Calibrate the probe↔mesh offset (and keep its history)",
       description: [
         "Record the printer's probe↔mesh offset (probe − mesh: the strain gauge triggers after a little overtravel) in the printer's session history.",
-        "From probe points on a TRUSTED mesh (right after a fine-ladder pass, same conditions as plan_probe: clean cold nozzle, bed at temperature, BED_MESH_CLEAR), or a known value via offset (seed: the Vyper measured -0.309 on 2026-12-17, 6 points, ±0.043).",
+        `From probe points on a TRUSTED mesh (right after a fine-ladder pass, same conditions as plan_probe: clean cold nozzle, bed at temperature, BED_MESH_CLEAR) with a passing PROBE_ACCURACY gate (required), or a known value via offset (seed for the Anycubic Vyper only: ${VYPER_SEED_OFFSET}, measured 2026-12-17 at 6 points, ±0.043).`,
         `Flags a drift > ${PROBE_DRIFT_WARN} mm from the history's median: the probe is then not stable enough to trust merge_probe's global correction.`,
       ].join(" "),
       inputSchema: {
         session: z.string().describe("Printer session name (e.g. 'vyper')."),
         mesh_text: z.string().optional().describe("The trusted [bed_mesh] block; not needed when every point carries its mesh value."),
+        profile: z.string().optional().describe("Mesh profile in mesh_text (default: the first [bed_mesh] block)."),
+        gate: gateSchema.optional().describe("PROBE_ACCURACY range and standard deviation (required with points unless probe_log has them)."),
+        max_range: z.number().positive().max(0.1).optional(),
+        max_stdev: z.number().positive().max(0.05).optional(),
         points: z.array(probePoint.extend({ mesh: z.number().optional() })).optional().describe("Probe readings, optionally with the mesh value at each."),
         probe_log: z.string().optional().describe("Klipper console text with 'probe at X,Y is z=Z' lines."),
         offset: z.number().min(-2).max(2).optional().describe("Record this offset directly (no points)."),
@@ -603,7 +609,7 @@ export function createMcpServer(
     },
     async (a) => {
       try {
-        const r = await runProbeCalibration({ session: a.session, meshText: a.mesh_text, points: a.points, probeLog: a.probe_log, offset: a.offset, note: a.note });
+        const r = await runProbeCalibration({ session: a.session, meshText: a.mesh_text, profile: a.profile, points: a.points, gate: a.gate, probeLog: a.probe_log, offset: a.offset, note: a.note, maxRange: a.max_range, maxStdev: a.max_stdev });
         return text(
           [
             `Probe offset ${r.record.offset} mm (${r.record.source}${r.record.sd !== null ? `, ±${r.record.sd} sd over ${r.record.n} points` : ""}) recorded in session "${r.session.name}" (${r.history.length} calibration(s)).`,
