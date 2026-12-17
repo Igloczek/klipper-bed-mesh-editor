@@ -450,6 +450,11 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
       [b.y0, -1, false, 0],
       [b.y1, 1, false, 0],
     ];
+    // Band cuts (v1.5.1) are one layer thick: leave them (and 0.5 mm around) out of the band sample.
+    const cuts = layout.frame?.bandCuts ? [...layout.frame.bandCuts.layer1, ...layout.frame.bandCuts.layer2] : [];
+    // Side cuts (left/right band) are wider than tall; front/back cuts are taller than wide (bandCut < band).
+    const inCut = (vertical: boolean, a: number) =>
+      cuts.some((c) => (vertical ? c.x1 - c.x0 > c.y1 - c.y0 && a > c.y0 - 0.5 && a < c.y1 + 0.5 : c.y1 - c.y0 > c.x1 - c.x0 && a > c.x0 - 0.5 && a < c.x1 + 0.5));
     for (const [pos, out, vertical] of edges) {
       let bandSum = 0;
       let inSum = 0;
@@ -463,7 +468,8 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
         const ex = vertical ? pos : a;
         const ey = vertical ? a : pos;
         const d = { dx: fx(ex, ey), dy: fy(ex, ey) };
-        for (let t = outerB; t <= outerA; t += step) {
+        const skipBand = inCut(vertical, a);
+        for (let t = outerB; t <= outerA && !skipBand; t += step) {
           const v = vertical ? at(pos + out * t + d.dx, a + d.dy) : at(a + d.dx, pos + out * t + d.dy);
           tb++;
           if (!Number.isNaN(v)) {

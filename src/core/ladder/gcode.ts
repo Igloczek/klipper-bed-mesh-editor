@@ -581,6 +581,9 @@ export function prepareLadderGcode(gcode: string, layout: OffsetLayout, opts: Pr
     // the next kept move as one straight line from the last printed point.
     let travelsClear = firstFree >= 0;
     for (let i = firstFree; travelsClear && i >= 0 && i <= lastTravel; i++) if (kinds[i] === "travel" && (labelSinceExtrusion[i] || !clearsAll(i, cur))) travelsClear = false;
+    // Fail-safe: a travel is lifted even where it clears every patch (the frame's layer 2). On the
+    // first real 245 mm print the band curled up and the frame's layer 2 caught it.
+    if (failSafe) travelsClear = false;
     if (firstFree >= 0 && !samePatch && patchSeen && !endDone && !travelsClear) {
       // Lift before the next object's start label if there is one before the
       // travel: if that object is excluded at runtime, Klipper drops the moves
@@ -629,7 +632,9 @@ export function prepareLadderGcode(gcode: string, layout: OffsetLayout, opts: Pr
       }
     } else if (c.value === OTHER) {
       // Never run a command below the base (cur < 0), even where it would clear.
-      if (patchSeen && !(cur >= 0 && clearsAll(c.i, cur))) adjust(liftLine(c.i), lift, "lift before non-ladder command");
+      // Fail-safe: commands are lifted too, even where the nozzle clears every patch (a parking macro
+      // between frame extrusions on layer 2 would otherwise move at 0.4 mm over a possibly curled band).
+      if (patchSeen && !(cur >= 0 && !failSafe && clearsAll(c.i, cur))) adjust(liftLine(c.i), lift, "lift before non-ladder command");
     } else if (c.note) adjust(at, c.value, c.note, true);
     else adjust(at, c.value, c.seg >= 0 ? `${segments[c.seg].name} offset ${fmtUm(c.value)}` : "base height for non-ladder printing");
     if (c.seg >= 0) patchSeen = true;

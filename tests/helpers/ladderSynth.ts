@@ -76,9 +76,10 @@ export function renderLadderPhoto(layout: LadderLayout, closeness: (x: number, y
         const fr = layout.frame;
         const z = zoneOf(p.x, p.y);
         const st = z && patchesByZone.get(z.zy * zonesX + z.zx)!.find((q) => p.x >= q.rect.x0 && p.x < q.rect.x1 && p.y >= q.rect.y0 && p.y < q.rect.y1);
-        if (fr && inRects(fr.layer2, p.x, p.y)) {
-          // Frame: two layers where both are printed (band, rib over a strip or a patch edge).
-          const two = inRects(fr.layer1, p.x, p.y) || st;
+        if (fr && (inRects(fr.layer2, p.x, p.y) || inRects(fr.layer1, p.x, p.y))) {
+          // Frame: two layers where both are printed (band, rib over a strip or a patch edge);
+          // one at the band's cuts.
+          const two = inRects(fr.layer2, p.x, p.y) && (inRects(fr.layer1, p.x, p.y) || st);
           col = sheet.map((v) => v * (two ? 0.62 : 0.85));
         } else if (st && opts.missing?.(st)) {
           col = screen;

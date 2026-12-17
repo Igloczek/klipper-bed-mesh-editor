@@ -90,9 +90,10 @@ function simulate(gcode: string) {
  *     frame's second layer); the sum
  *     returns to 0.
  */
-function assertSafe(gcode: string, l: LadderLayout) {
+/** `liftUm`: the fail-safe lift (highest offset + hop); default the highest offset. */
+function assertSafe(gcode: string, l: LadderLayout, liftUm?: number) {
   const value = new Map(l.patches.map((p) => [p.name.toUpperCase(), Math.round(p.offset * 1000)]));
-  const lift = Math.max(0, ...value.values());
+  const lift = liftUm ?? Math.max(0, ...value.values());
   const cls = new LineClassifier();
   let cur = 0;
   let inside: { v: number; occ: number } | null = null;
@@ -872,5 +873,45 @@ describe("fail-safe mode (ascending print order + travel hop)", () => {
     const g = fakeGcode(layout, "comment", { names: ascending });
     expect(prepareLadderGcode(g, layout, { failSafe: true, hop: 0.4 }).lift).toBeCloseTo(0.48, 6);
     expect(() => prepareLadderGcode(g, layout, { failSafe: true, hop: 5 })).toThrow(/hop/);
+  });
+  it("real Orca slice of the v1.5.1 cut-band ladder (As object list): fail-safe lifts every travel after the first patch, the frame's layer 2 included", () => {
+    const real = validateLayout(JSON.parse(fixtureText("ladder-small-v151-layout.json")));
+    expect(real.params.bandCut).toBe(0.8);
+    const src = fixtureText("ladder-small-v151-orca-labels.gcode");
+    const r = prepareLadderGcode(src, real, { failSafe: true });
+    assertSafe(r.gcode, real, Math.round(r.lift * 1000));
+    expect(r.gcode.split("\n").filter((l) => !l.includes(LADDER_TAG)).join("\n")).toBe(src);
+    // Simulate: offset in effect, nominal Z, inside L_frame, first wipe after an extrusion.
+    const liftUm = Math.round(r.lift * 1000);
+    let cur = 0;
+    let z = 0;
+    let inFrame = false;
+    let patchSeen = false;
+    let inWipe = false;
+    let frameL2Travels = 0;
+    for (const line of r.gcode.split("\n")) {
+      const adj = /^SET_GCODE_OFFSET Z_ADJUST=(-?[\d.]+)/.exec(line);
+      if (adj) cur += Math.round(Number(adj[1]) * 1000);
+      const lab = /^; printing object (\S+)/.exec(line);
+      if (lab) {
+        inFrame = lab[1] === "L_frame";
+        if (!inFrame) patchSeen = true;
+      }
+      if (line.startsWith("; stop printing object")) inFrame = false;
+      if (line.startsWith(";WIPE_START")) inWipe = true;
+      if (line.startsWith(";WIPE_END")) inWipe = false;
+      const m = /^G[01] (.*)/.exec(line);
+      if (!m) continue;
+      const zm = /Z(-?[\d.]+)/.exec(m[1]);
+      if (zm) z = Number(zm[1]);
+      const travel = /[XY]/.test(m[1]) && !/E\d*\.?\d*[1-9]/.test(m[1].replace(/E-[\d.]+/, ""));
+      if (travel && inFrame && patchSeen && Math.abs(z - 0.4) < 1e-6 && !inWipe) {
+        frameL2Travels++;
+        expect(cur).toBe(liftUm);
+      }
+    }
+    expect(frameL2Travels).toBeGreaterThan(20);
+    // Without fail-safe those travels run as sliced (they clear every patch).
+    expect(prepareLadderGcode(src, real, { failSafe: false }).inserted).toBeLessThan(r.inserted);
   });
 });
