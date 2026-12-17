@@ -71,6 +71,8 @@ export const COARSE_MAX_SMOOTH_LEVEL = 0.2;
 export const COARSE_MAX_WINDOW_BACKGROUND = 0.05;
 /** A window whose texture runs ACROSS the lines' direction this much (anisotropy below it) holds an edge, not lines. */
 export const COARSE_MIN_WINDOW_ANISOTROPY = 0.5;
+/** Corner stability check: the block is shifted by this much along each axis, mm. */
+export const COARSE_STABILITY_SHIFT_MM = 1.5;
 /** Luma at or above this is blown out (glare on the bed). */
 export const COARSE_SATURATED = 245;
 export const COARSE_MAX_SATURATED_SHARE = 0.03;
@@ -151,6 +153,8 @@ export interface CoarseAnalyzeInput {
   flip?: boolean;
   mesh?: BedMesh;
   annotate?: boolean;
+  /** Re-read with the corners shifted ±COARSE_STABILITY_SHIFT_MM (default true; the re-reads themselves skip it). */
+  stabilityCheck?: boolean;
 }
 
 const round3 = (v: number) => Math.round(v * 1000) / 1000;
@@ -418,6 +422,35 @@ export function analyzeCoarse(input: CoarseAnalyzeInput, encodePng?: (img: RgbaI
     confidence = round2(confidence * 0.5);
     notes.push(`corner patch(es) ${cornerMissing.map((p) => p.name).join(", ")} missing: automatic corners may be off; pass the corners of the block if the result looks wrong`);
   }
+  // The reading must survive the corners being a little off: the block shifted by ±1.5 mm along each
+  // axis must not reverse the direction, and must stay readable at least half the time (corners ~4 mm
+  // off can line edges up with the windows so that no single window looks wrong).
+  if (input.stabilityCheck !== false && !forceUncertain && confidence >= COARSE_MIN_CONFIDENCE && c.status !== "uncertain") {
+    const ax = { x: (corners.frontRight.x - corners.frontLeft.x) / blockMmW, y: (corners.frontRight.y - corners.frontLeft.y) / blockMmW };
+    const ay = { x: (corners.backLeft.x - corners.frontLeft.x) / blockMmH, y: (corners.backLeft.y - corners.frontLeft.y) / blockMmH };
+    const d = COARSE_STABILITY_SHIFT_MM;
+    const way0 = c.status === "out_of_range" ? Math.sign(c.delta) || (c.direction === "lower" ? -1 : 1) : Math.abs(c.delta) < COARSE_NO_CHANGE ? 0 : Math.sign(c.delta);
+    let unread = 0;
+    let reversed = false;
+    for (const [sx, sy] of [[d, 0], [-d, 0], [0, d], [0, -d]]) {
+      const mv = (q: Point) => ({ x: q.x + sx * ax.x + sy * ay.x, y: q.y + sx * ax.y + sy * ay.y });
+      const shifted = { frontLeft: mv(corners.frontLeft), frontRight: mv(corners.frontRight), backRight: mv(corners.backRight), backLeft: mv(corners.backLeft) };
+      const r = analyzeCoarse({ image, layout, mode, corners: shifted, annotate: false, stabilityCheck: false });
+      if (r.nozzle === "unknown") unread++;
+      else {
+        const w = r.nozzle === "too_high" ? -1 : r.nozzle === "too_close" ? 1 : 0;
+        if (w * way0 < 0) reversed = true;
+      }
+    }
+    if (reversed || unread >= 3) {
+      forceUncertain = true;
+      notes.push(
+        reversed
+          ? `with the corners moved by ${d} mm the answer reverses: the corners do not fit the patches well enough; check them (the outer corners of the four corner patches)`
+          : `with the corners moved by ${d} mm the photo becomes unreadable (${unread} of 4): the corners are probably off; check them (the outer corners of the four corner patches)`,
+      );
+    }
+  }
   const status: ZoneStatus = forceUncertain || confidence < COARSE_MIN_CONFIDENCE ? "uncertain" : c.status;
   if (status === "uncertain") for (const p of patches) if (p.state === "present") p.score = 0;
   const best = status === "uncertain" ? 0 : roundTo(c.delta, 0.005);
@@ -554,7 +587,7 @@ function lineTexture(L: Float32Array, S: number, layout: CoarseLayout, lv: { bg:
     // front, so blown-out pixels are glare (backlit they are the screen between separated lines).
     if (mode === "on-bed" && satShare > COARSE_MAX_SATURATED_SHARE) p.unreadable = `${Math.round(satShare * 100)}% of its window is blown out (glare): retake the photo with diffuse light, no flash`;
     else if (mode === "on-bed" && p.level < COARSE_MIN_WINDOW_LEVEL) p.unreadable = `its window is far brighter than the plastic (level ${p.level}): glare`;
-    else if (p.bgShare! > COARSE_MAX_WINDOW_BACKGROUND) p.unreadable = `${Math.round(p.bgShare! * 100)}% of its window looks like background (an edge inside: corners off, or the patch is torn)`;
+    else if (p.bgShare! >= COARSE_MAX_WINDOW_BACKGROUND) p.unreadable = `${Math.round(p.bgShare! * 100)}% of its window looks like background (an edge inside: corners off, or the patch is torn)`;
     else if (p.anisotropy < COARSE_MIN_WINDOW_ANISOTROPY) p.unreadable = `its texture runs across the extrusion lines (anisotropy ${p.anisotropy}): an edge inside its window, corners off`;
   });
 }
@@ -649,6 +682,8 @@ function textureFit(patches: CoarsePatchScore[], step: number): TextureFit {
   // A "too high" answer (lower the nozzle) needs a solid smoothest patch: a see-through film (thin,
   // nozzle far too close, little came out) is smooth too, and reading it as right would send the
   // nozzle further down. ("Too close" answers only raise the nozzle: the safe direction.)
+  // Residual assumption: a too-close patch that is opaque AND as smooth as the right one is not caught
+  // (the only real too-close evidence, the first print's −0.20…−0.30, showed ridges).
   if (way(main) < 0 && (smoothestPatch.level ?? 0) > COARSE_MAX_SMOOTH_LEVEL)
     return { delta: 0, status: "uncertain", confidence: 0, smoothest, floor, refusal: `the smoothest patch ${smoothestPatch.name} is not a solid layer (level ${smoothestPatch.level} toward the background, at most ${COARSE_MAX_SMOOTH_LEVEL}): it may be a thin film from a nozzle far too close` };
   // The reading must not hang on one patch (a blurred, smudged or glare-covered patch looks smooth):

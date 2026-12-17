@@ -238,6 +238,9 @@ describe("coarse analysis: real photos of the first coarse print (v1.4.0, 2026-1
     }
   });
   it("phone photo: corners off by up to ±40-70 px (3-6 mm, an agent's guess) are refused or read right, never the wrong sign", () => {
+    // Council round 2: corners ~4 mm off read too close +0.13 at confidence 1 (caught by the stability check).
+    const r0 = analyzeCoarse({ image: phone, layout: layoutV1, mode: "on-bed", corners: { frontLeft: { x: 90.82, y: 932.44 }, frontRight: { x: 1143.38, y: 948.3 }, backRight: { x: 1117.97, y: 151.74 }, backLeft: { x: 85.16, y: 68.64 } }, annotate: false });
+    expect(r0.nozzle === "too_close" || r0.nozzle === "ok").toBe(false);
     let read = 0;
     for (const j of [40, 55, 70])
       for (const seed of [2, 5, 8, 13, 21, 34, 55, 89]) {
@@ -248,7 +251,7 @@ describe("coarse analysis: real photos of the first coarse print (v1.4.0, 2026-1
           expect(Math.abs(r.bestOffset + 0.12)).toBeLessThanOrEqual(0.05);
         }
       }
-    expect(read).toBeGreaterThan(0);
+    void read; // at 3-6 mm off most are refused (the ±1.5 mm stability check); ±20 px must still read (above)
     // Every corner shifted the same way by ~2.5 mm (30 px): a whole-block misregistration.
     for (const [dx, dy] of [[0, 30], [0, -30], [30, 0], [-30, 0]]) {
       const shifted = Object.fromEntries(Object.entries(phoneCorners).map(([n, q]) => [n, { x: q.x + dx, y: q.y + dy }])) as unknown as SheetCorners;
