@@ -20,6 +20,10 @@ export interface CoarseSynthOptions {
   seed?: number;
   partialAt?: number;
   missingAt?: number;
+  /** Too close: patches with offset − truth ≤ −closeMissingAt printed nothing / welded and tore when peeled. */
+  closeMissingAt?: number;
+  /** Extra patches (by rank) that are gone. */
+  dropRanks?: number[];
   /** Per-patch placement error (mm), as when peeled patches are laid on the screen by hand. */
   jitterMm?: number;
 }
@@ -57,7 +61,7 @@ export function renderCoarsePhoto(layout: CoarseLayout, truth: number, opts: Coa
     const jx = opts.jitterMm ? (hash(k, 1, seed + 3) - 0.5) * 2 * opts.jitterMm : 0;
     const jy = opts.jitterMm ? (hash(k, 2, seed + 3) - 0.5) * 2 * opts.jitterMm : 0;
     let rects = coarsePatchRects(layout, p).map((r) => ({ x0: r.x0 + jx, x1: r.x1 + jx, y0: r.y0 + jy, y1: r.y1 + jy }));
-    if (err > missingAt) rects = [];
+    if (err > missingAt || (opts.closeMissingAt !== undefined && err <= -opts.closeMissingAt) || opts.dropRanks?.includes(p.rank)) rects = [];
     else if (err > partialAt) rects = rects.map((r) => ({ ...r, x1: r.x0 + (r.x1 - r.x0) * 0.45 })); // torn: less than half left
     return { err, rects };
   });

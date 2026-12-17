@@ -1,6 +1,6 @@
 import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import { parseMeshText } from "@/core/correct";
-import { analyzeLadder, fitZone, isotonic, widerOffsets, zoneCrossing, zonesToMesh, type ZonePlane, type ZoneSample } from "@/core/ladder/analyze";
+import { analyzeLadder, detectGlobalShift, fitZone, isotonic, widerOffsets, zoneCrossing, zonesToMesh, type ZonePlane, type ZoneSample } from "@/core/ladder/analyze";
 import { latinSquare } from "@/core/ladder/layout";
 import { generateLayout } from "@/core/ladder/layout";
 import { fixtureText } from "./helpers/fixtures";
@@ -479,7 +479,7 @@ describe("analyze_ladder: fail-safe (missing patches, global shift)", () => {
     expect(share).toBeLessThan(0.5);
     const r = analyzeLadder({ image: renderLadderPhoto(layout, field, { missing }), layout, mesh, annotate: false });
     expect(r.summary.missingPatches).toBe(layout.patches.filter(missing).length);
-    expect(r.zones.flatMap((z) => z.patches).filter((p) => p.missing).every((p) => p.score > 0)).toBe(true); // read as too high
+    expect(r.zones.flatMap((z) => z.patches).filter((p) => p.missing).every((p) => p.score > 0)).toBe(true); // read as too high (or left out)
     expect(r.globalShift).toBeNull();
     const readable = r.zones.filter((z) => z.status === "ok");
     expect(readable.length).toBeGreaterThanOrEqual(5);
@@ -488,7 +488,38 @@ describe("analyze_ladder: fail-safe (missing patches, global shift)", () => {
       expect(Math.abs(z.delta - field(zr.cx, zr.cy))).toBeLessThanOrEqual(step / 2 + 1e-9);
     }
     expect(r.deltas.flat().some((v) => v !== 0)).toBe(true);
-    expect(r.suggestion).toMatch(/missing or detached/);
+    expect(r.suggestion).toMatch(/missing, detached/);
+  });
+
+  it("too close: the lowest patches see-through or torn (look missing) do not invert the zone", () => {
+    // Left third too close by 0.05, the rest right; there the -0.06/-0.02 patches show bare screen.
+    const field = (x: number) => (x < 100 ? 0.05 : 0);
+    const missing = (p: (typeof layout.patches)[number]) => (p.cell.x0 + p.cell.x1) / 2 < 100 && p.offset <= -0.02;
+    const image = renderLadderPhoto(layout, (x) => field(x), { missing });
+    // The fiducial patch (front-left zone, -0.06) is gone too: automatic corners cannot orient the sheet.
+    const auto = analyzeLadder({ image, layout, mesh, annotate: false });
+    expect(auto.zones.every((z) => z.status === "uncertain")).toBe(true);
+    expect(auto.deltas.flat().every((v) => v === 0)).toBe(true);
+    expect(auto.suggestion).toMatch(/not clearly found/);
+    const corners = { frontLeft: { x: 260, y: 1400 }, frontRight: { x: 1560, y: 1380 }, backRight: { x: 1500, y: 110 }, backLeft: { x: 300, y: 90 } };
+    const r = analyzeLadder({ image, layout, mesh, corners, annotate: false });
+    expect(r.suggestion).toMatch(/fiducial patch is missing/);
+    const left = r.zones.filter((z) => layout.zones.find((q) => q.zx === z.zx && q.zy === z.zy)!.cx < 100);
+    expect(left.length).toBeGreaterThan(0);
+    for (const z of left) {
+      expect(z.status).not.toBe("uncertain");
+      expect(z.delta).toBeGreaterThan(0); // too close -> raise, never "too high"
+      expect(z.patches.filter((p) => p.missing).every((p) => p.ignored)).toBe(true);
+    }
+    expect(r.suggestion).toMatch(/left out/);
+  });
+
+  it("global shift needs only two readable zones (far off, most zones unreadable)", () => {
+    const z = (status: "ok" | "out_of_range" | "uncertain", delta = 0) => ({ status, delta, direction: status === "out_of_range" ? ("lower" as const) : undefined }) as unknown as Parameters<typeof detectGlobalShift>[0][number];
+    const zones = [z("out_of_range", -0.06), z("out_of_range", -0.06), ...Array.from({ length: 7 }, () => z("uncertain"))];
+    expect(detectGlobalShift(zones)).toMatchObject({ direction: "lower", readable: 2 });
+    expect(detectGlobalShift([z("out_of_range", -0.06), ...Array.from({ length: 8 }, () => z("uncertain"))])).toBeNull();
+    expect(detectGlobalShift([z("out_of_range", -0.06), z("ok", -0.01), z("ok", 0.01)])).toBeNull();
   });
 
   it("a uniform +0.10 shift (nozzle 0.10 too close everywhere) is reported as a global shift, not a local mesh", () => {

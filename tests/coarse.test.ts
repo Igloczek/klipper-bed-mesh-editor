@@ -95,7 +95,12 @@ describe("coarse analysis (synthetic photos)", () => {
     expect(shifted.points[3][5] - mesh.points[3][5]).toBeCloseTo(r.bestOffset, 5);
   });
   it("beyond the tested range -> out_of_range with a lower bound", () => {
-    const r = analyzeCoarse({ image: renderCoarsePhoto(layout, -0.36, { missingAt: 0.2 }), layout, mode: "backlit", annotate: false });
+    const image = renderCoarsePhoto(layout, -0.36, { missingAt: 0.2 });
+    // Corner patches are torn too: automatic corners must not guess, the corners of the block are needed.
+    const auto = analyzeCoarse({ image, layout, mode: "backlit", annotate: false });
+    expect(auto.status).toBe("uncertain");
+    expect(auto.action.correction).toBe(0);
+    const r = analyzeCoarse({ image, layout, mode: "backlit", corners: DEFAULT_COARSE_CORNERS, annotate: false });
     expect(r.status).toBe("out_of_range");
     expect(r.direction).toBe("lower");
     expect(r.action.atLeast).toBe(true);
@@ -112,6 +117,47 @@ describe("coarse analysis (synthetic photos)", () => {
     const r = analyzeCoarse({ image: renderCoarsePhoto(layout, -0.08, { corners: rotated }), layout, mode: "backlit", annotate: false });
     expect(r.orientation.flipped).toBe("xy");
     expect(Math.abs(r.bestOffset + 0.08)).toBeLessThanOrEqual(0.015);
+  });
+  it("a photo rotated by 90° (no rotation given) is not read: the outline has the wrong aspect", () => {
+    // Front of the block at the left of the image: the block is taller than wide in the photo.
+    const rot90 = { frontLeft: { x: 420, y: 1350 }, backLeft: { x: 1230, y: 1340 }, backRight: { x: 1240, y: 250 }, frontRight: { x: 400, y: 260 } };
+    const r = analyzeCoarse({ image: renderCoarsePhoto(layout, -0.08, { corners: rot90 }), layout, mode: "backlit", annotate: false });
+    expect(r.status).toBe("uncertain");
+    expect(r.action.correction).toBe(0);
+    expect(r.suggestion).toMatch(/outline/);
+  });
+  // Too close: the lowest patches print nothing, or weld to the bed and tear when peeled. They are the
+  // corner and fiducial patches, so automatic corners must never turn that into a confident wrong answer.
+  for (const truth of [0.05, 0.1, 0.15, 0.2, 0.25]) {
+    it(`too close by ${truth} with the lowest patches gone: auto corners never give a wrong sign, manual corners read it`, () => {
+      for (const seed of [2, 5]) {
+        const image = renderCoarsePhoto(layout, truth, { jitterMm: 1, seed, closeMissingAt: 0.3 });
+        const auto = analyzeCoarse({ image, layout, mode: "backlit", annotate: false });
+        if (auto.status !== "uncertain") expect(Math.abs(auto.action.correction - truth)).toBeLessThanOrEqual(0.05);
+        expect(auto.action.correction).toBeGreaterThanOrEqual(0);
+        const manual = analyzeCoarse({ image, layout, mode: "backlit", corners: DEFAULT_COARSE_CORNERS, annotate: false });
+        expect(manual.status).not.toBe("uncertain");
+        expect(manual.nozzle).toBe("too_close");
+        expect(Math.abs(manual.bestOffset - truth)).toBeLessThanOrEqual(truth > 0.2 ? 0.05 : 0.015);
+        expect(manual.patches.some((p) => p.ignored)).toBe(true);
+        expect(manual.suggestion).toMatch(/too CLOSE/);
+      }
+    });
+  }
+  it("missing corner patches (rank 1-3) with auto corners: uncertain, not a wrong sign", () => {
+    const r = analyzeCoarse({ image: renderCoarsePhoto(layout, 0.1, { jitterMm: 1, seed: 2, dropRanks: [1, 2, 3] }), layout, mode: "backlit", annotate: false });
+    expect(r.status).toBe("uncertain");
+    expect(r.action.correction).toBe(0);
+  });
+  it("small custom layout (5 offsets, 3×2): a missing corner patch never flips the sign", () => {
+    const small = generateCoarseLayout({ bedX: 245, bedY: 245, offsets: [-0.2, -0.1, 0, 0.1, 0.2] });
+    for (const truth of [-0.12, -0.05, 0, 0.1]) {
+      const r = analyzeCoarse({ image: renderCoarsePhoto(small, truth, { jitterMm: 1, seed: 2 }), layout: small, mode: "backlit", annotate: false });
+      if (r.status !== "uncertain") expect(Math.abs(r.bestOffset - truth)).toBeLessThanOrEqual(0.05);
+      const m = analyzeCoarse({ image: renderCoarsePhoto(small, truth, { jitterMm: 1, seed: 2 }), layout: small, mode: "backlit", corners: DEFAULT_COARSE_CORNERS, annotate: false });
+      expect(m.status).not.toBe("uncertain");
+      expect(Math.abs(m.bestOffset - truth)).toBeLessThanOrEqual(0.05);
+    }
   });
   it("on-bed photos need corners", () => {
     expect(() => analyzeCoarse({ image: renderCoarsePhoto(layout, 0, { mode: "on-bed", width: 300, height: 250 }), layout, mode: "on-bed" })).toThrow(/corners/);
@@ -162,6 +208,34 @@ describe("coarse G-code (always fail-safe)", () => {
       }
     }
     expect(travelsBetween).toBeGreaterThan(0);
+    expect(cur).toBe(0);
+  });
+  it("real OrcaSlicer slice (Vyper profile, first layer 0.4, Intra-layer order = As object list)", () => {
+    const input = fixtureText("coarse-orca-labels.gcode");
+    const r = prepareLadderGcode(input, layout);
+    expect(r.printOrder).toEqual(layout.patches.map((p) => p.name));
+    expect(r.firstLayerZ).toBeCloseTo(0.4, 6);
+    expect(r.lift).toBeCloseTo(1.2, 6);
+    expect(r.resetBeforeEndGcode).toBe(true);
+    // Only tagged lines are added.
+    expect(r.gcode.split("\n").filter((l) => !l.includes(LADDER_TAG)).join("\n")).toBe(input);
+    let cur = 0;
+    let inside: number | null = null;
+    let lifts = 0;
+    const cls = new LineClassifier();
+    for (const line of r.gcode.split("\n")) {
+      const m = line.includes(LADDER_TAG) ? /Z_ADJUST=(\S+)/.exec(line) : null;
+      if (m) {
+        cur += Math.round(Number(m[1]) * 1000);
+        if (cur === 1200) lifts++;
+        expect(cur).toBeLessThanOrEqual(1200);
+        continue;
+      }
+      const s = /^; printing object (\S+)/.exec(line);
+      if (s) inside = Math.round(layout.patches.find((p) => p.name === s[1])!.offset * 1000);
+      if (cls.classify(line) === "extrude") expect(cur).toBe(inside ?? 0); // every patch at its own offset (skirt at 0), never at the lift
+    }
+    expect(lifts).toBe(layout.patches.length); // lifted before every next patch, and before the end
     expect(cur).toBe(0);
   });
   it("refuses patches printed out of order (Orca's default intra-layer order)", () => {

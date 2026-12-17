@@ -51,6 +51,8 @@ export interface PatchScore {
   ridge: number;
   /** The patch is gone (peeled off or never stuck): read as too high (score MISSING_SCORE). */
   missing?: boolean;
+  /** Missing but left out of the zone fit (a sibling at its offset was read, or a higher patch reads right/too close). */
+  ignored?: boolean;
 }
 
 /** Score of a missing/detached patch: clearly too high (the nozzle was too far from the bed to make it stick). */
@@ -1104,8 +1106,8 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
 
   const rect = rectify(image, corners, LADDER_ANALYSIS_SIZE);
   const reg = registerLattice(rect, layout);
-  if (cornersSource === "manual") {
-    // Manual corners: check them against the fiducial, where the lattice registration puts it.
+  {
+    // Check the corners (manual, or auto-oriented) against the fiducial, where the lattice registration puts it.
     const scores = orientationScores(rect, layout, reg.field);
     const best = scores.indexOf(Math.max(...scores));
     const sorted = [...scores].sort((a, b) => b - a);
@@ -1113,8 +1115,15 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
     // Identity must clearly win: a fiducial that is not where the corners put it scores near 0 everywhere.
     orientation = { score: round3(scores[0]), margin: round3(margin), agreesWithCorners: best === 0 && scores[0] >= MANUAL_FIDUCIAL_MIN_SCORE && margin >= MANUAL_FIDUCIAL_MIN_MARGIN };
   }
-  const orientationRefused = cornersSource === "manual" && !orientation.agreesWithCorners;
   const scores = patchScores(rect, layout, reg.field);
+  // The fiducial is an empty window: a missing patch elsewhere looks the same, and a missing fiducial
+  // patch leaves nothing to check. Auto corners must find it clearly (else the sheet may be read rotated
+  // or mirrored: every zone uncertain); manual corners are trusted when the fiducial patch itself is gone.
+  const fidIdx = layout.patches.findIndex((p) => p.cell.x0 <= layout.fiducial.x0 && p.cell.x1 >= layout.fiducial.x1 && p.cell.y0 <= layout.fiducial.y0 && p.cell.y1 >= layout.fiducial.y1);
+  const fiducialPatchMissing = fidIdx >= 0 && !!scores[fidIdx].missing;
+  if (cornersSource === "manual" && fiducialPatchMissing) orientation = { ...orientation, agreesWithCorners: true };
+  const autoOrientationWeak = cornersSource === "auto" && !orientation.agreesWithCorners;
+  const orientationRefused = !orientation.agreesWithCorners;
   const { offsets } = layout.params;
   const offsetStep = (offsets[offsets.length - 1] - offsets[0]) / (offsets.length - 1);
   const gMax = maxZoneGradient(layout);
@@ -1122,9 +1131,14 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
     const idx = layout.patches.map((p, i) => (p.zx === zone.zx && p.zy === zone.zy ? i : -1)).filter((i) => i >= 0);
     // A missing patch says only "did not stick" (too high, or lost for another reason): it counts as too
     // high only when no other patch of the same offset in this zone could be read, since a sibling read
-    // directly is better evidence (a randomly lost low patch must not drag the zone down).
-    const readAt = new Set(idx.filter((i) => !scores[i].missing).map((i) => layout.patches[i].offset));
-    const used = idx.filter((i) => !scores[i].missing || !readAt.has(layout.patches[i].offset));
+    // directly is better evidence (a randomly lost low patch must not drag the zone down). Nor when a
+    // patch at a higher offset reads right or too close: then the nozzle was too CLOSE there (a thin,
+    // translucent patch that looks like bare screen, or one that welded to the bed and tore).
+    const read = idx.filter((i) => !scores[i].missing);
+    const readAt = new Set(read.map((i) => layout.patches[i].offset));
+    const notTooHigh = read.filter((i) => scores[i].score < LADDER_DEADBAND).map((i) => layout.patches[i].offset);
+    const highestRight = notTooHigh.length ? Math.max(...notTooHigh) : -Infinity;
+    const used = idx.filter((i) => !scores[i].missing || (!readAt.has(layout.patches[i].offset) && layout.patches[i].offset > highestRight));
     const samples = used.map((i) => {
       const p = layout.patches[i];
       return {
@@ -1155,7 +1169,7 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
       edge: fit.edge,
       confidence: fit.confidence,
       residual: fit.residual,
-      patches: idx.map((i) => scores[i]),
+      patches: idx.map((i) => (scores[i].missing && !used.includes(i) ? { ...scores[i], ignored: true } : scores[i])),
     };
   });
   const globalShift = detectGlobalShift(zones);
@@ -1200,10 +1214,17 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
         : "") +
       (limits.length ? `; this ladder ${limits.join("; and ")}.` : ".");
   }
-  if (orientationRefused) {
+  if (autoOrientationWeak) {
+    suggestion =
+      (suggestion ? suggestion + " " : "") +
+      `The fiducial (the notch in the front-left zone) was not clearly found (score ${orientation.score}, margin ${orientation.margin}; missing patches can look like it), so the sheet's orientation is unknown and every zone is reported uncertain: pass the sheet's corners (front-left = the bed's front-left).`;
+  } else if (orientationRefused) {
     suggestion =
       (suggestion ? suggestion + " " : "") +
       "The fiducial (the notch in the front-left zone) is not where the given corners put it (they look rotated, mirrored or shifted), so every zone is reported uncertain: check which corner is which (front-left = the bed's front-left), or omit corners to detect them.";
+  }
+  if (fiducialPatchMissing && cornersSource === "manual") {
+    suggestion = (suggestion ? suggestion + " " : "") + "The fiducial patch is missing: the orientation is taken from the given corners as they are.";
   }
   if (layout.frame && (!reg.info.applied || reg.info.note)) {
     suggestion =
@@ -1212,9 +1233,13 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
   }
   const missingPatches = zones.reduce((a, z) => a + z.patches.filter((p) => p.missing).length, 0);
   if (missingPatches) {
+    const ignoredPatches = zones.reduce((a, z) => a + z.patches.filter((p) => p.ignored).length, 0);
     suggestion =
       (suggestion ? suggestion + " " : "") +
-      `${missingPatches} of ${layout.patches.length} patches are missing or detached; they are read as too high (the nozzle was too far from the bed for them to stick).`;
+      `${missingPatches} of ${layout.patches.length} patches look missing, detached or see-through; ` +
+      (ignoredPatches < missingPatches ? `${missingPatches - ignoredPatches} are read as too high (the nozzle was too far from the bed for them to stick)` : "none is read as too high") +
+      (ignoredPatches ? `, ${ignoredPatches} are left out (a patch at the same offset was read, or a higher patch in the zone reads right or too close: there the nozzle was too close, not too high)` : "") +
+      ".";
   }
   if (globalShift) {
     const x = globalShift.atLeast;
@@ -1262,12 +1287,15 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
 
 /**
  * Most readable zones beyond the ladder on one side = a global Z error (a
- * re-tightened print head, a changed nozzle), not a mesh error. At least
- * half the zones must be readable.
+ * re-tightened print head, a changed nozzle), not a mesh error. Two
+ * readable zones are enough: when the nozzle is far off, most zones are
+ * unreadable (patches missing), and a local mesh from the few left would be
+ * clamped at the ladder's end, i.e. distorted. Reporting a shift changes
+ * nothing (zero deltas), so a false alarm costs only a coarse test.
  */
 export function detectGlobalShift(zones: ZoneResult[]): GlobalShift | null {
   const readable = zones.filter((z) => z.status !== "uncertain");
-  if (readable.length < Math.max(2, Math.ceil(zones.length / 2))) return null;
+  if (readable.length < 2) return null;
   for (const dir of ["lower", "raise"] as const) {
     const beyond = readable.filter((z) => z.status === "out_of_range" && z.direction === dir);
     if (beyond.length >= GLOBAL_SHIFT_SHARE * readable.length) {

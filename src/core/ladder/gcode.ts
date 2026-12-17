@@ -404,7 +404,7 @@ export function prepareLadderGcode(gcode: string, layout: OffsetLayout, opts: Pr
       if (!isFrame(seg.name)) printOrder.push(byName.get(key)!.name);
       if (failSafe && off < prevOff) {
         throw new Error(
-          `Fail-safe order: ${seg.name} (offset ${fmtUm(off)} mm) is printed after ${prevName} (offset ${fmtUm(prevOff)} mm). The patches must print from the lowest offset to the highest: in OrcaSlicer set Others > Special mode > Intra-layer order (print_order) to "As object list" for this project (the generated 3MF lists the objects in that order), slice again${coarse ? "" : ", or pass fail_safe: false"}.`,
+          `Fail-safe order: ${seg.name} (offset ${fmtUm(off)} mm) is printed after ${prevName} (offset ${fmtUm(prevOff)} mm). The patches must print from the lowest offset to the highest: in OrcaSlicer set Others > Special mode > Intra-layer order (print_order) to "As object list" for this project (the generated 3MF lists the objects in that order), slice again${coarse ? "" : ", or pass fail_safe: false"}. A 3MF from v1.3 or older lists the objects in another order: generate it again first.`,
         );
       }
       prevOff = off;

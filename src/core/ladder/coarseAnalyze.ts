@@ -29,7 +29,7 @@ import { serializeMesh } from "@/utils/meshParser";
 import { drawText, textWidth } from "../annotate";
 import { detectQuad, nameCorners } from "../corners";
 import { roundTo } from "../deltas";
-import { applyHomography, solveHomography, type SheetCorners } from "../geometry";
+import { applyHomography, solveHomography, type Point, type SheetCorners } from "../geometry";
 import { boxBlur, createImage, luma, type RgbaImage } from "../image";
 import { rectify } from "../rectify";
 import type { PhotoMode } from "../types";
@@ -49,6 +49,8 @@ export const COARSE_PARTIAL_SCORE = 1;
 export const COARSE_NO_CHANGE = 0.025;
 /** A coarse result below this confidence is uncertain (no global change recommended). */
 export const COARSE_MIN_CONFIDENCE = 0.25;
+/** Auto-detected outline vs the block: opposite edges and the aspect ratio must agree within 15%. */
+export const OUTLINE_TOLERANCE = 0.85;
 
 export type CoarsePatchState = "present" | "partial" | "missing";
 
@@ -63,6 +65,8 @@ export interface CoarsePatchScore {
   score: number;
   gap: number;
   ridge: number;
+  /** Left out of the fit: missing or torn below a patch that reads right or too close (nozzle too close: welded or torn, not "too high"). */
+  ignored?: true;
 }
 
 export interface CoarseAction {
@@ -218,6 +222,30 @@ function orientationScores(L: Float32Array, S: number, layout: CoarseLayout, lv:
   return FLIPS.map((f) => b(flipRect(layout, nIn, f)) - b(flipRect(layout, ref, f)));
 }
 
+/** Why the auto-detected outline is not the block (null when it fits): side ratios and aspect within 15%. */
+function outlineMismatch(layout: CoarseLayout, c: SheetCorners): string | null {
+  const d = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y);
+  const top = d(c.backLeft, c.backRight);
+  const bottom = d(c.frontLeft, c.frontRight);
+  const left = d(c.backLeft, c.frontLeft);
+  const right = d(c.backRight, c.frontRight);
+  const ratio = (a: number, b: number) => Math.min(a, b) / Math.max(a, b);
+  const want = (layout.block.x1 - layout.block.x0) / (layout.block.y1 - layout.block.y0);
+  const got = (top + bottom) / (left + right);
+  if (ratio(top, bottom) < OUTLINE_TOLERANCE) return `front and back edges differ ${Math.round((1 - ratio(top, bottom)) * 100)}%`;
+  if (ratio(left, right) < OUTLINE_TOLERANCE) return `left and right edges differ ${Math.round((1 - ratio(left, right)) * 100)}%`;
+  if (ratio(got, want) < OUTLINE_TOLERANCE) return `width/height ${got.toFixed(2)}, the block is ${want.toFixed(2)}`;
+  return null;
+}
+
+/** The rank-0 patch itself (outside its notch) is plastic in this orientation: an empty cell is no fiducial. */
+function fiducialPatchPresent(L: Float32Array, S: number, layout: CoarseLayout, lv: { bg: number; plastic: number }, f: (typeof FLIPS)[number]) {
+  const p0 = layout.patches[0].rect;
+  const ref = inset({ x0: p0.x0, x1: p0.x1, y0: p0.y0, y1: layout.notch.y0 }, 0.2);
+  const b = (median(windowValues(L, S, px(layout, flipRect(layout, ref, f), S), 2)) - lv.plastic) / (lv.bg - lv.plastic);
+  return b < 0.35;
+}
+
 export function analyzeCoarse(input: CoarseAnalyzeInput, encodePng?: (img: RgbaImage) => Uint8Array): CoarseAnalysis {
   const { image, layout, mode } = input;
   let corners: SheetCorners;
@@ -239,6 +267,7 @@ export function analyzeCoarse(input: CoarseAnalyzeInput, encodePng?: (img: RgbaI
     corners = nameCorners(quad, image.width, image.height, input.rotation ?? 0, input.flip ?? false);
     cornersSource = "auto";
   }
+  const outline = cornersSource === "auto" ? outlineMismatch(layout, corners) : null;
 
   const S = COARSE_ANALYSIS_SIZE;
   let rect = rectify(image, areaCorners(layout, corners), S);
@@ -249,25 +278,50 @@ export function analyzeCoarse(input: CoarseAnalyzeInput, encodePng?: (img: RgbaI
   const order = os.map((v, i) => [v, i] as const).sort((a, b) => b[0] - a[0]);
   let flipped: (typeof FLIPS)[number] = "none";
   let note: string | null = null;
-  if (order[0][1] !== 0 && order[0][0] >= 0.5 && order[0][0] - Math.max(os[0], order[1][0]) >= 0.3) {
+  const fid = (f: number) => os[f] >= 0.5 && os[f] - Math.max(...os.filter((_, i) => i !== f)) >= 0.3 && fiducialPatchPresent(L, S, layout, lv, FLIPS[f]);
+  if (order[0][1] !== 0 && fid(order[0][1])) {
     flipped = FLIPS[order[0][1]];
     corners = flipCorners(corners, flipped);
     rect = rectify(image, areaCorners(layout, corners), S);
     L = luma(rect);
     lv = levels(L, S, layout);
     note = `the fiducial (missing inner corner of the front-left, lowest-offset patch) was found ${flipped === "xy" ? "rotated 180°" : `mirrored (${flipped})`}; corrected`;
-  } else if (!(os[0] >= 0.5)) {
+  }
+  const fiducialFound = flipped !== "none" || fid(0);
+  if (!fiducialFound) {
     note = "the fiducial (missing inner corner of the front-left, lowest-offset patch) was not clearly found: the orientation is taken as given (front at the bottom)";
   }
   const contrast = Math.min(1, Math.abs(lv.bg - lv.plastic) / Math.max(1, Math.max(lv.bg, lv.plastic)));
 
   const patches = scorePatches(L, S, layout, lv);
-  const offsets = patches.map((p) => p.offset);
-  const scores = patches.map((p) => p.score);
-  const step = (offsets[offsets.length - 1] - offsets[0]) / (offsets.length - 1);
-  let c = zoneCrossing(offsets, scores, step, LADDER_DEADBAND);
+  // A missing or torn patch reads as "too high" only above every patch that reads right or too close:
+  // below one, the nozzle was too close (nothing came out, or it welded and tore when peeled).
+  const notTooHigh = patches.filter((p) => p.state === "present" && p.score < LADDER_DEADBAND).map((p) => p.offset);
+  const lowestRight = notTooHigh.length ? Math.max(...notTooHigh) : -Infinity;
+  for (const p of patches) if (p.state !== "present" && p.offset < lowestRight) p.ignored = true;
+  const used = patches.filter((p) => !p.ignored);
+  const offsets = used.map((p) => p.offset);
+  const scores = used.map((p) => p.score);
+  const all = layout.patches.map((p) => p.offset);
+  const step = (all[all.length - 1] - all[0]) / (all.length - 1);
+  let c = used.length >= 3 ? zoneCrossing(offsets, scores, step, LADDER_DEADBAND) : { delta: 0, status: "uncertain" as ZoneStatus, twoSided: false, confidence: 0, residual: 0 };
   const notes: string[] = [];
   if (note) notes.push(note);
+  const ignored = patches.filter((p) => p.ignored);
+  if (ignored.length)
+    notes.push(
+      `${ignored.map((p) => p.name).join(", ")} missing or torn below patches that read right or too close: the nozzle may be too CLOSE (nothing came out, or the patch welded to the bed and tore); left out of the fit`,
+    );
+  // Automatic corners are trusted only when the outline has the block's shape and the fiducial was found:
+  // a missing corner patch shrinks the outline, a missing fiducial leaves the orientation open.
+  let forceUncertain = false;
+  if (outline) {
+    forceUncertain = true;
+    notes.push(`the outline found in the photo does not match the patch block (${outline}): a corner patch is missing, the photo is rotated, or something else is in view; pass the corners of the block (and rotation)`);
+  } else if (cornersSource === "auto" && !fiducialFound) {
+    forceUncertain = true;
+    notes.push("with automatic corners the orientation must come from the fiducial: pass the corners of the block (front-left = the lowest-offset patch)");
+  }
   // Nothing printed seen at all: every patch failed (far too high) or the photo/corners are wrong.
   if (contrast < 0.08) {
     c = { delta: offsets[0], status: "uncertain", twoSided: false, confidence: 0, residual: 0 };
@@ -279,8 +333,7 @@ export function analyzeCoarse(input: CoarseAnalyzeInput, encodePng?: (img: RgbaI
     confidence = round2(confidence * 0.5);
     notes.push(`corner patch(es) ${cornerMissing.map((p) => p.name).join(", ")} missing: automatic corners may be off; pass the corners of the block if the result looks wrong`);
   }
-  let status: ZoneStatus = c.status === "ok" && confidence < COARSE_MIN_CONFIDENCE ? "uncertain" : c.status;
-  if (c.status === "out_of_range") status = "out_of_range";
+  const status: ZoneStatus = forceUncertain || confidence < COARSE_MIN_CONFIDENCE ? "uncertain" : c.status;
   const best = status === "uncertain" ? 0 : roundTo(c.delta, 0.005);
   const atLeast = status === "out_of_range";
   const nozzle: CoarseAnalysis["nozzle"] = status === "uncertain" ? "unknown" : Math.abs(best) < COARSE_NO_CHANGE && !atLeast ? "ok" : best < 0 ? "too_high" : "too_close";
@@ -291,7 +344,7 @@ export function analyzeCoarse(input: CoarseAnalyzeInput, encodePng?: (img: RgbaI
   else if (nozzle === "ok") text = `The global Z is within ±${COARSE_NO_CHANGE} mm (best patch ${sign(best)} mm): no global change; go on with the fine ladder (generate_ladder_test).`;
   else
     text =
-      `The nozzle is too ${nozzle === "too_high" ? "HIGH (too far from the bed)" : "CLOSE to the bed"} by ${atLeast ? "at least " : "about "}${Math.abs(best).toFixed(3)} mm. ` +
+      `The nozzle is too ${nozzle === "too_high" ? "HIGH (too far from the bed)" : "CLOSE to the bed"} ${atLeast && Math.abs(best) < 0.005 ? "beyond the tested offsets (widen the range toward " + (nozzle === "too_high" ? "lower" : "higher") + " offsets)" : `by ${atLeast ? "at least " : "about "}${Math.abs(best).toFixed(3)} mm`}. ` +
       `Apply ${sign(correction)} mm globally, one of: [stepper_z] position_endstop ${sign(-correction)} mm (raising position_endstop lowers the nozzle; SAVE/RESTART, then home); ` +
       `or shift every point of the bed mesh by ${sign(correction)} mm (apply_mesh with the returned mesh); or SET_GCODE_OFFSET Z_ADJUST=${correction.toFixed(3)} for a quick check. ` +
       (atLeast
@@ -301,8 +354,8 @@ export function analyzeCoarse(input: CoarseAnalyzeInput, encodePng?: (img: RgbaI
   if (input.mesh && correction !== 0) {
     meshOut = serializeMesh({ ...input.mesh, points: input.mesh.points.map((row) => row.map((v) => Number((v + correction).toFixed(6)))) });
   }
-  const missing = patches.filter((p) => p.state !== "present").length;
-  if (missing) notes.push(`${missing} patch(es) missing or detached (read as too high): ${patches.filter((p) => p.state !== "present").map((p) => `${p.name} ${p.state}`).join(", ")}`);
+  const missing = patches.filter((p) => p.state !== "present" && !p.ignored);
+  if (missing.length) notes.push(`${missing.length} patch(es) missing or detached (read as too high): ${missing.map((p) => `${p.name} ${p.state}`).join(", ")}`);
   const result: CoarseAnalysis = {
     bestOffset: best,
     status,

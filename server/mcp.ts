@@ -278,7 +278,7 @@ export function createMcpServer(
     {
       title: "Generate the coarse Z test (3MF + layout)",
       description: [
-        "Print 1 of the staged calibration (coarse -> ladder -> verify, at most 3 prints): measures the printer's GLOBAL Z error over a wide range in one quick (~5 min), fail-safe print.",
+        "Print 1 of the staged calibration (coarse -> ladder -> verify, at most 3 prints): measures the printer's GLOBAL Z error over a wide range in one quick (~3 min), fail-safe print.",
         `Independent single-layer patches with gaps (no frame), in the bed centre, one per offset (default ${JSON.stringify(DEFAULT_COARSE.offsets)} mm relative to the current Z; asymmetric because a too-low nozzle still sticks, a too-high one destroys prints), printed from the lowest offset to the highest.`,
         "The four corner patches are the four lowest offsets (most likely to stick: they define the photo outline); the lowest one, front-left, misses its inner corner (orientation fiducial).",
         `Default layer ${DEFAULT_COARSE.layerHeight} mm so the lowest patch is commanded at least 0.08 mm above the bed (layer + lowest offset ≥ 0.08; |offset| ≤ ${COARSE_MAX_OFFSET}).`,
@@ -342,7 +342,7 @@ export function createMcpServer(
           .object({ frontLeft: point, frontRight: point, backRight: point, backLeft: point })
           .optional()
           .describe("Image pixels of the block's outer corners (outer corners of the four corner patches), named by bed position. Required on-bed."),
-        rotation: z.number().optional().describe("Automatic corners: clockwise degrees (0/90/180/270) that put the bed front at the bottom of the photo."),
+        rotation: z.union([z.literal(0), z.literal(90), z.literal(180), z.literal(270)]).optional().describe("Automatic corners: clockwise degrees (0/90/180/270) that put the bed front at the bottom of the photo."),
         flip: z.boolean().optional().describe("Automatic corners: the photo is mirrored left/right."),
       },
     },
