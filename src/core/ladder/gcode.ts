@@ -508,16 +508,17 @@ export function prepareLadderGcode(gcode: string, layout: OffsetLayout, opts: Pr
     straight[i] = cls.straightAbs ? 1 : 0;
     absZ[i] = cls.zAbs ? 1 : 0;
     if (cls.z !== null) zNom[i] = movesXY(lines[i]) ? (zStart === null ? NaN : Math.min(zStart, cls.z)) : cls.z;
-    if (kinds[i] === "extrude" && cls.z !== null) {
-      if (segOf[i] >= 0) patchTop = Math.max(patchTop, um(cls.z) + um(byName.get(normalizeLabel(segments[segOf[i]].name))!.offset));
-      else otherTop = Math.max(otherTop, um(cls.z));
-      if (segOf[i] >= 0 || i > firstLayerChange) slopeTop = Math.max(slopeTop, segOf[i] >= 0 ? patchTop : um(cls.z));
-      // The higher end of the line: a purge that slopes down is that high at its start.
-      else purge.add(i > 0 ? posX[i - 1] : null, i > 0 ? posY[i - 1] : null, posX[i], posY[i], um(Math.max(cls.z, zStart ?? cls.z)), lines[i]);
+    // An extrusion's top is the higher end of its line: one that slopes down is that high at its start.
+    const zHigh = cls.z === null ? null : Math.max(cls.z, zStart ?? cls.z);
+    if (kinds[i] === "extrude" && zHigh !== null) {
+      if (segOf[i] >= 0) patchTop = Math.max(patchTop, um(zHigh) + um(byName.get(normalizeLabel(segments[segOf[i]].name))!.offset));
+      else otherTop = Math.max(otherTop, um(zHigh));
+      if (segOf[i] >= 0 || i > firstLayerChange) slopeTop = Math.max(slopeTop, segOf[i] >= 0 ? patchTop : um(zHigh));
+      else purge.add(i > 0 ? posX[i - 1] : null, i > 0 ? posY[i - 1] : null, posX[i], posY[i], um(zHigh), lines[i]);
     }
     if (cls.zSet) zAt[i] = cls.z ?? -Infinity;
-    if (kinds[i] === "extrude" && cls.z !== null) maxZ = Math.max(maxZ, cls.z);
-    if (kinds[i] === "extrude" && segOf[i] >= 0 && cls.z !== null) maxPatchZ = Math.max(maxPatchZ, cls.z);
+    if (kinds[i] === "extrude" && zHigh !== null) maxZ = Math.max(maxZ, zHigh);
+    if (kinds[i] === "extrude" && segOf[i] >= 0 && zHigh !== null) maxPatchZ = Math.max(maxPatchZ, zHigh);
     if (firstLayerZ === null && kinds[i] === "extrude" && segOf[i] >= 0) firstLayerZ = cls.z;
   }
   // After the first patch nothing else may change the G-code offset: our
@@ -986,12 +987,22 @@ export function prepareLadderGcode(gcode: string, layout: OffsetLayout, opts: Pr
     for (let i = 0; i < first; i++) {
       if (kinds[i] === "extrude") {
         at = i;
-        // Before the slicer's moves that lead into it (travel, Z move, unretract, comments): soaking
-        // after them would leave the nozzle 0.2 mm over the plate, primed, for the whole soak.
+        // Before the slicer's moves that lead into it (travel, unretract, E reset, a Z move DOWN from a
+        // known height, comments): soaking after them would leave the nozzle 0.2 mm over the plate,
+        // primed, for the whole soak. Never back past a Z move up or from an unknown height (after G28
+        // the nozzle may rest on the plate), a label, ;LAYER_CHANGE or any other command.
         while (at > 0) {
-          const prevLine = lines[at - 1];
-          const code = parseCmd(prevLine).code;
-          const lead = code === "" ? !LAYER_CHANGE.test(prevLine) && !/^\s*;\s*(printing object|stop printing object)/i.test(prevLine) : (code === "G0" || code === "G1") && kinds[at - 1] !== "extrude";
+          const j = at - 1;
+          const cmd = parseCmd(lines[j]);
+          let lead: boolean;
+          if (cmd.code === "") lead = !LAYER_CHANGE.test(lines[j]) && !/^\s*;\s*(printing object|stop printing object)/i.test(lines[j]);
+          else if (cmd.code === "M82" || cmd.code === "M83") lead = true;
+          else if (cmd.code === "G92") lead = cmd.params.size > 0 && [...cmd.params.keys()].every((k) => k === "E");
+          else if ((cmd.code === "G0" || cmd.code === "G1") && kinds[j] !== "extrude") {
+            const zFrom = zBefore[j];
+            const zTo = j + 1 < zBefore.length ? zBefore[j + 1] : NaN;
+            lead = !cmd.params.has("Z") || (Number.isFinite(zFrom) && Number.isFinite(zTo) && zFrom >= zTo);
+          } else lead = false;
           if (!lead) break;
           at--;
         }
@@ -1153,6 +1164,8 @@ export function checkSimulation(gcode: string, layout: OffsetLayout, format: Lab
   for (let li = 0; li < all.length; li++) {
     const l = all[li];
     let tagged = false;
+    /** The kind a tagged move says it is (checked against what it does). */
+    let slopeLabel = "";
     if (l.includes(LADDER_TAG)) {
       if (l.startsWith(LADDER_TAG)) continue; // header comment
       if (ended) fail("ladder line after the final reset", l);
@@ -1181,7 +1194,10 @@ export function checkSimulation(gcode: string, layout: OffsetLayout, format: Lab
         if (patchSeen) fail("heat soak line after printing started", l);
         continue;
       }
-      if (!/^G1 X[-\d.]+ Y[-\d.]+( Z[-\d.]+)?( F\d+(\.\d+)?)? ;/.test(l)) throw new Error(`Malformed ladder line: ${l}`);
+      // Exactly what the planner writes: a slope start (no Z), a climb or a descend (with Z).
+      const g = /^G1 X-?\d+(?:\.\d+)? Y-?\d+(?:\.\d+)?( Z-?\d+\.\d{3})?( F\d+(?:\.\d+)?)? ; klipper-bed-mesh ladder (climb|descend|slope start)$/.exec(l);
+      if (!g || (g[3] === "slope start") !== !g[1]) throw new Error(`Malformed ladder line: ${l}`);
+      slopeLabel = g[3];
       tagged = true;
     }
     const start = format === "exclude_object" ? EXCL_START.exec(l) : CMT_START.exec(l);
@@ -1216,7 +1232,7 @@ export function checkSimulation(gcode: string, layout: OffsetLayout, format: Lab
     if (!tagged) ref.classify(l);
     const before = zStart === null ? null : um(zStart) + applied;
     const kind = cls.classify(l);
-    if (tagged && / climb$/.test(l)) {
+    if (slopeLabel === "climb") {
       // A climb stands in for the start of the slicer's next move: it starts where the slicer's lines
       // put the nozzle, ends on that move's line (no further than its end) at the slicer's own Z, so
       // the travel after it runs at that Z + the lift.
@@ -1237,6 +1253,7 @@ export function checkSimulation(gcode: string, layout: OffsetLayout, format: Lab
       const off = (a: number | null, b: number | null) => (a === null) !== (b === null) || (a !== null && b !== null && Math.abs(a - b) > 0.0005);
       if (off(xStart, refX) || off(yStart, refY) || off(zStart, refZ)) fail(`extrusion starts at X${xStart} Y${yStart} Z${zStart}, the slicer's lines put it at X${refX} Y${refY} Z${refZ}`, l);
     }
+    const pendingBefore = pending;
     if (pending) {
       // An extrusion never applies an offset change: it would print on a slant.
       if (kind === "extrude") fail("offset change without MOVE applied by an extrusion (it would print on a slant)", l);
@@ -1270,16 +1287,18 @@ export function checkSimulation(gcode: string, layout: OffsetLayout, format: Lab
       fail("the slope down does not end at the start of the next extrusion", l);
     }
     if (kind === "extrude") labelSinceExtrusion = false;
-    if (kind === "extrude" && cls.z !== null) {
-      if (inside) patchTopUm = Math.max(patchTopUm, um(cls.z) + inside.value);
-      else otherTopUm = Math.max(otherTopUm, um(cls.z));
-      if (inside || layerSeen || !hasLayerChange) slopeTopUm = Math.max(slopeTopUm, um(cls.z) + (inside ? inside.value : 0));
-      else purge.add(xStart, yStart, cls.x, cls.y, um(Math.max(cls.z, zStart ?? cls.z)) + applied, l);
+    // An extrusion's top is the higher end of its line.
+    const zHigh = cls.z === null ? null : Math.max(cls.z, zStart ?? cls.z);
+    if (kind === "extrude" && zHigh !== null) {
+      if (inside) patchTopUm = Math.max(patchTopUm, um(zHigh) + inside.value);
+      else otherTopUm = Math.max(otherTopUm, um(zHigh));
+      if (inside || layerSeen || !hasLayerChange) slopeTopUm = Math.max(slopeTopUm, um(zHigh) + (inside ? inside.value : 0));
+      else purge.add(xStart, yStart, cls.x, cls.y, um(zHigh) + applied, l);
     }
     if (kind === "extrude") {
       travelled = 0;
       // Physical top: a patch at up to its Z + the lift, anything else at its Z.
-      if (cls.z !== null) topUm = Math.max(topUm ?? -Infinity, um(cls.z) + (inside ? liftUm : 0));
+      if (zHigh !== null) topUm = Math.max(topUm ?? -Infinity, um(zHigh) + (inside ? liftUm : 0));
       n++;
       descending = false;
       const want = inside ? inside.value : 0;
@@ -1303,7 +1322,10 @@ export function checkSimulation(gcode: string, layout: OffsetLayout, format: Lab
       // A Z-only move that applies a lowering where the nozzle stands.
       if (cls.zSet && !movedAway && before !== null && after !== null && after < before && applied < lastPrinted) fail("nozzle lowered in place below what was just printed (no travel away first)", l);
     } else if (kind === "travel") {
+      if (slopeLabel === "climb" && !(after !== null && before !== null && after > before)) fail("climb that does not go up", l);
+      if (slopeLabel === "descend" && !(pendingBefore || descending)) fail("descend move outside a slope down", l);
       if (tagged && cls.zSet && before !== null && after !== null && after !== before) {
+        if ((after > before) !== (slopeLabel === "climb")) fail(`tagged ${slopeLabel} move goes ${after > before ? "up" : "down"}`, l);
         if (after > before) {
           // Climb: in the first wipe right after an extrusion (over what was just printed), or
           // starting at or above everything printed so far, before any object label; it ends at the lift.

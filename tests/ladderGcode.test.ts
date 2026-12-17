@@ -1333,10 +1333,10 @@ describe("v1.5.3 council round 1 (Opus)", () => {
       const purge = lines.findIndex((l) => l.includes("; purge"));
       expect(soak).toBeGreaterThan(lines.findIndex((l) => l.startsWith("START_PRINT")));
       expect(soak).toBeLessThan(purge);
-      // Before the travel, Z move and unretract that lead into the purge: only those lie in between.
-      expect(soak).toBeLessThan(lines.indexOf("G1 Z.2 F720"));
-      expect(soak).toBeGreaterThan(lines.indexOf(";LAYER_CHANGE"));
-      for (const l of lines.slice(soak, purge).filter((q) => !q.includes(LADDER_TAG))) expect(l).toMatch(/^(;|G1 [XYZF][^E]*$)/);
+      // Before the travel that leads into the purge, but not before "G1 Z.2": the height before it is
+      // unknown (council round 4: never back past a Z move from an unknown height).
+      expect(soak).toBeGreaterThan(lines.indexOf("G1 Z.2 F720"));
+      for (const l of lines.slice(soak, purge).filter((q) => !q.includes(LADDER_TAG))) expect(l).toMatch(/^(;|G1 [XYF][^EZ]*$)/);
       assertSafe(r.gcode, layout, Math.round(r.lift * 1000));
     }
     // Without anything extruded before the first object, it stays before the first object.
@@ -1562,9 +1562,75 @@ describe("v1.5.3 council round 3", () => {
       const g = fakeGcode(layout, fmt, { names: ascending }).replace("\nG1 X65 E15 F400 ; purge", "\nG1 X0 Y-1\nG1 E.8 F1800");
       const lines = prepareLadderGcode(g, layout, { failSafe: true, heatSoakMinutes: 1 }).gcode.split("\n");
       const soak = lines.findIndex((l) => l.startsWith("M104 S150") && l.includes(LADDER_TAG));
-      expect(soak).toBeGreaterThan(lines.indexOf(";LAYER_CHANGE"));
-      expect(soak).toBeLessThan(lines.indexOf("G1 Z.2 F720"));
+      expect(soak).toBeGreaterThan(lines.indexOf("G1 Z.2 F720")); // from an unknown height: not crossed
+      expect(soak).toBeLessThan(lines.indexOf("G1 X0 Y-2 F1000"));
       expect(soak).toBeLessThan(lines.indexOf("G1 E.8 F1800"));
     }
+  });
+});
+
+describe("v1.5.3 council round 4", () => {
+  const ascending = [...layout.patches].sort((a, b) => a.offset - b.offset).map((p) => p.name);
+  const src = fakeGcode(layout, "exclude", { names: ascending });
+  const real = validateLayout(JSON.parse(fixtureText("ladder-small-v153-layout.json")));
+  const realSrc = fixtureText("ladder-small-v153-orca-exclude.gcode");
+  const offsetLiftOf = (l: LadderLayout) => Math.max(0, ...l.patches.map((p) => Math.round(p.offset * 1000)));
+  const prepared = prepareLadderGcode(realSrc, real, { failSafe: true });
+  const check = (g: string) => checkSimulation(g, real, "exclude_object", Math.round(prepared.lift * 1000), offsetLiftOf(real));
+  const soakAt = (g: string, l: LadderLayout = layout) => {
+    const lines = prepareLadderGcode(g, l, { failSafe: true, heatSoakMinutes: 15 }).gcode.split("\n");
+    return { lines, at: lines.findIndex((q) => /^M104 S\d+ ; klipper-bed-mesh ladder heat soak/.test(q)) };
+  };
+
+  it("any extrusion that slopes down counts at its higher end (not only the purge)", () => {
+    const g = src.replace(";LAYER_CHANGE\n;Z:0.2\n", ";LAYER_CHANGE\n;Z:0.2\nG1 X30 Y-1 Z0.5 F3000\nG1 X30 Y78 Z0.14 E15 F400\n");
+    const r = prepareLadderGcode(g, layout, { failSafe: true });
+    let z = 0;
+    let n = 0;
+    for (const { line, offsetUm } of simulate(r.gcode)) {
+      const m = /^G[01]\b([^;]*)/.exec(line);
+      if (!m) continue;
+      const pz = z;
+      const t = /Z(-?[\d.]+)/.exec(m[1]);
+      z = t ? Number(t[1]) : z;
+      if (!line.includes(LADDER_TAG) || !t) continue;
+      expect(Math.round(Math.min(pz, z) * 1000) + offsetUm).toBeGreaterThanOrEqual(500);
+      n++;
+    }
+    expect(n).toBeGreaterThan(0);
+  });
+
+  it("checker: tagged moves must say exactly what they are, and do it", () => {
+    const lines = prepared.gcode.split("\n");
+    const k = lines.findIndex((l) => /ladder climb$/.test(l));
+    const z = Number(/Z([-\d.]+)/.exec(lines[k])![1]);
+    const spaced = [...lines];
+    spaced[k] = spaced[k].replace(/Z[-\d.]+/, `Z${(z - 0.519).toFixed(3)}`) + " ";
+    expect(() => check(spaced.join("\n"))).toThrow(/Malformed/);
+    // A climb relabelled "descend" (up, but not pinned as a climb) is refused.
+    const relabel = [...lines];
+    relabel[k] = relabel[k].replace(/ climb$/, " descend");
+    expect(() => check(relabel.join("\n"))).toThrow();
+    // A descend move that goes up is refused.
+    const d = lines.findIndex((l) => /ladder descend$/.test(l));
+    const up = [...lines];
+    up[d] = up[d].replace(/Z([-\d.]+)/, (_m, v) => `Z${(Number(v) + 1).toFixed(3)}`);
+    expect(() => check(up.join("\n"))).toThrow();
+  });
+
+  it("heat soak never backs past a Z raise or a move from an unknown height (after G28)", () => {
+    // Cura/Creality style: G28, G92 E0, G1 Z2, then down to the purge start.
+    const cura = src.replace("START_PRINT BED=60 EXTRUDER=210", "M109 S210\nG28\nG92 E0\nG1 Z2.0 F3000\nG1 X0 Y-2 Z0.35 F5000\nG1 X60 Y-2 E10 F400 ; cura purge");
+    let { lines, at } = soakAt(cura);
+    expect(at).toBeGreaterThan(lines.indexOf("G1 Z2.0 F3000"));
+    expect(at).toBeLessThan(lines.indexOf("G1 X0 Y-2 Z0.35 F5000"));
+    // No G92: G28, M109, X/Y, Z0.35 from an unknown height.
+    const plain = src.replace("START_PRINT BED=60 EXTRUDER=210", "G28\nM109 S210\nG1 X0 Y-2\nG1 Z0.35\nG1 X60 Y-2 E10 F400 ; plain purge");
+    ({ lines, at } = soakAt(plain));
+    expect(at).toBeGreaterThan(lines.indexOf("G1 Z0.35"));
+    // The real Vyper start G-code: back past G92 E0, Z0.35 (down from Z5) and the move to the purge start.
+    ({ lines, at } = soakAt(realSrc, real));
+    expect(at).toBeGreaterThan(lines.findIndex((q) => q.startsWith("G1 Z5 F1000")));
+    expect(at).toBeLessThan(lines.findIndex((q) => q.startsWith("G1 X0 Y-2 F1000")));
   });
 });
