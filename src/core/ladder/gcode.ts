@@ -581,6 +581,9 @@ export function prepareLadderGcode(gcode: string, layout: OffsetLayout, opts: Pr
     // the next kept move as one straight line from the last printed point.
     let travelsClear = firstFree >= 0;
     for (let i = firstFree; travelsClear && i >= 0 && i <= lastTravel; i++) if (kinds[i] === "travel" && (labelSinceExtrusion[i] || !clearsAll(i, cur))) travelsClear = false;
+    // Fail-safe: a travel is lifted even where it clears every patch (the frame's layer 2). On the
+    // first real 245 mm print the band curled up and the frame's layer 2 caught it.
+    if (failSafe) travelsClear = false;
     if (firstFree >= 0 && !samePatch && patchSeen && !endDone && !travelsClear) {
       // Lift before the next object's start label if there is one before the
       // travel: if that object is excluded at runtime, Klipper drops the moves

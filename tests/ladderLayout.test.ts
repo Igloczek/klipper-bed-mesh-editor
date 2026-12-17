@@ -68,7 +68,7 @@ describe("Latin squares", () => {
 });
 
 describe("ladder layout without the frame (v1.1 geometry: 4×4 zones of 5×5 patches)", () => {
-  const V11 = { zonesX: 4, zonesY: 4, offsets: [-0.08, -0.04, 0, 0.04, 0.08], frame: false };
+  const V11 = { zonesX: 4, zonesY: 4, offsets: [-0.08, -0.04, 0, 0.04, 0.08], frame: false, margin: 0.5 };
   const l = generateLayout({ bedX: 245, bedY: 245, ...V11 });
   it("covers the bed with touching patches in square zones", () => {
     expect(l.patches.length).toBe(400);
@@ -157,7 +157,7 @@ describe("ladder layout without the frame (v1.1 geometry: 4×4 zones of 5×5 pat
 
 describe("ladder layout with the binding frame (default)", () => {
   // v1.2 geometry (4×4 zones of 5×5 patches, 0.9 mm strips, 1.8 mm ribs): the frame's invariants hold for any widths.
-  const V12 = { zonesX: 4, zonesY: 4, offsets: [-0.08, -0.04, 0, 0.04, 0.08], strip: 0.9, rib: 1.8 };
+  const V12 = { zonesX: 4, zonesY: 4, offsets: [-0.08, -0.04, 0, 0.04, 0.08], strip: 0.9, rib: 1.8, margin: 0.5, bandCut: 0 };
   const l = generateLayout({ bedX: 245, bedY: 245, ...V12 });
   const f = l.frame!;
   const { strip, rib, band } = l.params;
@@ -184,13 +184,16 @@ describe("ladder layout with the binding frame (default)", () => {
     expect(() => generateLayout({ bedX: 245, bedY: 245, patchSize: 8.1 })).toThrow(/clear of/);
     expect(() => generateLayout({ bedX: 245, bedY: 245, patchSize: 8.2 })).not.toThrow();
   });
-  it("v1.3 defaults: 3×3 zones of 4×4 patches on a 245 mm bed, 0.4 mm strips, 1.2 mm ribs (0.4 mm on each patch edge)", () => {
+  it("v1.5.1 defaults: 3×3 zones of 4×4 patches on a 245 mm bed, 0.4 mm strips, 1.2 mm ribs (0.4 mm on each patch edge), 5 mm margin, cut band", () => {
     const d = generateLayout({ bedX: 245, bedY: 245 });
-    expect(d.params).toMatchObject({ zonesX: 3, zonesY: 3, offsets: [-0.06, -0.02, 0.02, 0.06], strip: 0.4, rib: 1.2, band: 3.5, frame: true });
+    expect(d.params).toMatchObject({ zonesX: 3, zonesY: 3, offsets: [-0.06, -0.02, 0.02, 0.06], strip: 0.4, rib: 1.2, band: 3.5, frame: true, margin: 5, bandCut: 0.8 });
     expect(d.patches.length).toBe(144);
-    expect(d.patch).toBe(19.75);
+    expect(d.patch).toBe(19);
+    expect(d.sheet).toEqual({ x0: 5, y0: 5, x1: 240, y1: 240 });
+    // v1.3 geometry with the old margin and a continuous band.
+    expect(generateLayout({ bedX: 245, bedY: 245, margin: 0.5, bandCut: 0 }).patch).toBe(19.75);
     expect((d.params.rib - d.params.strip) / 2).toBeCloseTo(0.4, 9);
-    expect(d.patch - d.params.rib).toBeGreaterThan(18);
+    expect(d.patch - d.params.rib).toBeGreaterThan(17.5);
   });
   it("is on by default: band around the block, patches sized to leave room for it", () => {
     expect(generateLayout({ bedX: 245, bedY: 245 }).params.frame).toBe(true);
@@ -257,6 +260,78 @@ describe("ladder layout with the binding frame (default)", () => {
     expect(vol).toBeCloseTo(l.params.layerHeight * (unionArea(f.layer1) + unionArea(f.layer2)), 1);
     expect(Math.min(...verts.map((v) => v[2]))).toBe(0);
     expect(Math.max(...verts.map((v) => v[2]))).toBeCloseTo(f.height, 9);
+  });
+});
+
+describe("fail-safe band (v1.5.1 default): cut across on both layers, staggered", () => {
+  const l = generateLayout({ bedX: 245, bedY: 245 });
+  const f = l.frame!;
+  const cuts = f.bandCuts!;
+  const cutW = l.params.bandCut;
+  const bandRects = (rs: typeof f.layer1) => rs.filter((r) => r.x0 < l.block.x0 || r.x1 > l.block.x1 || r.y0 < l.block.y0 || r.y1 > l.block.y1);
+  it("one cut per patch cell on each side and layer (4 sides × 12 cells), each across the whole band", () => {
+    expect(cuts.layer1.length).toBe(4 * 12);
+    expect(cuts.layer2.length).toBe(4 * 12);
+    for (const c of [...cuts.layer1, ...cuts.layer2]) expect(Math.min(c.x1 - c.x0, c.y1 - c.y0)).toBeCloseTo(cutW, 6);
+    for (const c of cuts.layer1) {
+      for (const r of f.layer1) expect(overlaps(c, r)).toBe(false);
+      expect(Math.max(c.x1 - c.x0, c.y1 - c.y0)).toBeCloseTo(l.params.band, 6); // sheet edge to block edge
+    }
+    for (const c of cuts.layer2) for (const r of f.layer2) expect(overlaps(c, r)).toBe(false);
+  });
+  it("no band piece is longer than a cell + the band (the failed print: 243 mm loops)", () => {
+    for (const r of [...bandRects(f.layer1), ...bandRects(f.layer2)]) {
+      expect(Math.max(r.x1 - r.x0, r.y1 - r.y0)).toBeLessThanOrEqual(l.patch + l.params.band + l.params.rib / 2 + 1e-6);
+    }
+  });
+  it("the layers overlap at every cut (one piece when peeled) and the outline keeps at least one layer everywhere", () => {
+    for (const c of cuts.layer1) {
+      const m = { x: (c.x0 + c.x1) / 2, y: (c.y0 + c.y1) / 2 };
+      expect(contains(f.layer2, m.x, m.y)).toBe(true);
+    }
+    for (const c of cuts.layer2) {
+      // The part of a layer-2 cut over the band (not over the outer patch edge) has layer 1 below.
+      const inBand = { x0: Math.max(c.x0, l.sheet.x0), y0: Math.max(c.y0, l.sheet.y0), x1: Math.min(c.x1, l.sheet.x1), y1: Math.min(c.y1, l.sheet.y1) };
+      const m = c.x1 - c.x0 < c.y1 - c.y0 ? { x: (c.x0 + c.x1) / 2, y: c.y0 < l.block.y0 ? (l.sheet.y0 + l.block.y0) / 2 : (l.block.y1 + l.sheet.y1) / 2 } : { x: c.x0 < l.block.x0 ? (l.sheet.x0 + l.block.x0) / 2 : (l.block.x1 + l.sheet.x1) / 2, y: (c.y0 + c.y1) / 2 };
+      expect(contains(f.layer1, m.x, m.y)).toBe(true);
+      expect(inBand.x1).toBeGreaterThan(inBand.x0);
+    }
+    // Layer-1 and layer-2 cuts never meet (bricks), and no cut touches a seam strip or rib.
+    for (const a of cuts.layer1) for (const b of cuts.layer2) expect(overlaps(a, { x0: b.x0 - 2, y0: b.y0 - 2, x1: b.x1 + 2, y1: b.y1 + 2 })).toBe(false);
+    // Every point of the band strip along each edge is printed on at least one layer.
+    for (let x = l.sheet.x0 + 0.05; x < l.sheet.x1; x += 0.1) {
+      for (const y of [(l.sheet.y0 + l.block.y0) / 2, (l.block.y1 + l.sheet.y1) / 2]) expect(contains(f.layer1, x, y) || contains(f.layer2, x, y)).toBe(true);
+    }
+  });
+  it("frame mesh with the cuts is closed and consistently oriented; volume = h × (layer-1 + layer-2 area)", () => {
+    const { verts, tris } = frameMeshData(f, l.params.layerHeight);
+    const edges = new Map<string, number>();
+    let vol = 0;
+    for (const [a, b, c] of tris) {
+      for (const [p, q] of [[a, b], [b, c], [c, a]]) edges.set(`${p},${q}`, (edges.get(`${p},${q}`) ?? 0) + 1);
+      const [A, B, C] = [verts[a], verts[b], verts[c]];
+      vol += (A[0] * (B[1] * C[2] - B[2] * C[1]) - A[1] * (B[0] * C[2] - B[2] * C[0]) + A[2] * (B[0] * C[1] - B[1] * C[0])) / 6;
+    }
+    for (const [k, n] of edges) {
+      const [p, q] = k.split(",");
+      expect(n).toBe(1);
+      expect(edges.get(`${q},${p}`)).toBe(1);
+    }
+    expect(vol).toBeCloseTo(l.params.layerHeight * (unionArea(f.layer1) + unionArea(f.layer2)), 1);
+  });
+  it("validates; layouts from before v1.5.1 (no bandCut key) still validate as a continuous band", () => {
+    expect(validateLayout(JSON.parse(JSON.stringify(l)))).toEqual(l);
+    const old = JSON.parse(JSON.stringify(generateLayout({ bedX: 245, bedY: 245, margin: 0.5, bandCut: 0 })));
+    delete old.params.bandCut;
+    const v = validateLayout(old);
+    expect(v.frame!.bandCuts).toBeUndefined();
+    expect(v.params.bandCut).toBe(0);
+    // Hand-removing the cuts from a v1.5.1 layout is still caught.
+    const edited = JSON.parse(JSON.stringify(l));
+    delete edited.params.bandCut;
+    expect(() => validateLayout(edited)).toThrow(/does not match/);
+    expect(() => generateLayout({ bedX: 245, bedY: 245, bandCut: 0.3 })).toThrow(/bandCut/);
+    expect(() => generateLayout({ bedX: 245, bedY: 245, bandCut: 2.8 })).toThrow(/bandCut/);
   });
 });
 

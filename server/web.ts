@@ -79,6 +79,7 @@ export async function handleApi(req: Request, url: URL): Promise<Response> {
         band: n("band"),
         strip: n("strip"),
         rib: n("rib"),
+        bandCut: n("bandCut"),
       });
       return json({ layout: r.layout, threemf: bytesToBase64(r.threemf) });
     }

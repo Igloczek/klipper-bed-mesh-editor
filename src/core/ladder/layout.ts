@@ -27,6 +27,16 @@
  * Every layer-2 rib stands on its own layer-1 strip, so the slicer prints it
  * as a normal (slightly overhanging) wall, not as a bridge over air.
  *
+ * Fail-safe band (v1.5.1, `bandCut` > 0): the band is cut across its whole
+ * width once per patch cell on each layer, the layer-1 cuts at 30% and the
+ * layer-2 cuts at 70% of each cell (staggered like bricks). On the first real
+ * 245 mm print the continuous band was 8 concentric 243 mm loops on layer 1;
+ * they shrank, the band curled, and layer 2 dragged it off the bed. Cut, no
+ * frame line runs much longer than a cell, every point of the outline still
+ * has at least one layer (the photo outline is unchanged), and the layers
+ * overlap at every cut, so the sheet still peels in one piece. `bandCut: 0`
+ * gives the continuous band of v1.2–v1.5.0.
+ *
  * Defaults (v1.3) are chosen for print time, measured on real OrcaSlicer
  * slices of a 245 mm bed: ~80 mm zones (3×3) of 4×4 patches (~20 mm), a
  * 0.4 mm strip (one first-layer line) and a 1.2 mm rib (two 0.6 mm lines, see
@@ -67,6 +77,12 @@ export interface LadderParams {
   strip: number;
   /** Width of the layer-2 ribs centred on the seams, mm (wider than `strip`: the overhang bonds the patches). */
   rib: number;
+  /**
+   * Width of the cuts across the band, mm: one per patch cell on each layer, staggered between
+   * the layers, so no band line is longer than about a cell. 0 = continuous band (v1.2–v1.5.0
+   * layouts, which do not store the key).
+   */
+  bandCut: number;
 }
 
 export interface LadderPatch {
@@ -92,8 +108,10 @@ export interface LadderFrame {
   name: typeof FRAME_NAME;
   /** Layer-1 footprint (outer band + seam strips), union of rects. */
   layer1: Rect[];
-  /** Layer-2 footprint (outer band + ribs), union of rects; contains layer1. */
+  /** Layer-2 footprint (outer band + ribs), union of rects; contains layer1 except at the band's layer-2 cuts. */
   layer2: Rect[];
+  /** The cuts across the band (only with `bandCut` > 0): layer 1 and layer 2. */
+  bandCuts?: { layer1: Rect[]; layer2: Rect[] };
   /** Total height (2 layers), mm. */
   height: number;
 }
@@ -139,12 +157,17 @@ export const DEFAULT_LADDER: LadderParams = {
   patchSize: 0,
   layerHeight: 0.2,
   gap: 0,
-  margin: 0.5,
+  // 5 mm (was 0.5): the band lay on the outermost 4 mm of the bed, outside the probed mesh.
+  margin: 5,
   frame: true,
   band: 3.5,
   strip: 0.4,
   rib: 1.2,
+  bandCut: 0.8,
 };
+
+/** Where the band cuts sit along each cell (fraction from the cell's lower edge): layer 1, layer 2. */
+export const BAND_CUT_AT = [0.3, 0.7] as const;
 
 /** Name of the frame object in the 3MF and the G-code labels. */
 export const FRAME_NAME = "L_frame";
@@ -231,6 +254,9 @@ export function validateParams(p: LadderParams): LadderParams {
   num("band", 3, 20);
   num("strip", 0.4, 5);
   num("rib", 0.8, 6);
+  num("bandCut", 0, 2);
+  if (p.bandCut > 0 && p.bandCut < 0.6) throw new Error(`bandCut must be 0 (continuous band) or at least 0.6 mm, so the slicer keeps the cut open (got ${p.bandCut})`);
+  if (p.bandCut > 0 && p.bandCut > p.band - 1) throw new Error(`bandCut (${p.bandCut} mm) must be at least 1 mm narrower than band (${p.band} mm)`);
   // The analysis anchors the (periodic) lattice on the band: it samples the band from rib/2 + 0.3 mm
   // outside the block edge (past a rib that would sit there on a whole-cell error) to band − 0.3 mm.
   if (p.frame && p.band < p.rib / 2 + 1.5) throw new Error(`band must be at least rib/2 + 1.5 mm (${(p.rib / 2 + 1.5).toFixed(2)} mm with rib ${p.rib} mm)`);
@@ -373,12 +399,63 @@ function frameGeometry(params: LadderParams, block: Rect, sheet: Rect, patches: 
   };
   const h2 = r3(params.rib / 2);
   const inner2: Rect = { x0: r3(block.x0 + h2), y0: r3(block.y0 + h2), x1: r3(block.x1 - h2), y1: r3(block.y1 - h2) };
+  if (!(params.bandCut > 0)) {
+    return {
+      name: FRAME_NAME,
+      layer1: [...ring(block), ...seams(params.strip)],
+      layer2: [...ring(inner2), ...seams(params.rib)],
+      height: r3(2 * params.layerHeight),
+    };
+  }
+  // Cell boundaries along each axis (block edges + seams); one cut per cell and layer.
+  const bx = [...new Set([block.x0, ...patches.map((p) => p.cell.x0), block.x1])].sort((a, b) => a - b);
+  const by = [...new Set([block.y0, ...patches.map((p) => p.cell.y0), block.y1])].sort((a, b) => a - b);
+  const cutsAt = (bounds: number[], f: number): [number, number][] =>
+    bounds.slice(1).map((hi, i) => {
+      const c = bounds[i] + f * (hi - bounds[i]);
+      return [r3(c - params.bandCut / 2), r3(c + params.bandCut / 2)];
+    });
+  /** The ring around `inner`, cut across at the given positions along x (front/back) and y (left/right). */
+  const cutRing = (inner: Rect, f: number) => {
+    const cx = cutsAt(bx, f);
+    const cy = cutsAt(by, f);
+    const [front, back, left, right] = ring(inner);
+    const splitX = (r: Rect) => split(r.x0, r.x1, cx).map(([a, b]) => ({ ...r, x0: a, x1: b }));
+    const splitY = (r: Rect) => split(r.y0, r.y1, cy).map(([a, b]) => ({ ...r, y0: a, y1: b }));
+    const cuts: Rect[] = [
+      ...cx.flatMap(([a, b]) => [
+        { x0: a, y0: front.y0, x1: b, y1: front.y1 },
+        { x0: a, y0: back.y0, x1: b, y1: back.y1 },
+      ]),
+      ...cy.flatMap(([a, b]) => [
+        { x0: left.x0, y0: a, x1: left.x1, y1: b },
+        { x0: right.x0, y0: a, x1: right.x1, y1: b },
+      ]),
+    ];
+    return { pieces: [...splitX(front), ...splitX(back), ...splitY(left), ...splitY(right)], cuts };
+  };
+  const l1 = cutRing(block, BAND_CUT_AT[0]);
+  const l2 = cutRing(inner2, BAND_CUT_AT[1]);
   return {
     name: FRAME_NAME,
-    layer1: [...ring(block), ...seams(params.strip)],
-    layer2: [...ring(inner2), ...seams(params.rib)],
+    layer1: [...l1.pieces, ...seams(params.strip)],
+    layer2: [...l2.pieces, ...seams(params.rib)],
     height: r3(2 * params.layerHeight),
+    bandCuts: { layer1: l1.cuts, layer2: l2.cuts },
   };
+}
+
+/** [lo, hi] minus the (sorted, disjoint) cuts. */
+function split(lo: number, hi: number, cuts: [number, number][]): [number, number][] {
+  const out: [number, number][] = [];
+  let a = lo;
+  for (const [c0, c1] of cuts) {
+    if (c1 <= a || c0 >= hi) continue;
+    if (c0 > a) out.push([a, c0]);
+    a = Math.max(a, c1);
+  }
+  if (a < hi) out.push([a, hi]);
+  return out;
 }
 
 /**
@@ -411,8 +488,11 @@ export function validateLayout(value: unknown): LadderLayout {
   if (!l || l.kind !== "klipper-bed-mesh-ladder") throw new Error("Not a ladder layout");
   if (l.version !== LADDER_LAYOUT_VERSION) throw new Error(`Unsupported ladder layout version ${l.version}; regenerate it with generate_ladder_test`);
   if (!l.params || !Array.isArray(l.patches) || !Array.isArray(l.zones)) throw new Error("Ladder layout is incomplete");
-  const regenerated = generateLayout(l.params);
-  if (stableJson(regenerated) !== stableJson(l)) {
+  // Layouts from before v1.5.1 do not store bandCut: theirs was a continuous band.
+  const legacy = !("bandCut" in l.params);
+  const regenerated = generateLayout(legacy ? { ...l.params, bandCut: 0 } : l.params);
+  const compared = legacy ? { ...regenerated, params: Object.fromEntries(Object.entries(regenerated.params).filter(([k]) => k !== "bandCut")) } : regenerated;
+  if (stableJson(compared) !== stableJson(l)) {
     throw new Error("Ladder layout does not match its own params (edited or from another version); regenerate it");
   }
   return regenerated;

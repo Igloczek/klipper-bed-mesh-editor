@@ -128,8 +128,9 @@ const inside = (rs: Rect[], x: number, y: number) => rs.some((r) => x > r.x0 && 
  * Indexed triangle mesh of the frame: a solid of voxels on the rectilinear
  * grid of every rect edge, two layers high (layer1 footprint at z 0..h,
  * layer2 at h..2h). Only faces between a solid and an empty voxel are kept,
- * so every edge is shared by exactly two triangles (layer1 ⊆ layer2 and the
- * holes never touch at a corner, so no edge is shared by four).
+ * so every edge is shared by exactly two triangles (the holes never touch at
+ * a corner, and layer1 and layer2 differ only at the band cuts, which are far
+ * apart, so no two voxels meet only along an edge: no edge is shared by four).
  */
 export function frameMeshData(frame: Pick<LadderFrame, "layer1" | "layer2">, layerHeight: number) {
   const xs = [...new Set(frame.layer2.flatMap((r) => [r.x0, r.x1]).concat(frame.layer1.flatMap((r) => [r.x0, r.x1])))].sort((a, b) => a - b);
