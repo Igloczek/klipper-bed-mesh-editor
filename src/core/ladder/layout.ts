@@ -160,7 +160,10 @@ export const DEFAULT_LADDER: LadderParams = {
   // 5 mm (was 0.5): the band lay on the outermost 4 mm of the bed, outside the probed mesh.
   margin: 5,
   frame: true,
-  band: 3.5,
+  // 6.5 mm (v1.5.3; was 3.5): on a 3.5 mm band every loop start lay within 1.75 mm of the
+  // sheet's outer edge (102 primes on the real 245 mm slice); at 6.5 mm the band's loops start
+  // on its inner face or its middle, at least 3 mm in (0 in the same slice, ~2.5 min longer).
+  band: 6.5,
   strip: 0.4,
   rib: 1.2,
   bandCut: 0.8,

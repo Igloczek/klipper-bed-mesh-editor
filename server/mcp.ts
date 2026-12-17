@@ -23,12 +23,18 @@ import { describeCorrection, runCorrection } from "./service";
 import { describeLadder, generateCoarse, generateLadder, prepareLadderFile, runCoarseAnalysis, runLadderAnalysis } from "./ladder";
 import { COARSE_MAX_OFFSET, DEFAULT_COARSE } from "@/core/ladder/coarse";
 import { COARSE_MIN_LINE_ANISOTROPY, COARSE_MIN_PX_PER_MM } from "@/core/ladder/coarseAnalyze";
-import { FAIL_SAFE_HOP, MAX_HOP } from "@/core/ladder/gcode";
+import { FAIL_SAFE_HOP, MAX_HEAT_SOAK, MAX_HOP, RAMP_MM, SHORT_TRAVEL_MM, STANDBY_TEMP } from "@/core/ladder/gcode";
 import { formatZoneGrid, LADDER_DEFAULT_MAX_DELTA, LADDER_MAX_DELTA_CAP } from "@/core/ladder/analyze";
+import { LADDER_PROJECT_SETTINGS } from "@/core/ladder/threemf";
 import { DEFAULT_LADDER, LADDER_MAX_OFFSET, LADDER_MIN_CLEARANCE } from "@/core/ladder/layout";
 import { APPLY_MAX_STEP, APPLY_MAX_STEP_CAP } from "./moonraker";
 import { VERSION } from "./version";
 
+/** Heat soak prepare_ladder_gcode adds by default, minutes (the tool cannot tell a warm printer from a cold one). */
+const DEFAULT_HEAT_SOAK = 15;
+/** The ladder's project-level Orca settings, as `key=value` lists for the tool texts. */
+const ladderProjectSettings = () =>
+  `process ${Object.entries(LADDER_PROJECT_SETTINGS.process).map(([k, v]) => `${k}=${v}`).join(", ")}; filament ${Object.entries(LADDER_PROJECT_SETTINGS.filament).map(([k, v]) => `${k}=${v}`).join(", ")}`;
 const point = z.object({ x: z.number(), y: z.number() });
 
 type Content = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
@@ -149,12 +155,13 @@ export function createMcpServer(
       description: [
         "Step 1 of the ladder workflow (measure the Z error per bed zone in ONE print).",
         "Writes a 3MF of one-layer patches forming ONE solid sheet centred on the bed: zones_x × zones_y touching square zones (default fitted to the bed, ~80 mm each: 3×3 on about 205-285 mm), each an N×N Latin square of touching patches",
-        "(N = number of offsets, default 4 -> 144 objects on a 245 mm bed, ~41 min in Orca): every offset appears once in every row and column of a zone, so a tilt inside the zone cancels; every zone uses a different square.",
+        "(N = number of offsets, default 4 -> 144 objects on a 245 mm bed, ~40 min in Orca): every offset appears once in every row and column of a zone, so a tilt inside the zone cancels; every zone uses a different square.",
         "By default a binding frame object L_frame (printed at offset 0, two layers: an outer band + narrow strips on every seam in layer 1, the band + wider ribs centred on every seam in layer 2) holds the patches together so the sheet peels as one piece; the band is also the photo border. frame=false gives the v1.1 sheet of touching patches.",
         "Patches are named L_z<zx>_<zy>_r<i>c<j>_<p|m><digits> (e.g. L_z1_2_r3c0_p04 = zone column 1, row 2, patch row 3, column 0, +0.04 mm; rows count from the bed FRONT, columns from the LEFT).",
         "The missing back part of patch r(N-1)c1 in the front-left zone is the orientation fiducial. Also writes the layout JSON (every patch's rectangle in bed mm, zone, position and offset).",
         "Staged calibration (at most 3 prints): if the global Z may be off (head re-mounted, nozzle changed, a print that did not stick), run the coarse Z test first (generate_coarse_test); the ladder measures ±0.06 mm around the current Z.",
         "The 3MF lists the objects in ascending offset (the frame, at 0, in its place): slice with OrcaSlicer's Others > Special mode > Intra-layer order (print_order) = 'As object list' for this project (revert it afterwards; never save presets), so the lowest patches, most likely to stick, print first; prepare_ladder_gcode (fail_safe, the default) checks the order.",
+        `Also set for THIS project only (Orca reads only objects from a 3MF; revert afterwards with settings_set reset_all, never save presets): ${ladderProjectSettings()}. reduce_crossing_wall=0 stops travels detouring around every patch (33.6 m -> ~20 m of travel on 245 mm); the filament values let the ~4 mm hop from a patch's wall to its infill go without a retract (its painted seam sits 4 mm from the infill's first corner) and spread the retraction over a 2 mm wipe. The 3MF itself paints seam enforcers (patch front faces, window faces and the band's inner face) and turns brim ears off per object.`,
         "Next: open the 3MF in OrcaSlicer (Orca MCP project_import), slice with the current profiles (layer height and first layer height = layer_height; no saved profile needs to change; 'Label objects' or 'Exclude objects' must be on, they are by default for Klipper),",
         "export G-code, then call prepare_ladder_gcode(gcode_path, layout_path).",
         `Offsets: mm, positive raises the nozzle, |offset| <= ${LADDER_MAX_OFFSET}; choose the step from your Z homing repeatability.`,
@@ -166,10 +173,10 @@ export function createMcpServer(
         zones_y: z.number().int().min(2).max(12).optional().describe("Default: fitted to the bed, like zones_x."),
         offsets: z.array(z.number()).min(2).max(9).optional().describe(`Z offsets in mm. Default ${JSON.stringify(DEFAULT_LADDER.offsets)}. With the frame (default) the highest offset must be <= layer_height - 0.1 (+0.10 at 0.2 mm), so its second layer clears every patch; use frame: false for higher offsets.`),
         layer_height: z.number().positive().optional().describe(`Strip thickness = first layer height, mm. Default ${DEFAULT_LADDER.layerHeight}.`),
-        patch_size: z.number().min(0).optional().describe("Patch side, mm. Default 0 = as large as fits (19 mm on a 245 mm bed with 3×3 zones of 4×4, the frame and the default 5 mm margin; 19.58 mm without the frame)."),
+        patch_size: z.number().min(0).optional().describe("Patch side, mm. Default 0 = as large as fits (18.5 mm on a 245 mm bed with 3×3 zones of 4×4, the frame (6.5 mm band) and the default 5 mm margin; 19.58 mm without the frame)."),
         gap: z.number().min(0).max(3).optional().describe(`Gap between zones, mm. Default ${DEFAULT_LADDER.gap}: zones touch, so the ladder is one solid sheet (recommended; separate pieces must be reassembled exactly for the photo). Must be 0 with the frame.`),
         frame: z.boolean().optional().describe("Binding frame (L_frame: band + seam strips + layer-2 ribs at offset 0). Default true; false = v1.1 sheet of touching patches only."),
-        band: z.number().min(3).max(20).optional().describe(`Frame: outer band width, mm (min max(3, rib/2 + 1.5)). Default ${DEFAULT_LADDER.band}.`),
+        band: z.number().min(3).max(20).optional().describe(`Frame: outer band width, mm (min max(3, rib/2 + 1.5); 3.5 with band cuts). Default ${DEFAULT_LADDER.band} (v1.5.3; was 3.5: every loop start on a 3.5 mm band lay within 1.75 mm of the sheet's outer edge).`),
         strip: z.number().min(0.4).max(5).optional().describe(`Frame: layer-1 strip width on every seam, mm. Default ${DEFAULT_LADDER.strip}.`),
         rib: z.number().min(0.8).max(6).optional().describe(`Frame: layer-2 rib width centred on every seam, mm (at least strip + 0.4). Default ${DEFAULT_LADDER.rib} (the 3MF sets the frame's wall lines to rib/2, so two lines fill a rib).`),
         band_cut: z.number().min(0).max(2).optional().describe(`Frame: width of the cuts across the outer band, mm (one per patch cell on each layer, staggered between the layers, so no band line is much longer than a cell: a continuous band of long loops curled on a real print). 0 = continuous band (v1.5.0 and earlier). Default ${DEFAULT_LADDER.bandCut}.`),
@@ -210,6 +217,7 @@ export function createMcpServer(
               : "No frame (frame=false): touching patches only; the sheet may break apart along the seams when peeled.",
             `Patch ${r.layout.patch} mm; zone ${(r.layout.patch * p.offsets.length).toFixed(1)} mm (each zone a ${p.offsets.length}×${p.offsets.length} Latin square: every offset once per row and column). Fiducial (empty): ${JSON.stringify(r.layout.fiducial)}`,
             "Next: slice the 3MF in OrcaSlicer with the current profiles and Others > Intra-layer order (print_order) = 'As object list' for this project (fail-safe order: lowest offsets first; revert it afterwards), export G-code, then prepare_ladder_gcode(gcode_path, layout).",
+            `Project-only Orca settings for this slice (revert afterwards, never save presets): ${ladderProjectSettings()}.`,
             "",
             "Layout JSON:",
             JSON.stringify(r.layout),
@@ -227,7 +235,8 @@ export function createMcpServer(
       title: "Inject the ladder's per-patch Z offsets into sliced G-code",
       description: [
         "Step 2 of the ladder workflow. Reads the slicer's G-code (never modified) and writes a NEW file where every ladder patch is printed at its own Z offset.",
-        "Only `SET_GCODE_OFFSET Z_ADJUST=<delta> MOVE=1` lines are inserted (relative, so a base offset set by the user or a macro is preserved), plus a header comment.",
+        "Only tagged lines are inserted: relative `SET_GCODE_OFFSET Z_ADJUST=<delta>` (so a base offset set by the user or a macro is preserved), short sloped `G1 X Y Z` moves, the optional heat soak, and a header comment.",
+        `No Z move where the nozzle stands, wherever the slicer gives room: a lift climbs while moving (on the slicer's wipe right after the extrusion, or over the first ${RAMP_MM} mm of the travel; the offset change without MOVE is applied by that move), and the nozzle comes down over the last ${RAMP_MM} mm of the travel into the start point, only where the whole slope stays at or above everything printed so far (always true in fail-safe order); hops under ${SHORT_TRAVEL_MM} mm at the top of everything printed are not lifted. Where none of that fits (e.g. comment labels before the wipe), MOVE=1 in place as before; the result reports standstillZMoves and slopeMoves.`,
         "Each patch's extrusions run at its offset (set after the travel to it); the slicer's wipe right after a patch stays at that height; once a patch exists, every other travel runs at the lift = max(0, largest offset), so the nozzle never drags through a patch printed higher (also patch -> brim ear -> patch);",
         "other extrusions (brim, skirt, purge) run at 0, set only after the travel to them; unknown commands (macros) between patches run at the lift, so a change is never made downwards in place over a fresh patch.",
         "Firmware retraction, fan, accel and pressure-advance commands are left alone; relative and absolute extrusion are tracked. The cumulative adjustment ends at exactly 0: right before the end G-code's first command the nozzle is lifted in place (upward only), then the final reset follows without MOVE, so PRINT_END runs at the user's own offset (without MOVE, Klipper applies it only on the next absolute Z move, which may not go below the highest patch's Z + the lift; otherwise the reset stays at the end of the file and a warning is returned), every original line is kept byte for byte, and a second pass re-reads the output and re-checks every extrusion, travel and command before the file is written. Refused: extra copies or duplicates (same name, new id) of a patch, and SET_GCODE_OFFSET/RESTORE_GCODE_STATE/M290/G92 after the first patch.",
@@ -235,6 +244,7 @@ export function createMcpServer(
         "If the print is CANCELLED, the adjustment in effect stays active in Klipper: run SET_GCODE_OFFSET Z=<usual offset> (normally 0) or FIRMWARE_RESTART before the next print.",
         "Object labels: Klipper EXCLUDE_OBJECT_START/END (Orca 'Exclude objects') or Orca's '; printing object …' comments (Orca 'Label objects').",
         `Fails and writes nothing if labels are missing, an object is unknown, the layout does not match, the offsets would not return to 0, or any |offset| > ${LADDER_MAX_OFFSET}.`,
+        `Heat soak (heat_soak_minutes, default ${DEFAULT_HEAT_SOAK}; 0 = none): the patches print in ascending offset, i.e. in time order, so a bed and frame still warming up skew the first (lowest) offsets (a cold start read the -0.06 patches as too high). Inserted before the first object: nozzle at standby (default ${STANDBY_TEMP} °C), G4 one minute at a time, then M109 back to the start G-code's last M104/M109 temperature. The bed keeps the temperature the start G-code set.`,
         `Fail-safe (fail_safe, default true; always on for the coarse test): every travel between objects runs hop (default ${FAIL_SAFE_HOP} mm) above the highest offset instead of at it, so a patch that peeled and curled up is not caught and dragged (Orca's z-hop is often 0 for Klipper profiles); and the patches must be printed in ascending offset (OrcaSlicer: Others > Intra-layer order = 'As object list'; the generated 3MFs list the objects in that order), so a late failure cannot destroy earlier patches: a slice in another order is refused.`,
         "Also takes the coarse Z test layout (generate_coarse_test); it must be sliced as ONE layer at the layout's layer height (default 0.3 mm: set First layer height for that project).",
         "This tool does NOT upload or start anything; uploading and starting the print is up to the caller.",
@@ -247,11 +257,13 @@ export function createMcpServer(
         out_path: z.string().optional().describe("Output path (default: <gcode>.ladder.gcode next to the input). Must differ from gcode_path."),
         fail_safe: z.boolean().optional().describe("Default true: travel hop above the highest offset + ascending print order required. false = v1.3 behaviour (travel at the highest offset, any order). Ignored (always on) for the coarse test."),
         hop: z.number().min(0).max(MAX_HOP).optional().describe(`Fail-safe travel hop above the highest offset, mm (default ${FAIL_SAFE_HOP}).`),
+        heat_soak_minutes: z.number().int().min(0).max(MAX_HEAT_SOAK).optional().describe(`Heat soak before the first object, whole minutes (default ${DEFAULT_HEAT_SOAK}; 0 = none, e.g. when the printer is already warm).`),
+        standby_temp: z.number().min(0).max(300).optional().describe(`Nozzle temperature during the heat soak, °C (default ${STANDBY_TEMP}).`),
       },
     },
     async (a) => {
       try {
-        const r = await prepareLadderFile(a.gcode_path, a.layout, a.out_path, { failSafe: a.fail_safe ?? true, hop: a.hop });
+        const r = await prepareLadderFile(a.gcode_path, a.layout, a.out_path, { failSafe: a.fail_safe ?? true, hop: a.hop, heatSoakMinutes: a.heat_soak_minutes ?? DEFAULT_HEAT_SOAK, standbyTemp: a.standby_temp });
         const byOffset = new Map<number, number>();
         for (const o of r.objects) byOffset.set(o.offset, (byOffset.get(o.offset) ?? 0) + 1);
         return text(
@@ -259,7 +271,14 @@ export function createMcpServer(
             `Prepared ${r.outPath}`,
             `Labels: ${r.format === "exclude_object" ? "EXCLUDE_OBJECT_START/END" : "'; printing object' comments"}. Objects found: ${r.objects.length} (all ladder patches, each labelled ${[...new Set(r.objects.map((o) => o.segments))].join("/")}×)${r.frameSegments ? `, plus the binding frame L_frame (${r.frameSegments} labelled segments, printed at offset 0; layer 2 runs without lifts once the nozzle is at least the lift above every patch)` : ""}.`,
             `Inserted ${r.inserted} SET_GCODE_OFFSET Z_ADJUST lines (apply per patch, travel lift ${r.lift} mm between patches, base height for other extrusions, final reset without a move ${r.resetBeforeEndGcode ? "before the end G-code" : "at the end of the file"}); cumulative Z_ADJUST returns to 0; max |offset| ${r.maxAbsOffset} mm; first-layer Z ${r.firstLayerZ ?? "not found (layout's layer height used)"}.`,
+            `Z changes while moving: ${r.slopeMoves} sloped G1 moves; Z moves where the nozzle stands after the first patch: ${r.standstillZMoves}.`,
+            r.heatSoakTemps
+              ? `Heat soak: ${r.heatSoakMinutes} min before the first object, nozzle at ${r.heatSoakTemps.standby} °C, then back to ${r.heatSoakTemps.print} °C (adds ${r.heatSoakMinutes} min + reheating to the print time).`
+              : "No heat soak (heat_soak_minutes 0): if the printer started cold, the first (lowest) offsets print on a bed still warming up.",
             "If the print is cancelled, run SET_GCODE_OFFSET Z=<usual offset> (normally 0) or FIRMWARE_RESTART before the next print.",
+            ...(r.settingsWarnings.length
+              ? [`WARNING: sliced without the ladder's project settings (${r.settingsWarnings.join("; ")}): expect longer travels and more retract/prime blobs; set ${ladderProjectSettings()} for this project, slice again, and revert them afterwards.`]
+              : []),
             ...(r.format === "exclude_object"
               ? ["The file uses EXCLUDE_OBJECT_* commands: if printer.cfg has no [exclude_object] section, Klipper prints harmless 'Unknown command' messages for them (the print and the offsets are unaffected); add an empty [exclude_object] section to printer.cfg to silence them (and to be able to cancel single patches)."]
               : []),
@@ -291,7 +310,7 @@ export function createMcpServer(
         `Default layer ${DEFAULT_COARSE.layerHeight} mm (thin enough to be sensitive, thick enough that the lowest patch is commanded at least 0.08 mm above the bed: layer + lowest offset ≥ 0.08; |offset| ≤ ${COARSE_MAX_OFFSET}).`,
         "Orca warns that the tabs make the objects' paths conflict: expected, the tab is meant to land on the lower patch.",
         "Next: OrcaSlicer project_import of the 3MF; for THIS project set First layer height (initial_layer_print_height) to the layout's layer height and Others > Intra-layer order (print_order) = 'As object list' (revert both afterwards; never save presets); slice, export G-code;",
-        "prepare_ladder_gcode(gcode_path, layout) (always fail-safe: travel hop, order checked); print; photograph; analyze_coarse_test.",
+        `prepare_ladder_gcode(gcode_path, layout) (always fail-safe: travel hop, order checked; heat soak ${DEFAULT_HEAT_SOAK} min by default); print; photograph; analyze_coarse_test.`,
       ].join(" "),
       inputSchema: {
         bed_x: z.number().positive().describe("Bed size X in mm (e.g. 245)."),

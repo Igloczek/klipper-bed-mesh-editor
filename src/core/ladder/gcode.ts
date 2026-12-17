@@ -44,6 +44,7 @@
  */
 import { COARSE_MAX_OFFSET, parseCoarseName, type CoarseLayout } from "./coarse";
 import { FRAME_NAME, LADDER_MAX_OFFSET, LADDER_MIN_CLEARANCE, parsePatchName, type LadderLayout } from "./layout";
+import { LADDER_PROJECT_SETTINGS } from "./threemf";
 
 export const LADDER_TAG = "; klipper-bed-mesh ladder";
 
@@ -51,7 +52,11 @@ export const LADDER_TAG = "; klipper-bed-mesh ladder";
 export type OffsetLayout = LadderLayout | CoarseLayout;
 
 /** Default extra travel height (mm above the highest offset) in fail-safe mode. */
-export const FAIL_SAFE_HOP = 1;
+export const FAIL_SAFE_HOP = 0.4;
+/** Length of travel over which the nozzle comes down to (or climbs from) a print height, mm. */
+export const RAMP_MM = 3;
+/** Shorter moves than this are not used as slopes (the nozzle then moves in Z where it stands). */
+const MIN_RAMP_MM = 0.5;
 /** Largest travel hop accepted, mm. */
 export const MAX_HOP = 3;
 
@@ -68,7 +73,22 @@ export interface PrepareOptions {
   failSafe?: boolean;
   /** Extra travel height in fail-safe mode, mm (default FAIL_SAFE_HOP). */
   hop?: number;
+  /**
+   * Heat soak before the first object, minutes (0 = none, at most MAX_HEAT_SOAK):
+   * the patches print in ascending offset, i.e. in time order, so a bed and
+   * frame still warming up skew the low offsets. The nozzle waits at
+   * `standbyTemp` (it would ooze at printing temperature), then heats back to
+   * the temperature the start G-code set (the last M104/M109 S before it).
+   */
+  heatSoakMinutes?: number;
+  /** Nozzle temperature during the heat soak, °C (default STANDBY_TEMP; never above the printing temperature). */
+  standbyTemp?: number;
 }
+
+/** Longest heat soak accepted, minutes. */
+export const MAX_HEAT_SOAK = 60;
+/** Default nozzle temperature during a heat soak, °C (PLA barely oozes here). */
+export const STANDBY_TEMP = 150;
 
 /** Largest |offset| a layout may use. */
 function maxOffsetOf(layout: OffsetLayout) {
@@ -106,6 +126,20 @@ export interface PrepareResult {
   hop: number;
   /** Patch names in the order they are first printed. */
   printOrder: string[];
+  /** Heat soak inserted before the first object, minutes (0: none). */
+  heatSoakMinutes: number;
+  /** Nozzle temperatures of the heat soak (standby, then printing), °C; null without one. */
+  heatSoakTemps: { standby: number; print: number } | null;
+  /**
+   * Ladder project settings (LADDER_PROJECT_SETTINGS) the slice was not made with, from the slicer's
+   * config block at the end of the G-code (none when there is no config block, or for the coarse test).
+   * Advice only: the G-code is still prepared.
+   */
+  settingsWarnings: string[];
+  /** Z moves made where the nozzle stands, after the first patch (MOVE=1 with a non-zero change). */
+  standstillZMoves: number;
+  /** Sloped moves inserted: climbs while moving and slopes down into a start point. */
+  slopeMoves: number;
 }
 
 const EXCL_START = /^\s*EXCLUDE_OBJECT_START\s+NAME=(?:"([^"]*)"|'([^']*)'|(\S+))/i;
@@ -114,6 +148,9 @@ const CMT_START = /^;\s*printing object (\S+)(?: id:(\d+))?(?: copy (\d+))?\s*$/
 const CMT_END = /^;\s*stop printing object (\S+)(?: id:\d+)?(?: copy \d+)?\s*$/;
 const WIPE_START = /^;\s*WIPE_START\b/;
 const WIPE_END = /^;\s*WIPE_END\b/;
+const LAYER_CHANGE = /^;\s*LAYER_CHANGE\b/;
+/** A travel this short between two extrusions of one object, at the top of everything printed, is not lifted, mm. */
+export const SHORT_TRAVEL_MM = 2;
 
 function stripComment(line: string) {
   const i = line.indexOf(";");
@@ -160,9 +197,18 @@ export class LineClassifier {
   z: number | null = null;
   /** The last classified line commanded Z (absolute, or relative with a known Z). */
   zSet = false;
+  /** That Z was absolute (G90): Klipper applies a pending SET_GCODE_OFFSET only on an absolute Z move. */
+  zAbs = false;
+  /** Nozzle X/Y after the last classified line (null: unknown). */
+  x: number | null = null;
+  y: number | null = null;
+  /** The last classified line was a straight move (G0/G1) in absolute X/Y (G90). */
+  straightAbs = false;
 
   classify(line: string): LineKind {
     this.zSet = false;
+    this.zAbs = false;
+    this.straightAbs = false;
     const { code, params } = parseCmd(line);
     if (code === "") return "quiet";
     if (code === "M82") this.eModeRel = false;
@@ -173,6 +219,7 @@ export class LineClassifier {
     if (code === "G92") {
       // Bare G92 zeroes every axis; G92 X/Y/Z redefines positions: not harmless.
       if (params.size === 0) this.e = 0;
+      if (params.size === 0 || params.has("X") || params.has("Y") || params.has("Z")) this.x = this.y = this.z = null;
       if (params.size === 0 || params.has("X") || params.has("Y") || params.has("Z")) return "other";
       if (params.has("E")) this.e = params.get("E")!;
       return "quiet";
@@ -188,11 +235,18 @@ export class LineClassifier {
       if (params.has("Z")) {
         this.z = this.relAll ? (this.z === null ? null : this.z + params.get("Z")!) : params.get("Z")!;
         this.zSet = true;
+        this.zAbs = !this.relAll;
       }
+      if (params.has("X")) this.x = this.relAll ? (this.x === null ? null : this.x + params.get("X")!) : params.get("X")!;
+      if (params.has("Y")) this.y = this.relAll ? (this.y === null ? null : this.y + params.get("Y")!) : params.get("Y")!;
+      this.straightAbs = (code === "G0" || code === "G1") && !this.relAll;
       if (!xy) return "quiet"; // retract/unretract, z-hop, feed rate
       return extruding ? "extrude" : "travel";
     }
-    return QUIET_CODES.has(code) ? "quiet" : "other";
+    if (QUIET_CODES.has(code)) return "quiet";
+    // A macro or homing may move the nozzle anywhere.
+    this.x = this.y = null;
+    return "other";
   }
 }
 
@@ -286,6 +340,10 @@ export function prepareLadderGcode(gcode: string, layout: OffsetLayout, opts: Pr
   const failSafe = coarse || !!opts.failSafe;
   const hopMm = failSafe ? (opts.hop ?? FAIL_SAFE_HOP) : 0;
   if (!(hopMm >= 0 && hopMm <= MAX_HOP)) throw new Error(`hop must be in [0, ${MAX_HOP}] mm (got ${opts.hop})`);
+  const soak = opts.heatSoakMinutes ?? 0;
+  if (!(Number.isInteger(soak) && soak >= 0 && soak <= MAX_HEAT_SOAK)) throw new Error(`heat soak must be a whole number of minutes in [0, ${MAX_HEAT_SOAK}] (got ${opts.heatSoakMinutes})`);
+  const standbyWanted = opts.standbyTemp ?? STANDBY_TEMP;
+  if (!(Number.isFinite(standbyWanted) && standbyWanted >= 0 && standbyWanted <= 300)) throw new Error(`standby temperature must be in [0, 300] °C (got ${opts.standbyTemp})`);
   const maxOffset = maxOffsetOf(layout);
   if (gcode.includes(LADDER_TAG)) throw new Error("This G-code already has ladder offsets injected; use the slicer's original output");
   const eol = gcode.includes("\r\n") ? "\r\n" : "\n";
@@ -365,15 +423,38 @@ export function prepareLadderGcode(gcode: string, layout: OffsetLayout, opts: Pr
   const otherTopBefore = new Float64Array(lines.length).fill(-Infinity);
   let patchTop = -Infinity;
   let otherTop = -Infinity;
+  /**
+   * Highest top of everything printed before each line, µm, for slopes: the
+   * start G-code's purge line (before the slicer's first ;LAYER_CHANGE) is
+   * left out, it lies outside the print area.
+   */
+  const slopeTopBefore = new Float64Array(lines.length).fill(-Infinity);
+  const firstLayerChange = lines.findIndex((l) => LAYER_CHANGE.test(l));
+  let slopeTop = -Infinity;
+  /** Nozzle X/Y and nominal Z after each line (NaN: unknown); zBefore: nominal Z before it. */
+  const posX = new Float64Array(lines.length).fill(NaN);
+  const posY = new Float64Array(lines.length).fill(NaN);
+  const zBefore = new Float64Array(lines.length).fill(NaN);
+  /** The line is a straight absolute move (G0/G1, G90). */
+  const straight = new Uint8Array(lines.length);
+  /** The line commands an absolute Z (applies a pending offset change). */
+  const absZ = new Uint8Array(lines.length);
   for (let i = 0; i < lines.length; i++) {
     patchTopBefore[i] = patchTop;
     otherTopBefore[i] = otherTop;
+    slopeTopBefore[i] = slopeTop;
     const zStart = cls.z;
+    zBefore[i] = zStart ?? NaN;
     kinds.push(cls.classify(lines[i]));
+    posX[i] = cls.x ?? NaN;
+    posY[i] = cls.y ?? NaN;
+    straight[i] = cls.straightAbs ? 1 : 0;
+    absZ[i] = cls.zAbs ? 1 : 0;
     if (cls.z !== null) zNom[i] = movesXY(lines[i]) ? (zStart === null ? NaN : Math.min(zStart, cls.z)) : cls.z;
     if (kinds[i] === "extrude" && cls.z !== null) {
       if (segOf[i] >= 0) patchTop = Math.max(patchTop, um(cls.z) + um(byName.get(normalizeLabel(segments[segOf[i]].name))!.offset));
       else otherTop = Math.max(otherTop, um(cls.z));
+      if (segOf[i] >= 0 || i > firstLayerChange) slopeTop = Math.max(slopeTop, segOf[i] >= 0 ? patchTop : um(cls.z));
     }
     if (cls.zSet) zAt[i] = cls.z ?? -Infinity;
     if (kinds[i] === "extrude" && cls.z !== null) maxZ = Math.max(maxZ, cls.z);
@@ -493,14 +574,157 @@ export function prepareLadderGcode(gcode: string, layout: OffsetLayout, opts: Pr
   const inserts = new Map<number, string[]>();
   let inserted = 0;
   let cur = 0;
-  const adjust = (at: number, target: number, note: string, always = false) => {
+  const push = (at: number, line: string) => {
+    const list = inserts.get(at) ?? [];
+    list.push(line);
+    inserts.set(at, list);
+  };
+  /** Standstill Z moves inserted after the first patch (MOVE=1 with a non-zero change). */
+  let standstill = 0;
+  /** Sloped moves inserted (climbs and descents). */
+  let rampMoves = 0;
+  /**
+   * Change the offset to `target` at line `at`. Lowering with an absolute Z
+   * move of the slicer's ahead (before any X/Y move, other command or label)
+   * needs no MOVE: that Z move applies it, as the slicer meant to move there.
+   * Otherwise MOVE=1: the nozzle moves in Z where it stands.
+   */
+  const adjust = (at: number, target: number, note: string, always = false, until = -1) => {
     const delta = target - cur;
     if (delta === 0 && !always) return;
-    const list = inserts.get(at) ?? [];
-    list.push(`SET_GCODE_OFFSET Z_ADJUST=${fmtUm(delta)} MOVE=1 ${LADDER_TAG} ${note}`);
-    inserts.set(at, list);
+    let move = true;
+    if (delta < 0 && until > at) {
+      for (let i = at; i < until; i++) {
+        if (labelStarts.has(i) || isEnd(lines[i]) || kinds[i] !== "quiet") break;
+        if (absZ[i]) {
+          move = false;
+          break;
+        }
+        if (zAt[i] === zAt[i] || zAt[i] === -Infinity) break; // relative Z: does not apply a pending change
+      }
+    }
+    push(at, `SET_GCODE_OFFSET Z_ADJUST=${fmtUm(delta)}${move ? " MOVE=1" : ""} ${LADDER_TAG} ${note}${move ? "" : " (applied by the next Z move)"}`);
     inserted++;
+    if (move && delta !== 0 && patchSeen) standstill++;
     cur = target;
+  };
+  const fmtXY = (v: number) => String(Number(v.toFixed(4)));
+  /** A straight absolute travel line whose start and end are known and that does not move Z. */
+  const flatTravel = (i: number) =>
+    kinds[i] === "travel" && straight[i] === 1 && !(zAt[i] === zAt[i] || zAt[i] === -Infinity) && i > 0 && [posX[i - 1], posY[i - 1], posX[i], posY[i], zBefore[i]].every(Number.isFinite);
+  /** Where the last climb ended inside a travel line (the descent starts after it). */
+  let climbStop: { line: number; x: number; y: number; whole: boolean } | null = null;
+  /**
+   * Climb from the current offset to `target` while moving, instead of in
+   * place: on the first move of the slicer's wipe right after the extrusion at
+   * `prevI` (it runs back over what was just printed), or else along the first
+   * travel line after it (at most RAMP_MM, half of it when it is the last
+   * one). Only before any object label since the extrusion, so the climb
+   * happens even if the next object is excluded. Returns false when no such
+   * move exists (the caller then lifts in place).
+   */
+  const climb = (prevI: number, limit: number, lastTravel: number, target: number, note: string): boolean => {
+    if (prevI < 0 || kinds[prevI] !== "extrude" || target <= cur) return false;
+    let inW = false;
+    /** Tiny moves the slicer makes before its retract and wipe (end of a loop), at the height just printed. */
+    let skipped = 0;
+    for (let i = prevI + 1; i < limit; i++) {
+      if (labelStarts.has(i) || isEnd(lines[i]) || kinds[i] === "other" || kinds[i] === "extrude") return false;
+      if (WIPE_START.test(lines[i])) inW = true;
+      // A wipe of only tiny moves (all skipped below) stayed at the printed height: climb on the travel after it.
+      else if (WIPE_END.test(lines[i])) inW = false;
+      if (zAt[i] === zAt[i] || zAt[i] === -Infinity) return false; // the slicer's own z-hop: leave it alone
+      if (kinds[i] !== "travel") continue;
+      if (!flatTravel(i)) return false;
+      const [x0, y0, x1, y1] = [posX[i - 1], posY[i - 1], posX[i], posY[i]];
+      const len = Math.hypot(x1 - x0, y1 - y0);
+      const use = inW ? len : Math.min(RAMP_MM, i === lastTravel ? len / 2 : len);
+      if (!inW && i !== lastTravel && skipped + len < MIN_RAMP_MM && um(zBefore[i]) + cur >= slopeTopBefore[i]) {
+        skipped += len;
+        continue;
+      }
+      // A wipe that starts with a very short move: that move stays at the printed height, like the wipe itself.
+      if (inW && len < MIN_RAMP_MM) continue;
+      if (use < MIN_RAMP_MM) return false;
+      // Off the wipe, the climb starts where the nozzle printed: only if that is the top of everything printed.
+      if (!inW && um(zBefore[i]) + cur < slopeTopBefore[i]) return false;
+      const x = inW ? x1 : x0 + ((x1 - x0) * use) / len;
+      const y = inW ? y1 : y0 + ((y1 - y0) * use) / len;
+      push(i, `SET_GCODE_OFFSET Z_ADJUST=${fmtUm(target - cur)} ${LADDER_TAG} ${note} (climb while moving)`);
+      push(i, `G1 X${fmtXY(x)} Y${fmtXY(y)} Z${fmtUm(um(zBefore[i]))} ${LADDER_TAG} climb`);
+      inserted++;
+      rampMoves++;
+      cur = target;
+      climbStop = { line: i, x, y, whole: inW };
+      return true;
+    }
+    return false;
+  };
+  /**
+   * Come down to `target` over the last RAMP_MM of the travel (lines
+   * firstFree..lastTravel) into the start point of the extrusion at `ci`,
+   * instead of plunging there. Only where the end height is at or above
+   * everything printed so far (so the whole slope is), with no object label
+   * and no Z move between the slope and the extrusion. Returns false when
+   * that is not possible (the caller then lowers in place).
+   */
+  const descend = (firstFree: number, lastTravel: number, ci: number, target: number, note: string): boolean => {
+    if (firstFree < 0 || target >= cur) return false;
+    for (let i = lastTravel + 1; i < ci; i++) if (zAt[i] === zAt[i] || zAt[i] === -Infinity || labelStarts.has(i) || isEnd(lines[i])) return false;
+    const zEnd = zBefore[ci];
+    if (!Number.isFinite(zEnd) || um(zEnd) + target < slopeTopBefore[ci]) return false;
+    // Walk back along the travel lines.
+    const segs: { i: number; x0: number; y0: number; x1: number; y1: number; len: number }[] = [];
+    let total = 0;
+    for (let i = lastTravel; i >= firstFree && total < RAMP_MM; i--) {
+      if (labelStarts.has(i) || isEnd(lines[i])) break;
+      // Never before the end of the climb (a climb on the wipe uses that whole move).
+      if (climbStop && (i < climbStop.line || (i === climbStop.line && climbStop.whole))) break;
+      if (kinds[i] !== "travel") {
+        if (kinds[i] !== "quiet" || zAt[i] === zAt[i] || zAt[i] === -Infinity) break;
+        continue;
+      }
+      // The last travel may carry the print height itself (the slicer's layer-change travel).
+      const lastWithZ = i === lastTravel && absZ[i] === 1 && zAt[i] === zEnd && kinds[i] === "travel" && straight[i] === 1 && [posX[i - 1], posY[i - 1], posX[i], posY[i], zBefore[i]].every(Number.isFinite);
+      if (!flatTravel(i) && !lastWithZ) break;
+      let x0 = posX[i - 1];
+      let y0 = posY[i - 1];
+      if (climbStop && climbStop.line === i) {
+        x0 = climbStop.x;
+        y0 = climbStop.y;
+      }
+      const len = Math.hypot(posX[i] - x0, posY[i] - y0);
+      if (len > 0) segs.unshift({ i, x0, y0, x1: posX[i], y1: posY[i], len });
+      total += len;
+      if (climbStop && climbStop.line === i) break;
+    }
+    if (!segs.length || total < MIN_RAMP_MM) return false;
+    const rampLen = Math.min(RAMP_MM, total);
+    // Trim the first segment so the slope is rampLen long.
+    const first = segs[0];
+    const cut = total - rampLen;
+    const sx = first.x0 + ((first.x1 - first.x0) * cut) / first.len;
+    const sy = first.y0 + ((first.y1 - first.y0) * cut) / first.len;
+    first.len -= cut;
+    const hStart = um(zBefore[first.i]) + cur;
+    const hEnd = um(zEnd) + target;
+    // The slicer's own travel climbs more than the offset comes down (a layer change): not a slope down.
+    if (hEnd >= hStart) return false;
+    if (cut > 1e-6) {
+      push(first.i, `G1 X${fmtXY(sx)} Y${fmtXY(sy)} ${LADDER_TAG} slope start`);
+      rampMoves++;
+    }
+    push(first.i, `SET_GCODE_OFFSET Z_ADJUST=${fmtUm(target - cur)} ${LADDER_TAG} ${note} (descend while moving)`);
+    inserted++;
+    let done = 0;
+    for (const sg of segs) {
+      done += sg.len;
+      const h = sg === segs[segs.length - 1] ? hEnd : Math.round(hStart + ((hEnd - hStart) * done) / rampLen);
+      push(sg.i, `G1 X${fmtXY(sg.x1)} Y${fmtXY(sg.y1)} Z${fmtUm(h - target)} ${LADDER_TAG} descend`);
+      rampMoves++;
+    }
+    cur = target;
+    return true;
   };
 
   const labelStarts = new Set(segments.map((sg) => sg.start));
@@ -584,13 +808,27 @@ export function prepareLadderGcode(gcode: string, layout: OffsetLayout, opts: Pr
     // Fail-safe: a travel is lifted even where it clears every patch (the frame's layer 2). On the
     // first real 245 mm print the band curled up and the frame's layer 2 caught it.
     if (failSafe) travelsClear = false;
+    // A short hop at the height just printed, which is the top of everything printed so far (no
+    // object label in between): lifting would only add a Z move up and down where it stands.
+    if (firstFree >= 0 && prevIsExtrusion && c.value !== OTHER && c.value === cur && c.i < lines.length && kinds[c.i] === "extrude") {
+      let len = 0;
+      let ok = Number.isFinite(zBefore[firstFree]) && um(zBefore[firstFree]) + cur >= slopeTopBefore[c.i];
+      for (let i = prev.i + 1; ok && i < c.i; i++) {
+        if (labelStarts.has(i) || isEnd(lines[i]) || zAt[i] === zAt[i] || zAt[i] === -Infinity) ok = false;
+        else if (kinds[i] === "travel" && i >= firstFree) {
+          if (!flatTravel(i)) ok = false;
+          else len += Math.hypot(posX[i] - posX[i - 1], posY[i] - posY[i - 1]);
+        }
+      }
+      if (ok && len < SHORT_TRAVEL_MM) travelsClear = true;
+    }
     if (firstFree >= 0 && !samePatch && patchSeen && !endDone && !travelsClear) {
       // Lift before the next object's start label if there is one before the
       // travel: if that object is excluded at runtime, Klipper drops the moves
       // of its block (the offset commands still run, only their MOVE is
       // suppressed), so the lift goes before the label to happen with a move
       // the nozzle actually makes.
-      adjust(liftLine(firstFree), lift, "travel lift");
+      if (!climb(prev.i, c.i, lastTravel, lift, "travel lift")) adjust(liftLine(firstFree), lift, "travel lift");
     }
     const at = lastTravel >= 0 ? lastTravel + 1 : c.i;
     // Never lower the nozzle in place below what it has just printed: a
@@ -606,7 +844,7 @@ export function prepareLadderGcode(gcode: string, layout: OffsetLayout, opts: Pr
       // 0 without a move, so the nozzle stays at the lift until an absolute Z
       // move, and macros that set their own offset are not undone later.
       // Always written (even as 0.000) so the end of the ladder is explicit.
-      adjust(c.i, lift, "lift before the end G-code");
+      if (!climb(prev.i, c.i, lastTravel, lift, "lift before the end G-code")) adjust(c.i, lift, "lift before the end G-code");
       {
         const list = inserts.get(c.i) ?? [];
         list.push(`SET_GCODE_OFFSET Z_ADJUST=${fmtUm(-cur)} ${LADDER_TAG} final reset before the end G-code (no move)`);
@@ -634,18 +872,45 @@ export function prepareLadderGcode(gcode: string, layout: OffsetLayout, opts: Pr
       // Never run a command below the base (cur < 0), even where it would clear.
       // Fail-safe: commands are lifted too, even where the nozzle clears every patch (a parking macro
       // between frame extrusions on layer 2 would otherwise move at 0.4 mm over a possibly curled band).
-      if (patchSeen && !(cur >= 0 && !failSafe && clearsAll(c.i, cur))) adjust(liftLine(c.i), lift, "lift before non-ladder command");
-    } else if (c.note) adjust(at, c.value, c.note, true);
-    else adjust(at, c.value, c.seg >= 0 ? `${segments[c.seg].name} offset ${fmtUm(c.value)}` : "base height for non-ladder printing");
+      if (patchSeen && !(cur >= 0 && !failSafe && clearsAll(c.i, cur)) && !climb(prev.i, c.i, lastTravel, lift, "lift before non-ladder command")) adjust(liftLine(c.i), lift, "lift before non-ladder command");
+    } else {
+      const note = c.note ?? (c.seg >= 0 ? `${segments[c.seg].name} offset ${fmtUm(c.value)}` : "base height for non-ladder printing");
+      if (!descend(firstFree, lastTravel, c.i, c.value, note)) adjust(at, c.value, note, !!c.note, c.i);
+    }
+    climbStop = null;
     if (c.seg >= 0) patchSeen = true;
     if (c.i < lines.length && kinds[c.i] === "extrude") lastPrinted = c.value;
     prev = c;
   }
 
+  // Heat soak: before the first object's label, after the start G-code (which heated the bed).
+  let heatSoakTemps: { standby: number; print: number } | null = null;
+  if (soak > 0) {
+    const at = Math.min(...segments.map((sg) => sg.start));
+    let print = 0;
+    for (let i = 0; i < at; i++) {
+      const code = stripComment(lines[i]);
+      // M104/M109 S…, or a start macro's parameter (PRINT_START EXTRUDER=210).
+      const m = /^M10[49]\s+(?:.*\s)?S(\d+(?:\.\d+)?)/i.exec(code) ?? /^[A-Z_][A-Z0-9_]*\s.*\b(?:EXTRUDER|EXTRUDER_TEMP|HOTEND|HOTEND_TEMP|NOZZLE|NOZZLE_TEMP)=(\d+(?:\.\d+)?)/i.exec(code);
+      if (m && Number(m[1]) > 0) print = Number(m[1]);
+    }
+    if (!(print > 0)) throw new Error("Heat soak: no nozzle temperature (M104/M109 S…, or EXTRUDER=… on the start macro) before the first object, so the temperature to come back to is unknown; pass heat_soak_minutes: 0 or set the temperature in the start G-code");
+    const standby = Math.min(Math.round(standbyWanted), Math.round(print));
+    heatSoakTemps = { standby, print };
+    const list = inserts.get(at) ?? [];
+    list.unshift(
+      `M117 Ladder heat soak ${soak} min ${LADDER_TAG}`,
+      `M104 S${standby} ${LADDER_TAG} heat soak: nozzle at standby (no ooze)`,
+      ...Array.from({ length: soak }, (_, k) => `G4 P60000 ${LADDER_TAG} heat soak ${k + 1}/${soak} min`),
+      `M109 S${Math.round(print)} ${LADDER_TAG} heat soak done: back to printing temperature`,
+    );
+    inserts.set(at, list);
+  }
+
   // Header: what was done, and what to do after a cancelled print.
   const head = inserts.get(0) ?? [];
   head.unshift(
-    `${LADDER_TAG}: per-patch SET_GCODE_OFFSET Z_ADJUST lines (relative, sum 0)${failSafe ? `; fail-safe: travels between objects ${fmtUm(lift)} mm above the base (${fmtUm(um(hopMm))} mm over the highest offset), patches in ascending offset order` : ""}. If this print is cancelled, the adjustment in effect stays active: run SET_GCODE_OFFSET Z=<your usual offset> (normally 0) or FIRMWARE_RESTART before the next print. ${endReset >= 0 ? "The adjustment is back to 0 (no move) before the end G-code." : "The end G-code runs at the lift and the final reset is the last line (" + (endCmdFound ? "an absolute Z move below the highest patch's Z + the lift follows the last patch" : "no command follows the last patch") + "): if your end G-code/PRINT_END sets an absolute SET_GCODE_OFFSET Z=, run SET_GCODE_OFFSET Z=<your usual offset> after the print."}`,
+    `${LADDER_TAG}: per-patch SET_GCODE_OFFSET Z_ADJUST lines (relative, sum 0)${failSafe ? `; fail-safe: travels between objects ${fmtUm(lift)} mm above the base (${fmtUm(um(hopMm))} mm over the highest offset), patches in ascending offset order` : ""}; the nozzle climbs while moving (on the wipe) and comes down over the last ${RAMP_MM} mm of a travel, where possible (G1 lines tagged climb/descend)${soak > 0 ? `; heat soak ${soak} min before the first object` : ""}. If this print is cancelled, the adjustment in effect stays active: run SET_GCODE_OFFSET Z=<your usual offset> (normally 0) or FIRMWARE_RESTART before the next print. ${endReset >= 0 ? "The adjustment is back to 0 (no move) before the end G-code." : "The end G-code runs at the lift and the final reset is the last line (" + (endCmdFound ? "an absolute Z move below the highest patch's Z + the lift follows the last patch" : "no command follows the last patch") + "): if your end G-code/PRINT_END sets an absolute SET_GCODE_OFFSET Z=, run SET_GCODE_OFFSET Z=<your usual offset> after the print."}`,
   );
   inserts.set(0, head);
 
@@ -679,6 +944,11 @@ export function prepareLadderGcode(gcode: string, layout: OffsetLayout, opts: Pr
     failSafe,
     hop: hopMm,
     printOrder,
+    heatSoakMinutes: soak,
+    heatSoakTemps,
+    settingsWarnings: coarse ? [] : ladderSettingsWarnings(lines),
+    standstillZMoves: standstill,
+    slopeMoves: rampMoves,
   };
 }
 
@@ -711,7 +981,14 @@ export function checkSimulation(gcode: string, layout: OffsetLayout, format: Lab
   const maxUm = um(maxOffsetOf(layout));
   if (offsetLiftUm > maxUm || offsetLiftUm < 0 || liftUm < offsetLiftUm || liftUm > offsetLiftUm + um(MAX_HOP)) throw new Error("lift exceeds the limit");
   const cls = new LineClassifier();
+  /** Cumulative Z_ADJUST (Klipper's base position). */
   let cur = 0;
+  /** Offset the nozzle is physically at: changes with MOVE=1, or with the next absolute Z move after a change without MOVE. */
+  let applied = 0;
+  /** A change without MOVE waits for the next absolute Z move (only quiet lines may come first). */
+  let pending = false;
+  /** Inside a slope down to the next extrusion: only quiet lines, more slope moves and travels that do not move until it. */
+  let descending = false;
   let inside: { value: number; occ: number } | null = null;
   let occ = 0;
   let last: { value: number; occ: number; extrusion: boolean } = { value: 0, occ: -1, extrusion: false };
@@ -726,46 +1003,68 @@ export function checkSimulation(gcode: string, layout: OffsetLayout, format: Lab
   /** Highest physical top printed so far, µm: patches (Z + offset) and everything else (Z). */
   let patchTopUm = -Infinity;
   let otherTopUm = -Infinity;
+  /** Same for slopes and short hops: without the start G-code's purge line (before the first ;LAYER_CHANGE). */
+  let slopeTopUm = -Infinity;
+  const hasLayerChange = gcode.split("\n").some((l) => LAYER_CHANGE.test(l));
+  let layerSeen = false;
+  /** Travel since the last extrusion, outside its first wipe, mm. */
+  let travelled = 0;
   /** An object label started since the last extrusion: travels there never skip the lift (exclude_object). */
   let labelSinceExtrusion = false;
-  /** Adjustment in force at the first object label since the last extrusion. */
+  /** Physical offset at the first object label since the last extrusion. */
   let curAtLabel = 0;
-  /** Lowest nominal Z of the current line's move (see `zNom` in the planner). */
-  let zLow: number | null = null;
-  const clears = () => zLow !== null && um(zLow) + cur >= patchTopUm + clearMarginUm(offsetLiftUm) && um(zLow) + cur >= otherTopUm;
   let n = 0;
   const fail = (msg: string, l: string) => {
     throw new Error(`Internal check failed: ${msg}: ${l}`);
   };
+  const limit = (l: string) => {
+    if (cur < -maxUm || cur > Math.max(maxUm, liftUm)) throw new Error(`Cumulative Z_ADJUST would reach ${fmtUm(cur)} mm (limit -${fmtUm(maxUm)}..+${fmtUm(Math.max(maxUm, liftUm))}): ${l}`);
+  };
   for (const raw of gcode.split("\n")) {
     const l = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    let tagged = false;
     if (l.includes(LADDER_TAG)) {
       if (l.startsWith(LADDER_TAG)) continue; // header comment
-      const m = /^SET_GCODE_OFFSET Z_ADJUST=([-+]?\d+\.\d+)(?: MOVE=1)? ;/.exec(l);
-      if (!m) throw new Error(`Malformed ladder line: ${l}`);
-      const d = um(Number(m[1]));
       if (ended) fail("ladder line after the final reset", l);
-      if (!l.includes(" MOVE=1 ")) {
-        if (patchSeen && cur !== liftUm) fail(`final reset from ${fmtUm(cur)} mm instead of the lift ${fmtUm(liftUm)} mm (the nozzle would stay lower than the ladder's top)`, l);
-        ended = true;
+      const m = /^SET_GCODE_OFFSET Z_ADJUST=([-+]?\d+\.\d+)( MOVE=1)? ;/.exec(l);
+      if (m) {
+        const d = um(Number(m[1]));
+        if (pending || descending) fail("offset change while another one is still being applied", l);
+        if (m[2]) {
+          if (d < 0 && !movedAway && applied + d < lastPrinted) fail("nozzle lowered in place below what was just printed (no travel away first)", l);
+          cur += d;
+          applied += d;
+        } else if (/final reset/.test(l)) {
+          if (patchSeen && (cur !== liftUm || applied !== liftUm)) fail(`final reset from ${fmtUm(applied)} mm instead of the lift ${fmtUm(liftUm)} mm (the nozzle would stay lower than the ladder's top)`, l);
+          cur += d;
+          ended = true;
+        } else {
+          cur += d;
+          pending = true;
+        }
+        limit(l);
+        continue;
       }
-      if (d < 0 && l.includes(" MOVE=1 ") && !movedAway && cur + d < lastPrinted) {
-        fail("nozzle lowered in place below what was just printed (no travel away first)", l);
+      if (/^(M104 S\d+|M109 S\d+|G4 P\d+|M117 [^;]*) ;/.test(l)) {
+        // Heat soak, before the first patch only.
+        if (patchSeen) fail("heat soak line after printing started", l);
+        continue;
       }
-      cur += d;
-      if (cur < -maxUm || cur > Math.max(maxUm, liftUm)) throw new Error(`Cumulative Z_ADJUST would reach ${fmtUm(cur)} mm (limit -${fmtUm(maxUm)}..+${fmtUm(Math.max(maxUm, liftUm))})`);
-      continue;
+      if (!/^G1 X[-\d.]+ Y[-\d.]+( Z[-\d.]+)? ;/.test(l)) throw new Error(`Malformed ladder line: ${l}`);
+      tagged = true;
     }
     const start = format === "exclude_object" ? EXCL_START.exec(l) : CMT_START.exec(l);
+    const isEndLabel = format === "exclude_object" ? EXCL_END.test(l) : CMT_END.test(l);
+    if ((start || isEndLabel) && (pending || descending)) fail("object label between an offset change and the move that applies it", l);
     if (start) {
       const key = normalizeLabel(start[1] ?? start[2] ?? start[3]);
       const v = byName.get(key);
-      if (!labelSinceExtrusion) curAtLabel = cur;
+      if (!labelSinceExtrusion) curAtLabel = applied;
       labelSinceExtrusion = true;
       if (key === frameKey) inside = null; // the frame prints at 0, like any non-patch extrusion
       else if (v === undefined) fail("unknown object", l);
       else inside = { value: v, occ: ++occ };
-    } else if (format === "exclude_object" ? EXCL_END.test(l) : CMT_END.test(l)) {
+    } else if (isEndLabel) {
       inside = null;
       wipeOpen = false; // a wipe after the end label runs outside the object's block
     }
@@ -777,9 +1076,23 @@ export function checkSimulation(gcode: string, layout: OffsetLayout, format: Lab
       }
       inWipe = false;
     }
+    if (LAYER_CHANGE.test(l)) layerSeen = true;
     const zStart = cls.z;
+    const xStart = cls.x;
+    const yStart = cls.y;
+    const before = zStart === null ? null : um(zStart) + applied;
     const kind = cls.classify(l);
-    zLow = cls.z === null ? null : movesXY(l) ? (zStart === null ? null : Math.min(zStart, cls.z)) : cls.z;
+    if (pending) {
+      if (cls.zAbs) {
+        applied = cur;
+        pending = false;
+      } else if (kind !== "quiet" || cls.zSet) fail("offset change without MOVE not applied by an absolute Z move before the nozzle moves", l);
+    } else if (cls.zAbs) applied = cur;
+    const after = cls.z === null ? null : um(cls.z) + applied;
+    /** Lowest physical point of the move (a move with X/Y slants from where it starts). */
+    const low = after === null ? null : movesXY(l) ? (before === null ? null : Math.min(before, after)) : after;
+    const clears = () => low !== null && low >= patchTopUm + clearMarginUm(offsetLiftUm) && low >= otherTopUm;
+    const onTop = () => low !== null && low >= slopeTopUm;
     if (ended) {
       // Offset back to 0 without a move: only an absolute Z move applies it,
       // and none may go below the ladder's top at the lift.
@@ -787,17 +1100,31 @@ export function checkSimulation(gcode: string, layout: OffsetLayout, format: Lab
       if (cls.zSet && (cls.z === null || um(cls.z) < (topUm ?? um(layout.params.layerHeight) + liftUm))) fail("Z move below the ladder's top after the final reset", l);
       continue;
     }
+    if (tagged && !(kind === "travel" && cls.straightAbs)) fail("ladder slope line is not a straight travel", l);
+    if (descending && kind !== "extrude") {
+      if (tagged && cls.zSet) {
+        if (after === null || before === null || after > before || !onTop()) fail("slope below what was printed", l);
+        continue;
+      }
+      const still = xStart !== null && yStart !== null && cls.x !== null && cls.y !== null && Math.hypot(cls.x - xStart, cls.y - yStart) <= 0.002 && before === after;
+      if (kind === "quiet" && !cls.zSet) continue;
+      if (kind === "travel" && still) continue;
+      fail("the slope down does not end at the start of the next extrusion", l);
+    }
     if (kind === "extrude") labelSinceExtrusion = false;
     if (kind === "extrude" && cls.z !== null) {
       if (inside) patchTopUm = Math.max(patchTopUm, um(cls.z) + inside.value);
       else otherTopUm = Math.max(otherTopUm, um(cls.z));
+      if (inside || layerSeen || !hasLayerChange) slopeTopUm = Math.max(slopeTopUm, um(cls.z) + (inside ? inside.value : 0));
     }
     if (kind === "extrude") {
+      travelled = 0;
       // Physical top: a patch at up to its Z + the lift, anything else at its Z.
       if (cls.z !== null) topUm = Math.max(topUm ?? -Infinity, um(cls.z) + (inside ? liftUm : 0));
       n++;
+      descending = false;
       const want = inside ? inside.value : 0;
-      if (cur !== want) fail(`extrusion at ${fmtUm(cur)} mm instead of ${fmtUm(want)} mm`, l);
+      if (applied !== want || cur !== want) fail(`extrusion at ${fmtUm(applied)} mm instead of ${fmtUm(want)} mm`, l);
       last = { value: want, occ: inside ? inside.occ : -1, extrusion: true };
       if (inside) patchSeen = true;
       wipeOpen = true;
@@ -805,14 +1132,38 @@ export function checkSimulation(gcode: string, layout: OffsetLayout, format: Lab
       movedAway = false;
       lastPrinted = want;
     } else if (kind === "other") {
+      if (applied !== cur) fail("command while an offset change is not applied", l);
       const want = patchSeen ? liftUm : 0;
       // A command where the nozzle clears everything printed so far may run lower than the lift.
-      const skipped = patchSeen && cur >= 0 && clears();
-      if (cur !== want && !skipped) fail(`command at ${fmtUm(cur)} mm instead of ${fmtUm(want)} mm`, l);
+      const skipped = patchSeen && applied >= 0 && clears();
+      if (applied !== want && !skipped) fail(`command at ${fmtUm(applied)} mm instead of ${fmtUm(want)} mm`, l);
       if (patchSeen && !skipped && labelSinceExtrusion && curAtLabel !== liftUm) fail(`lift for this command after an object label, not before it (${fmtUm(curAtLabel)} mm at the label; an excluded object would not move)`, l);
       last = { value: want, occ: -1, extrusion: false };
       wipeOpen = false; // a command does not move the nozzle: wipe1Open stays
+    } else if (kind === "quiet") {
+      // A Z-only move that applies a lowering where the nozzle stands.
+      if (cls.zSet && !movedAway && before !== null && after !== null && after < before && applied < lastPrinted) fail("nozzle lowered in place below what was just printed (no travel away first)", l);
     } else if (kind === "travel") {
+      if (tagged && cls.zSet && before !== null && after !== null && after !== before) {
+        if (after > before) {
+          // Climb: in the first wipe right after an extrusion (over what was just printed), or
+          // starting at or above everything printed so far, before any object label; it ends at the lift.
+          const fromWipe = wipeOpen && inWipe && before - (um(zStart!) ) === last.value;
+          if (!(fromWipe || onTop()) || labelSinceExtrusion || applied !== liftUm) fail(`climb not from the height just printed up to the lift (${before} -> ${after}, ${applied}, ${labelSinceExtrusion})`, l);
+          if (!(wipe1Open && inWipe)) {
+            movedAway = true;
+            wipe1Open = false;
+          }
+          continue;
+        }
+        // Descent: the whole slope at or above everything printed so far, then straight into the next extrusion.
+        if (!onTop()) fail("slope below what was printed", l);
+        movedAway = true;
+        wipe1Open = false;
+        wipeOpen = false;
+        descending = true;
+        continue;
+      }
       // The first wipe ends over what was just printed: it never counts as moving away.
       if (!(wipe1Open && inWipe)) {
         movedAway = true;
@@ -820,18 +1171,23 @@ export function checkSimulation(gcode: string, layout: OffsetLayout, format: Lab
       }
       if (wipeOpen && inWipe) {
         // At the height just printed, or already lifted (never lower).
-        if (cur !== last.value && cur !== liftUm) fail(`wipe at ${fmtUm(cur)} mm instead of ${fmtUm(last.value)} mm`, l);
+        if (applied !== last.value && applied !== liftUm) fail(`wipe at ${fmtUm(applied)} mm instead of ${fmtUm(last.value)} mm`, l);
         continue;
       }
       wipeOpen = false;
+      if (xStart !== null && yStart !== null && cls.x !== null && cls.y !== null) travelled += Math.hypot(cls.x - xStart, cls.y - yStart);
+      else travelled = Infinity;
+      // A short hop at the height just printed, at the top of everything printed, no label since.
+      if (last.extrusion && !labelSinceExtrusion && travelled < SHORT_TRAVEL_MM && applied === last.value && onTop()) continue;
       const inPatch = inside !== null && last.occ === inside.occ;
       if (inPatch) {
-        if (cur !== inside!.value && cur !== liftUm) fail(`travel inside a patch at ${fmtUm(cur)} mm`, l);
+        if (applied !== inside!.value && applied !== liftUm) fail(`travel inside a patch at ${fmtUm(applied)} mm`, l);
       } else if (patchSeen && labelSinceExtrusion && curAtLabel !== liftUm) {
         fail(`travel after an object label lifted only inside it (${fmtUm(curAtLabel)} mm at the label; an excluded object's moves are dropped)`, l);
-      } else if (patchSeen && cur !== liftUm && (labelSinceExtrusion || !clears())) fail(`travel between patches at ${fmtUm(cur)} mm instead of the lift ${fmtUm(liftUm)} mm (and below what was printed)`, l);
+      } else if (patchSeen && applied !== liftUm && (labelSinceExtrusion || !clears())) fail(`travel between patches at ${fmtUm(applied)} mm instead of the lift ${fmtUm(liftUm)} mm (and below what was printed)`, l);
     }
   }
+  if (pending || descending) throw new Error("Internal check failed: the file ends inside an offset change");
   if (cur !== 0) throw new Error(`Cumulative Z_ADJUST does not return to 0 (ends at ${fmtUm(cur)} mm)`);
   return n;
 }
@@ -841,9 +1197,40 @@ export function verifyLadderOffsets(gcode: string): number {
   let sum = 0;
   for (const l of gcode.split("\n")) {
     if (!l.includes(LADDER_TAG) || l.startsWith(LADDER_TAG)) continue;
+    if (/^(G1 |M104 |M109 |G4 |M117 )/.test(l)) continue; // slopes and heat soak
     const m = /^SET_GCODE_OFFSET Z_ADJUST=([-+]?\d+\.\d+)/.exec(l);
     if (!m) throw new Error(`Malformed ladder line: ${l}`);
     sum += um(Number(m[1]));
   }
   return sum;
+}
+
+/**
+ * Compare the slicer's config block (`; key = value` after `; CONFIG_BLOCK_START`, OrcaSlicer) with
+ * the ladder's project settings. A filament key without a per-filament override ("nil" or absent)
+ * takes the printer's value (the same key without "filament_").
+ */
+export function ladderSettingsWarnings(lines: string[]): string[] {
+  const start = lines.findIndex((l) => /^;\s*CONFIG_BLOCK_START/.test(l));
+  if (start < 0) return [];
+  const cfg = new Map<string, string>();
+  for (let i = start + 1; i < lines.length; i++) {
+    if (/^;\s*CONFIG_BLOCK_END/.test(lines[i])) break;
+    const m = /^;\s*([a-z0-9_]+)\s*=\s*(.*?)\s*$/.exec(lines[i]);
+    if (m) cfg.set(m[1], m[2]);
+  }
+  const out: string[] = [];
+  const unset = (v: string | undefined) => v === undefined || v === "" || v === "nil";
+  for (const [k, want] of Object.entries(LADDER_PROJECT_SETTINGS.process)) {
+    const got = cfg.get(k);
+    if (got !== undefined && got !== want) out.push(`${k} = ${got} (want ${want})`);
+  }
+  for (const [k, want] of Object.entries(LADDER_PROJECT_SETTINGS.filament)) {
+    let got = cfg.get(k);
+    if (unset(got)) got = cfg.get(k.replace(/^filament_/, ""));
+    // Per-extruder lists ("5,5"): the ladder uses one filament.
+    got = got?.split(",")[0];
+    if (got !== undefined && got !== want) out.push(`${k} = ${got} (want ${want})`);
+  }
+  return out;
 }

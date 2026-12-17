@@ -3,7 +3,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultZones, generateLayout, latinSquare, offsetCode, parsePatchName, patchName, validateLayout } from "@/core/ladder/layout";
-import { LADDER_FRAME_SETTINGS, LADDER_PATCH_SETTINGS, frameMeshData, frameSettings, ladder3mf, ladderObjectOrder, unzipStore } from "@/core/ladder/threemf";
+import { LADDER_FRAME_SETTINGS, LADDER_PATCH_SETTINGS, LADDER_PROJECT_SETTINGS, SEAM_FROM_CORNER, frameMeshData, frameSeamSpots, frameSettings, ladder3mf, ladderObjectOrder, patchMeshData, unzipStore } from "@/core/ladder/threemf";
 import type { Rect } from "@/core/ladder/layout";
 
 /** Exact area of a union of axis-aligned rects (coordinate compression). */
@@ -184,23 +184,23 @@ describe("ladder layout with the binding frame (default)", () => {
     expect(() => generateLayout({ bedX: 245, bedY: 245, patchSize: 8.1 })).toThrow(/clear of/);
     expect(() => generateLayout({ bedX: 245, bedY: 245, patchSize: 8.2 })).not.toThrow();
   });
-  it("v1.5.1 defaults: 3×3 zones of 4×4 patches on a 245 mm bed, 0.4 mm strips, 1.2 mm ribs (0.4 mm on each patch edge), 5 mm margin, cut band", () => {
+  it("v1.5.3 defaults: 3×3 zones of 4×4 patches on a 245 mm bed, 0.4 mm strips, 1.2 mm ribs (0.4 mm on each patch edge), 5 mm margin, 6.5 mm cut band", () => {
     const d = generateLayout({ bedX: 245, bedY: 245 });
-    expect(d.params).toMatchObject({ zonesX: 3, zonesY: 3, offsets: [-0.06, -0.02, 0.02, 0.06], strip: 0.4, rib: 1.2, band: 3.5, frame: true, margin: 5, bandCut: 0.8 });
+    expect(d.params).toMatchObject({ zonesX: 3, zonesY: 3, offsets: [-0.06, -0.02, 0.02, 0.06], strip: 0.4, rib: 1.2, band: 6.5, frame: true, margin: 5, bandCut: 0.8 });
     expect(d.patches.length).toBe(144);
-    expect(d.patch).toBe(19);
+    expect(d.patch).toBe(18.5);
     expect(d.sheet).toEqual({ x0: 5, y0: 5, x1: 240, y1: 240 });
     // v1.3 geometry with the old margin and a continuous band.
-    expect(generateLayout({ bedX: 245, bedY: 245, margin: 0.5, bandCut: 0 }).patch).toBe(19.75);
+    expect(generateLayout({ bedX: 245, bedY: 245, margin: 0.5, bandCut: 0, band: 3.5 }).patch).toBe(19.75);
     expect((d.params.rib - d.params.strip) / 2).toBeCloseTo(0.4, 9);
-    expect(d.patch - d.params.rib).toBeGreaterThan(17.5);
+    expect(d.patch - d.params.rib).toBeGreaterThan(17);
   });
   it("is on by default: band around the block, patches sized to leave room for it", () => {
     expect(generateLayout({ bedX: 245, bedY: 245 }).params.frame).toBe(true);
     expect(l.params.frame).toBe(true);
     expect(f.name).toBe("L_frame");
     expect(l.patches.length).toBe(400);
-    expect(l.patch).toBe(11.85);
+    expect(l.patch).toBe(11.55);
     expect(l.sheet).toEqual({ x0: 0.5, y0: 0.5, x1: 244.5, y1: 244.5 });
     expect(l.block).toEqual({ x0: 0.5 + band, y0: 0.5 + band, x1: 244.5 - band, y1: 244.5 - band });
     expect(f.height).toBeCloseTo(2 * l.params.layerHeight, 9);
@@ -227,7 +227,7 @@ describe("ladder layout with the binding frame (default)", () => {
       const my = (p.rect.y0 + p.rect.y1) / 2;
       for (const [x, y] of [[p.rect.x0 + 0.01, my], [p.rect.x1 - 0.01, my], [mx, p.rect.y0 + 0.01]]) expect(contains(f.layer2, x, y)).toBe(true);
     }
-    expect(l.patch - rib).toBeGreaterThanOrEqual(10);
+    expect(l.patch - rib).toBeGreaterThanOrEqual(9.5);
   });
   it("keeps the fiducial: an empty hole inside the sheet, not covered by the frame", () => {
     const fd = l.fiducial;
@@ -260,6 +260,57 @@ describe("ladder layout with the binding frame (default)", () => {
     expect(vol).toBeCloseTo(l.params.layerHeight * (unionArea(f.layer1) + unionArea(f.layer2)), 1);
     expect(Math.min(...verts.map((v) => v[2]))).toBe(0);
     expect(Math.max(...verts.map((v) => v[2]))).toBeCloseTo(f.height, 9);
+  });
+  const closed = (verts: [number, number, number][], tris: [number, number, number][]) => {
+    const edges = new Map<string, number>();
+    let vol = 0;
+    for (const [a, b, c] of tris) {
+      for (const [p, q] of [[a, b], [b, c], [c, a]]) edges.set(`${p},${q}`, (edges.get(`${p},${q}`) ?? 0) + 1);
+      const [A, B, C] = [verts[a], verts[b], verts[c]];
+      vol += (A[0] * (B[1] * C[2] - B[2] * C[1]) - A[1] * (B[0] * C[2] - B[2] * C[0]) + A[2] * (B[0] * C[1] - B[1] * C[0])) / 6;
+    }
+    for (const [k, n] of edges) {
+      const [p, q] = k.split(",");
+      expect(n).toBe(1);
+      expect(edges.get(`${q},${p}`)).toBe(1);
+    }
+    return vol;
+  };
+  it("v1.5.3 patch mesh: closed box with a 1 mm seam enforcer on the front face, SEAM_FROM_CORNER from the right corner", () => {
+    const p = l.patches[5];
+    const { verts, tris } = patchMeshData(p.rect, l.params.layerHeight);
+    const vol = closed(verts, tris.map((t) => t.v));
+    expect(vol).toBeCloseTo((p.rect.x1 - p.rect.x0) * (p.rect.y1 - p.rect.y0) * l.params.layerHeight, 6);
+    const painted = tris.filter((t) => t.seam);
+    expect(painted.length).toBe(2);
+    for (const t of painted)
+      for (const i of t.v) {
+        expect(verts[i][1]).toBeCloseTo(p.rect.y0, 9);
+        expect(Math.abs(verts[i][0] - (p.rect.x1 - SEAM_FROM_CORNER))).toBeLessThanOrEqual(0.5 + 1e-9);
+      }
+  });
+  it("v1.5.3 frame seam spots: the mesh stays closed; painted faces are vertical, on window faces or the band's inner face, away from the nodes", () => {
+    const spots = frameSeamSpots(l);
+    expect(spots.length).toBeGreaterThan(l.patches.length);
+    const { verts, tris, seam } = frameMeshData(f, l.params.layerHeight, spots);
+    const vol = closed(verts, tris);
+    expect(vol).toBeCloseTo(l.params.layerHeight * (unionArea(f.layer1) + unionArea(f.layer2)), 1);
+    const seamsX = [...new Set(l.patches.flatMap((p) => [p.cell.x0, p.cell.x1]))];
+    const seamsY = [...new Set(l.patches.flatMap((p) => [p.cell.y0, p.cell.y1]))];
+    const painted = tris.filter((_, i) => seam[i]);
+    expect(painted.length).toBeGreaterThan(2 * l.patches.length);
+    for (const t of painted) {
+      const vs = t.map((i) => verts[i]);
+      const vertical = vs.every((v) => Math.abs(v[0] - vs[0][0]) < 1e-9) || vs.every((v) => Math.abs(v[1] - vs[0][1]) < 1e-9);
+      expect(vertical).toBe(true);
+      const cx = vs.reduce((a, v) => a + v[0], 0) / 3;
+      const cy = vs.reduce((a, v) => a + v[1], 0) / 3;
+      // At least 3 mm from every lattice node (the nodes are where the seams cross, the block edge included).
+      const node = Math.min(...seamsX.flatMap((x) => seamsY.map((y) => Math.hypot(cx - x, cy - y))));
+      expect(node).toBeGreaterThanOrEqual(3);
+      // And at least 3 mm from the sheet's outer edge.
+      expect(Math.min(cx - l.sheet.x0, l.sheet.x1 - cx, cy - l.sheet.y0, l.sheet.y1 - cy)).toBeGreaterThanOrEqual(3);
+    }
   });
 });
 
@@ -386,7 +437,11 @@ describe("ladder 3MF", () => {
     expect(frameSettings(generateLayout({ bedX: 245, bedY: 245, rib: 2, strip: 0.9 })).outer_wall_line_width).toBeUndefined();
     // v1.5.2: Arachne left a tiny loop (retract, prime, lift) on every lattice node: classic walls, random seams.
     expect(LADDER_FRAME_SETTINGS).toMatchObject({ wall_generator: "classic", seam_position: "random", gap_fill_target: "nowhere" });
-    expect(LADDER_PATCH_SETTINGS.seam_position).toBe("random");
+    // v1.5.3: patch walls start on the painted seam (front face, near the infill's first corner), no brim ears.
+    expect(LADDER_PATCH_SETTINGS).toMatchObject({ seam_position: "back", retract_after_outer_wall: "0", brim_type: "no_brim", wall_loops: "1" });
+    expect(LADDER_FRAME_SETTINGS.brim_type).toBe("no_brim");
+    expect(LADDER_PROJECT_SETTINGS.process).toMatchObject({ print_order: "as_obj_list", reduce_crossing_wall: "0" });
+    expect(Number(LADDER_PROJECT_SETTINGS.filament.filament_retraction_minimum_travel)).toBeGreaterThan(SEAM_FROM_CORNER);
     const model = new TextDecoder().decode(files.get("3D/3dmodel.model"));
     for (const [, id, name] of objs) expect(model).toContain(`<object id="${id}" name="${name}" type="model">`);
     const xml = new TextDecoder().decode(files.get("3D/3dmodel.model"));
@@ -397,7 +452,10 @@ describe("ladder 3MF", () => {
     expect(new Set(names).size).toBe(l.patches.length + 1);
     const offs = names.map((n) => (n === "L_frame" ? 0 : l.patches.find((p) => p.name === n)!.offset));
     expect(offs).toEqual([...offs].sort((a, b) => a - b));
-    expect((xml.match(/<triangle /g) ?? []).length).toBe(12 * l.patches.length + frameMeshData(l.frame!, l.params.layerHeight).tris.length);
+    const frameMesh = frameMeshData(l.frame!, l.params.layerHeight, frameSeamSpots(l));
+    expect((xml.match(/<triangle /g) ?? []).length).toBe(20 * l.patches.length + frameMesh.tris.length);
+    // Seam enforcers: 2 triangles per patch, the frame's painted faces.
+    expect((xml.match(/paint_seam="4"/g) ?? []).length).toBe(2 * l.patches.length + frameMesh.seam.filter(Boolean).length);
     const noFrame = new TextDecoder().decode(unzipStore(ladder3mf(generateLayout({ bedX: 245, bedY: 245, frame: false }))).get("3D/3dmodel.model"));
     expect([...noFrame.matchAll(/name="(L_frame)"/g)].length).toBe(0);
     const s0 = ladderObjectOrder(l)[0] as (typeof l.patches)[number];

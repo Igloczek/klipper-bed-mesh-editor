@@ -505,10 +505,13 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
         const inZ = (x: number, y: number) => x >= z.rect.x0 && x < z.rect.x1 && y >= z.rect.y0 && y < z.rect.y1;
         let exp = 0;
         for (const p of pos) for (const [a0, a1] of spans) if (vertical ? inZ(p, (a0 + a1) / 2) : inZ((a0 + a1) / 2, p)) exp++;
-        const mine = got.filter((m) => inZ(m.x, m.y)).map((m) => Math.abs(m.v)).sort((p, q) => p - q);
+        // Signed offsets: corners a few mm off move every rib of a zone the same way, while stray finds on a
+        // faint axis (patch texture) scatter both ways (v1.5.3: with the 6.5 mm band default, a zone's 4 real
+        // faint-axis ribs at <= 0.3 mm plus 6 stray finds at -1.9..+3.0 mm gave a |offset| median of 1.6 mm).
+        const mine = got.filter((m) => inZ(m.x, m.y)).map((m) => m.v).sort((p, q) => p - q);
         // A zone with no rib found on this axis has no evidence there (median 0 = not checked): it then rests
         // on the other axis's 50% rule, the fiducial and the 3 mm stability re-read.
-        return { exp, n: mine.length, med: mine.length ? mine[Math.floor(mine.length / 2)] : 0 };
+        return { exp, n: mine.length, med: mine.length ? Math.abs(mine[Math.floor(mine.length / 2)]) : 0 };
       });
     const zx = zoneStats(mx, xs, rowsY, true);
     const zy = zoneStats(my, ys, colsX, false);
@@ -1251,19 +1254,24 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
   // or mirrored: every zone uncertain); manual corners are trusted when the fiducial patch itself is gone.
   const fidIdx = layout.patches.findIndex((p) => p.cell.x0 <= layout.fiducial.x0 && p.cell.x1 >= layout.fiducial.x1 && p.cell.y0 <= layout.fiducial.y0 && p.cell.y1 >= layout.fiducial.y1);
   const fiducialPatchMissing = fidIdx >= 0 && !!scores[fidIdx].missing;
+  // The fiducial found by the check itself (before trusting manual corners over a missing fiducial patch).
+  // Its score compares the notch with the plastic just in front of it in the same patch, so a patch that
+  // is really gone scores ~0; a thin, see-through patch at the lowest offset can still be classed
+  // "missing" (bare screen) and show the notch clearly (the real v1.5.2 photo: score 0.155, margin 0.134).
+  const fiducialFound = orientation.agreesWithCorners;
   if (cornersSource === "manual" && fiducialPatchMissing) orientation = { ...orientation, agreesWithCorners: true };
   const autoOrientationWeak = cornersSource === "auto" && !orientation.agreesWithCorners;
   const orientationRefused = !orientation.agreesWithCorners;
-  // Absent ribs (not displaced ones): the fiducial itself must be found (not merely a missing patch
-  // trusted as given), so it anchors the windows against a whole-cell error.
+  // Absent ribs (not displaced ones): the fiducial itself must be found by the check (not merely trusted
+  // from manual corners over a missing fiducial patch), so it anchors the windows against a whole-cell
+  // error. v1.5.3: a fiducial patch classed missing no longer blocks this when the notch itself is found.
   // Only with corners given by hand: an automatic outline of a sheet torn enough to lose its ribs is suspect.
   // Faint ribs found on the corners' grid in every zone (any corners: the ribs found confirm them).
   const noRibsFallback =
     !!layout.frame &&
     !reg.info.applied &&
     ((cornersSource === "manual" && !!reg.info.ribsAbsent) || !!reg.info.ribsOnGrid) &&
-    orientation.agreesWithCorners &&
-    !fiducialPatchMissing;
+    fiducialFound;
   const { offsets } = layout.params;
   const offsetStep = (offsets[offsets.length - 1] - offsets[0]) / (offsets.length - 1);
   const gMax = maxZoneGradient(layout);
@@ -1393,7 +1401,7 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
       (suggestion ? suggestion + " " : "") +
       "The fiducial (the notch in the front-left zone) is not where the given corners put it (they look rotated, mirrored or shifted), so every zone is reported uncertain: check which corner is which (front-left = the bed's front-left), or omit corners to detect them.";
   }
-  if (fiducialPatchMissing && cornersSource === "manual") {
+  if (fiducialPatchMissing && cornersSource === "manual" && !fiducialFound) {
     suggestion = (suggestion ? suggestion + " " : "") + "The fiducial patch is missing: the orientation is taken from the given corners as they are.";
   }
   if (noRibsFallback) {
