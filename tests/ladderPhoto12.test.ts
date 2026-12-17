@@ -30,6 +30,7 @@ const layout = generateLayout({
   band: 3.5,
   strip: 0.9,
   rib: 1.8,
+  bandCut: 0,
 });
 const mesh = parseMeshText(fixtureText("mesh-test8.cfg"));
 const photo = () => fixtureImage("test12-ladder-backlit.jpg");

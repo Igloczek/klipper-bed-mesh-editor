@@ -33,7 +33,7 @@ import { serializeMesh } from "@/utils/meshParser";
 import { drawText, textWidth } from "../annotate";
 import { detectQuad, nameCorners } from "../corners";
 import { roundTo } from "../deltas";
-import { applyHomography, solveHomography, type Point, type SheetCorners } from "../geometry";
+import { applyHomography, quadShapeProblem, solveHomography, type Point, type SheetCorners } from "../geometry";
 import { boxBlur, createImage, luma, type RgbaImage } from "../image";
 import { rectify } from "../rectify";
 import type { PhotoMode } from "../types";
@@ -265,20 +265,9 @@ function orientationScores(L: Float32Array, S: number, layout: CoarseLayout, lv:
   return FLIPS.map((f) => b(flipRect(layout, nIn, f)) - b(flipRect(layout, ref, f)));
 }
 
-/** Why the auto-detected outline is not the block (null when it fits): side ratios and aspect within 15%. */
+/** Why the auto-detected outline is not the block (null when it fits): convex, side ratios and aspect within 15%. */
 function outlineMismatch(layout: CoarseLayout, c: SheetCorners): string | null {
-  const d = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y);
-  const top = d(c.backLeft, c.backRight);
-  const bottom = d(c.frontLeft, c.frontRight);
-  const left = d(c.backLeft, c.frontLeft);
-  const right = d(c.backRight, c.frontRight);
-  const ratio = (a: number, b: number) => Math.min(a, b) / Math.max(a, b);
-  const want = (layout.block.x1 - layout.block.x0) / (layout.block.y1 - layout.block.y0);
-  const got = (top + bottom) / (left + right);
-  if (ratio(top, bottom) < OUTLINE_TOLERANCE) return `front and back edges differ ${Math.round((1 - ratio(top, bottom)) * 100)}%`;
-  if (ratio(left, right) < OUTLINE_TOLERANCE) return `left and right edges differ ${Math.round((1 - ratio(left, right)) * 100)}%`;
-  if (ratio(got, want) < OUTLINE_TOLERANCE) return `width/height ${got.toFixed(2)}, the block is ${want.toFixed(2)}`;
-  return null;
+  return quadShapeProblem(c, (layout.block.x1 - layout.block.x0) / (layout.block.y1 - layout.block.y0), OUTLINE_TOLERANCE)?.replace("the sheet is", "the block is") ?? null;
 }
 
 /** The rank-0 patch itself (outside its notch) is plastic in this orientation: an empty cell is no fiducial. */

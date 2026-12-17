@@ -286,6 +286,43 @@ describe("analyze_ladder on a synthetic backlit photo", () => {
     }
   });
 
+  it("frame layer 2 never printed (ribs absent): read from the corners + fiducial at lower confidence; displaced ribs are still refused", () => {
+    // The real v1.4 print was cancelled during the frame's layer 2: no ribs to register on.
+    const noRibs = { ...layout, frame: { ...layout.frame!, layer2: [] } };
+    const img = renderLadderPhoto(noRibs, field);
+    const c = { frontLeft: { x: 260, y: 1400 }, frontRight: { x: 1560, y: 1380 }, backRight: { x: 1500, y: 110 }, backLeft: { x: 300, y: 90 } };
+    const r = analyzeLadder({ image: img, layout, mesh, corners: c, annotate: false });
+    expect(r.registration!.applied).toBe(false);
+    expect(r.registration!.ribsAbsent).toBe(true);
+    expect(r.orientation.agreesWithCorners).toBe(true);
+    expect(r.suggestion).toMatch(/ribs look absent.*confidence × 0.6/);
+    const read = r.zones.filter((z) => z.status !== "uncertain");
+    expect(read.length).toBeGreaterThanOrEqual(6);
+    for (const z of read) {
+      const zr = layout.zones.find((q) => q.zx === z.zx && q.zy === z.zy)!;
+      expect(Math.abs(field(zr.cx, zr.cy) - z.delta)).toBeLessThanOrEqual(step / 2);
+      expect(z.confidence).toBeLessThanOrEqual(0.6);
+    }
+    // Ribs printed but the corners 8 mm off: the wide search finds them, so no fallback.
+    const ppm = 1250 / (layout.sheet.x1 - layout.sheet.x0);
+    const off = (m: number) => ({ frontLeft: { x: 260 + m * ppm, y: 1400 }, frontRight: { x: 1560 + m * ppm, y: 1380 }, backRight: { x: 1500 + m * ppm, y: 110 }, backLeft: { x: 300 + m * ppm, y: 90 } });
+    const withRibs = analyzeLadder({ image: renderLadderPhoto(layout, field), layout, mesh, corners: off(8), annotate: false });
+    expect(withRibs.registration!.ribsAbsent).toBeFalsy();
+    expect(withRibs.summary.uncertain).toBe(withRibs.zones.length);
+    // Half the ribs printed (cancelled mid-layer) and the corners 3 mm off: the ribs found sit off the
+    // corners' grid, so the corners cannot be trusted and nothing is read.
+    const mid = (layout.block.y0 + layout.block.y1) / 2;
+    const half = { ...layout, frame: { ...layout.frame!, layer2: layout.frame!.layer2.filter((q) => q.y1 <= mid + 1 && !(q.x1 - q.x0 > 50 && q.y0 > mid)) } };
+    const partial = analyzeLadder({ image: renderLadderPhoto(half, field), layout, mesh, corners: off(3), annotate: false });
+    expect(partial.registration!.applied).toBe(false);
+    expect(partial.registration!.ribsAbsent).toBeFalsy();
+    expect(partial.summary.uncertain).toBe(partial.zones.length);
+    // No ribs and the corners a whole cell off: the fiducial is not where they put it, so nothing is read.
+    const cell = analyzeLadder({ image: img, layout, mesh, corners: off(layout.patch), annotate: false });
+    expect(cell.summary.uncertain).toBe(cell.zones.length);
+    expect(cell.deltas.flat().every((v) => v === 0)).toBe(true);
+  });
+
   it("manual corners rotated or mirrored (the lattice is symmetric): the fiducial disagrees, every zone uncertain", () => {
     const img = renderLadderPhoto(layout, field);
     const c = { frontLeft: { x: 260, y: 1400 }, frontRight: { x: 1560, y: 1380 }, backRight: { x: 1500, y: 110 }, backLeft: { x: 300, y: 90 } };
