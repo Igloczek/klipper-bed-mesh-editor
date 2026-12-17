@@ -1696,6 +1696,13 @@ describe("v1.5.3 final council", () => {
     expect(r.heatSoakTemps).toEqual({ standby: 150, print: 190 });
     expect(r.gcode).toContain("M109 S190 ; klipper-bed-mesh ladder heat soak done");
     expect(() => prepareLadderGcode(src.replace("START_PRINT BED=60 EXTRUDER=210", "M109 S200\nSET_HEATER_TEMPERATURE HEATER=extruder"), layout, { heatSoakMinutes: 1 })).toThrow(/no nozzle temperature/);
+    // Placement: the Klipper heater commands do not move Z, so the soak stays at Z5 as with M109.
+    const z5 = "G1 Z5 F600\nSET_HEATER_TEMPERATURE HEATER=extruder TARGET=190\nTEMPERATURE_WAIT SENSOR=extruder MINIMUM=189\nG1 X5 Y5 F3000\nG1 Z0.2 F600\nG1 X60 Y5 E10 F400 ; klipper purge";
+    const lines = prepareLadderGcode(src.replace("START_PRINT BED=60 EXTRUDER=210", z5), layout, { failSafe: true, heatSoakMinutes: 15 }).gcode.split("\n");
+    const at = lines.findIndex((q) => /^M104 S150 ; klipper-bed-mesh ladder heat soak/.test(q));
+    expect(at).toBeGreaterThan(lines.findIndex((q) => q.startsWith("TEMPERATURE_WAIT")));
+    expect(at).toBeLessThan(lines.indexOf("G1 X5 Y5 F3000"));
+    expect(lines.slice(at).find((q) => q.startsWith("M109 S"))).toMatch(/^M109 S190 /);
     // Another heater does not count.
     expect(prepareLadderGcode(src.replace("START_PRINT BED=60 EXTRUDER=210", "M109 S200\nSET_HEATER_TEMPERATURE HEATER=heater_bed TARGET=60"), layout, { heatSoakMinutes: 1 }).heatSoakTemps).toEqual({ standby: 150, print: 200 });
   });

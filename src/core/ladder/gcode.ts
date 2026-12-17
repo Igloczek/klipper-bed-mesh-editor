@@ -989,7 +989,7 @@ export function prepareLadderGcode(gcode: string, layout: OffsetLayout, opts: Pr
     // Height the nozzle is known to be at before each line of the start G-code: unknown after any
     // command that may move Z (G28, G29, a macro such as CLEAN_NOZZLE or QUAD_GANTRY_LEVEL),
     // known again after an absolute Z move.
-    const NO_MOTION = new Set(["M104", "M109", "M140", "M190", "M300", "M117", "M106", "M107", "M82", "M83", "G90", "G21", "G4", "M73", "M204", "M205", "M220", "M221", "M400", "SET_VELOCITY_LIMIT", "SET_PRESSURE_ADVANCE", "SET_FAN_SPEED"]);
+    const NO_MOTION = new Set(["M104", "M109", "M140", "M190", "M300", "M117", "M106", "M107", "M82", "M83", "G90", "G21", "G4", "M73", "M204", "M205", "M220", "M221", "M400", "SET_VELOCITY_LIMIT", "SET_PRESSURE_ADVANCE", "SET_FAN_SPEED", "SET_HEATER_TEMPERATURE", "TEMPERATURE_WAIT"]);
     const knownZ = new Float64Array(first + 1).fill(NaN);
     let kz = NaN;
     for (let i = 0; i < first; i++) {
