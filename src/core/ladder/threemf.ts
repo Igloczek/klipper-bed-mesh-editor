@@ -260,10 +260,16 @@ export function ladderModelXml(layout: LadderLayout): string {
  * ~40% of a v1.2 print) and solid infill along X (lines as long as the patch,
  * fewer turns; first-layer infill on short lines is acceleration-bound).
  */
-export const LADDER_PATCH_SETTINGS: Record<string, string> = {
+const PATCH_BASE_SETTINGS: Record<string, string> = {
   elefant_foot_compensation: "0",
   wall_loops: "1",
   solid_infill_direction: "0",
+};
+
+/** Ladder patches: random seams (v1.5.2), so the wall does not start and end on a lattice node (the profile's aligned seams put it on a patch corner). */
+export const LADDER_PATCH_SETTINGS: Record<string, string> = {
+  ...PATCH_BASE_SETTINGS,
+  seam_position: "random",
 };
 
 /**
@@ -272,6 +278,15 @@ export const LADDER_PATCH_SETTINGS: Record<string, string> = {
  * for layer 2): overhang detection and slow-down off. Enough wall loops that
  * the ribs and the band are all walls (no slow, tiny top-surface zigzags),
  * concentric top/bottom for what is left of the band.
+ *
+ * Classic walls, random seams, no gap fill (v1.5.2): with Arachne, Orca put a
+ * ~0.13 mm loop at every one of the 121 inner lattice nodes on layer 2 of the
+ * real v1.5.1 slice. Each was a full retract/prime, lift and descent for almost
+ * no plastic, which left a blob and a pulled-up spike on every node that the
+ * nozzle then hit. 222 of the 370 layer-2 segments started at a node. Classic
+ * walls print one loop around each window (no node loops), and random seams
+ * keep the loop starts off the nodes (16 of 249). Real slice of the v1.5.1
+ * default: 44m42s instead of 48m33s, same filament.
  */
 export const LADDER_FRAME_SETTINGS: Record<string, string> = {
   elefant_foot_compensation: "0",
@@ -280,6 +295,9 @@ export const LADDER_FRAME_SETTINGS: Record<string, string> = {
   wall_loops: "5",
   top_surface_pattern: "concentric",
   bottom_surface_pattern: "concentric",
+  wall_generator: "classic",
+  seam_position: "random",
+  gap_fill_target: "nowhere",
 };
 
 /**
@@ -321,7 +339,7 @@ export function ladderModelSettingsXml(layout: LadderLayout): string {
  * they are what peels and gets dragged).
  */
 export const COARSE_PATCH_SETTINGS: Record<string, string> = {
-  ...LADDER_PATCH_SETTINGS,
+  ...PATCH_BASE_SETTINGS,
   brim_type: "no_brim",
 };
 

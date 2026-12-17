@@ -70,3 +70,34 @@ export function quadArea(pts: Point[]): number {
   }
   return Math.abs(s) / 2;
 }
+
+/**
+ * Why a detected quad is not the expected rectangle seen roughly from the front (null when it fits):
+ * not convex, opposite sides differing more than 1 − `tolerance`, or width/height off `aspect` by as
+ * much. Torn edges, strings or a busy background can pull a corner far off (one real ladder photo
+ * gave a quad with sides of 838 and 1293 px).
+ */
+export function quadShapeProblem(c: SheetCorners, aspect: number, tolerance = 0.85, noun = "sheet"): string | null {
+  const pts = [c.backLeft, c.backRight, c.frontRight, c.frontLeft];
+  let sign = 0;
+  for (let i = 0; i < 4; i++) {
+    const a = pts[i];
+    const b = pts[(i + 1) % 4];
+    const d = pts[(i + 2) % 4];
+    const cross = (b.x - a.x) * (d.y - b.y) - (b.y - a.y) * (d.x - b.x);
+    const sg = Math.sign(cross);
+    if (sg === 0 || (sign !== 0 && sg !== sign)) return sg === 0 ? "the outline is degenerate (three corners in a line)" : "the outline is not convex";
+    sign = sg;
+  }
+  const d = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y);
+  const top = d(c.backLeft, c.backRight);
+  const bottom = d(c.frontLeft, c.frontRight);
+  const left = d(c.backLeft, c.frontLeft);
+  const right = d(c.backRight, c.frontRight);
+  const ratio = (a: number, b: number) => Math.min(a, b) / Math.max(a, b);
+  const got = (top + bottom) / (left + right);
+  if (ratio(top, bottom) < tolerance) return `front and back edges differ ${Math.round((1 - ratio(top, bottom)) * 100)}%`;
+  if (ratio(left, right) < tolerance) return `left and right edges differ ${Math.round((1 - ratio(left, right)) * 100)}%`;
+  if (ratio(got, aspect) < tolerance) return `width/height ${got.toFixed(2)}, the ${noun} is ${aspect.toFixed(2)}`;
+  return null;
+}

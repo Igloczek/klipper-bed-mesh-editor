@@ -21,7 +21,7 @@ import { serializeMesh } from "@/utils/meshParser";
 import { drawText, textWidth } from "../annotate";
 import { detectQuad } from "../corners";
 import { roundTo } from "../deltas";
-import type { SheetCorners } from "../geometry";
+import { quadShapeProblem, type SheetCorners } from "../geometry";
 import { boxBlur, createImage, luma, type RgbaImage } from "../image";
 import { rectify } from "../rectify";
 import { FRAME_LAYER2_CLEARANCE, LADDER_MIN_CLEARANCE, type LadderLayout, type LadderZone, type Rect } from "./layout";
@@ -218,6 +218,9 @@ function cornersFor(t: (u: number, w: number) => [number, number], quad: { tl: P
 }
 type P = { x: number; y: number };
 
+/** Automatic outline: opposite sides and aspect may differ by up to 30% (perspective). */
+export const LADDER_OUTLINE_TOLERANCE = 0.7;
+
 /** Find the sheet and name its corners by bed position using the fiducial. */
 export function locateLadder(img: RgbaImage, layout: LadderLayout) {
   // Close gaps between zones (none by default) so the whole ladder is one blob.
@@ -225,6 +228,13 @@ export function locateLadder(img: RgbaImage, layout: LadderLayout) {
   const pxPerMm = Math.max(img.width, img.height) / sheetMm;
   const quad = detectQuad(img, "backlit", { closeRadius: 3 + Math.ceil(layout.params.gap * pxPerMm * 0.75) });
   const base: SheetCorners = { backLeft: quad.tl, backRight: quad.tr, frontRight: quad.br, frontLeft: quad.bl };
+  // A torn sheet or strings can pull a corner far off: such a quad is not oriented (by the fiducial,
+  // which then picks a rotated, meaningless reading) and the analysis refuses it.
+  // The quad is not oriented yet (a 90° photo swaps width and height); 0.7: a phone tilted ~30° gives
+  // ~25% keystone and still registers, while a torn edge pulled one real quad's sides to 838 vs 1293 px.
+  const aspect = (layout.sheet.x1 - layout.sheet.x0) / (layout.sheet.y1 - layout.sheet.y0);
+  const outline = quadShapeProblem(base, aspect, LADDER_OUTLINE_TOLERANCE) && quadShapeProblem(base, 1 / aspect, LADDER_OUTLINE_TOLERANCE);
+  if (outline) return { corners: base, orientation: { score: 0, margin: 0 }, outlineProblem: outline };
   const small = rectify(img, base, 384);
   const scores = orientationScores(small, layout);
   const order = scores.map((s, i) => [s, i] as const).sort((x, y) => y[0] - x[0]);
@@ -232,6 +242,7 @@ export function locateLadder(img: RgbaImage, layout: LadderLayout) {
   return {
     corners: cornersFor(DIHEDRAL[best[1]], quad),
     orientation: { score: round3(best[0]), margin: round3(best[0] - second[0]) },
+    outlineProblem: null as string | null,
   };
 }
 
@@ -252,6 +263,44 @@ const LATTICE_MIN_CONTRAST = 0.1;
 const BAND_MIN_CONTRAST = 0.08;
 /** Share of each axis's seams where a rib must be found. */
 const LATTICE_MIN_FOUND = 0.85;
+/** Ribs count as absent on an axis only when fewer than this share of its seams were found. */
+const RIBS_ABSENT_MAX_FOUND = 0.5;
+/** The whole-cell search finding ribs beyond the normal range at this share of an axis's seams = displaced (corners off). */
+const RIBS_DISPLACED_SHARE = 0.1;
+/** Ribs that were found must sit within this (median, mm) of the corners' grid for the no-ribs fallback (the scoring windows keep 2 mm + rib/2 from each seam). */
+const RIBS_ABSENT_MAX_SHIFT = 1.5;
+/** Faint ribs: in every zone, on one axis at least, this share of the seams must show a rib… */
+const RIBS_ON_GRID_MIN_SHARE = 0.5;
+/** …each axis must show ribs at this share of its seams overall… */
+const RIBS_ON_GRID_MIN_AXIS = 0.15;
+/** …and the median |offset| of those found from the corners' grid (per axis, and per zone and axis) must be at most this (mm). */
+const RIBS_ON_GRID_MAX_SHIFT = 1.5;
+/** Zone confidence factor when the ribs are absent and the windows rest on the corners + fiducial alone. */
+export const NO_RIBS_CONFIDENCE = 0.6;
+/** Without ribs, each zone is re-read with the corners moved by this much (mm) and must not change. */
+export const NO_RIBS_STABILITY_MM = 3;
+
+/** Corners moved by NO_RIBS_STABILITY_MM: the whole sheet ±x and ±y (sheet axes), then each corner outward. */
+function noRibsPerturbations(c: SheetCorners, layout: LadderLayout): SheetCorners[] {
+  const w = layout.sheet.x1 - layout.sheet.x0;
+  const h = layout.sheet.y1 - layout.sheet.y0;
+  // Sheet axes in the image, per mm: x from left to right, y from front to back.
+  const ux = { x: (c.backRight.x - c.backLeft.x + c.frontRight.x - c.frontLeft.x) / (2 * w), y: (c.backRight.y - c.backLeft.y + c.frontRight.y - c.frontLeft.y) / (2 * w) };
+  const uy = { x: (c.backLeft.x - c.frontLeft.x + c.backRight.x - c.frontRight.x) / (2 * h), y: (c.backLeft.y - c.frontLeft.y + c.backRight.y - c.frontRight.y) / (2 * h) };
+  const d = NO_RIBS_STABILITY_MM;
+  const mv = (p: { x: number; y: number }, mx: number, my: number) => ({ x: p.x + ux.x * mx + uy.x * my, y: p.y + ux.y * mx + uy.y * my });
+  const all = (mx: number, my: number): SheetCorners => ({ backLeft: mv(c.backLeft, mx, my), backRight: mv(c.backRight, mx, my), frontRight: mv(c.frontRight, mx, my), frontLeft: mv(c.frontLeft, mx, my) });
+  return [
+    all(d, 0),
+    all(-d, 0),
+    all(0, d),
+    all(0, -d),
+    { ...c, backLeft: mv(c.backLeft, -d, d) },
+    { ...c, backRight: mv(c.backRight, d, d) },
+    { ...c, frontRight: mv(c.frontRight, d, -d) },
+    { ...c, frontLeft: mv(c.frontLeft, -d, -d) },
+  ];
+}
 
 export interface LatticeRegistration {
   /** Seam segments where a rib was found / looked for. */
@@ -265,6 +314,18 @@ export interface LatticeRegistration {
   applied: boolean;
   /** Why it was not applied, or a caution. */
   note: string | null;
+  /**
+   * Not applied because the ribs are absent (not printed: e.g. a print cancelled during the frame's
+   * second layer): a search across the whole cell found no lattice either. Only then may the analysis
+   * fall back to the corners alone (with the fiducial agreeing), at lower confidence.
+   */
+  ribsAbsent?: boolean;
+  /**
+   * Not applied because too few ribs were found (faint ribs), but in every zone those found sit
+   * where the corners put them and none was found displaced: the corners are confirmed by the ribs,
+   * so the analysis may read from the corners (with the fiducial agreeing), at lower confidence.
+   */
+  ribsOnGrid?: boolean;
 }
 
 /** Shift (mm, bed axes) of the photo's ribs from where the corners put them. */
@@ -335,8 +396,9 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
   const step = 1 / Math.max(pxX, pxY);
   // Profile window: up to (nearly) the midpoint between ribs. A rib counts only if its whole dark run lies
   // inside it, so its centre is within `search` = window − rib/2; a neighbouring rib (a cell away) cannot be.
-  const window = Math.min(LATTICE_SEARCH + rib / 2, layout.patch / 2 - 0.3);
-  const search = window - rib / 2;
+  const window0 = Math.min(LATTICE_SEARCH + rib / 2, layout.patch / 2 - 0.3);
+  let window = window0;
+  let search = window - rib / 2;
   // One seam segment: profile across it, averaged along the segment.
   const measure = (pos: number, a0: number, a1: number, vertical: boolean) => {
     const prof: number[] = [];
@@ -410,7 +472,67 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
   // Per axis: corners off by more than the search range on one axis still find
   // every rib on the other one (and some neighbouring ribs on the shifted axis).
   if (mx.length < Math.max(4, LATTICE_MIN_FOUND * xs.length * rowsY.length) || my.length < Math.max(4, LATTICE_MIN_FOUND * ys.length * colsX.length)) {
-    return none(`only ${found} of ${expected} frame ribs found where the corners put them (corners off by more than ${search.toFixed(1)} mm, or a blurry/low-contrast photo), so every zone is reported uncertain`, found, expected);
+    // Absent ribs, or corners off by more than the search range? Look across (nearly) the whole cell:
+    // a lattice that is there but displaced is found then, and the corners are wrong.
+    // Absent ribs, or ribs off the corners' grid? Decided per axis (one well-placed axis must not
+    // vouch for a shifted one): an axis counts as "absent" only when the normal search found under
+    // half of its seams, a search across (nearly) the whole cell finds hardly any rib beyond the
+    // normal range (nothing displaced), and the few found sit on the grid.
+    const narrowSearch = search;
+    window = layout.patch / 2 - 0.3;
+    search = window - rib / 2;
+    const axis = (pos: number[], spans: number[][], vertical: boolean, got: { v: number }[]) => {
+      const exp = pos.length * spans.length;
+      let beyond = 0;
+      for (const p of pos) for (const [a0, a1] of spans) {
+        const t = measure(p, a0, a1, vertical);
+        if (t !== null && Math.abs(t) > narrowSearch) beyond++;
+      }
+      const sh = got.map((m) => Math.abs(m.v)).sort((p, q) => p - q);
+      const med = sh.length >= 3 ? sh[Math.floor(sh.length / 2)] : 0;
+      return { exp, beyond, med, absent: got.length < RIBS_ABSENT_MAX_FOUND * exp && beyond < RIBS_DISPLACED_SHARE * exp && med <= RIBS_ABSENT_MAX_SHIFT };
+    };
+    const ax = axis(xs, rowsY, true, mx);
+    const ay = axis(ys, colsX, false, my);
+    const absent = ax.absent && ay.absent;
+    // Faint ribs (low contrast; real v1.5.1 photo lit from the front: 130 of 132 vertical seams show a rib,
+    // 30 of 132 horizontal ones, whose lit top edge cancels the dark line) that sit where the corners put
+    // them, and none found displaced. Per zone, one axis must show a rib at half its seams, and on both
+    // axes the ribs found in the zone must be on the grid (median offset small): a corner a few mm off
+    // displaces the ribs near it. Each axis needs some ribs (the faint one is checked where it shows).
+    const zoneStats = (got: { x: number; y: number; v: number }[], pos: number[], spans: number[][], vertical: boolean) =>
+      layout.zones.map((z) => {
+        const inZ = (x: number, y: number) => x >= z.rect.x0 && x < z.rect.x1 && y >= z.rect.y0 && y < z.rect.y1;
+        let exp = 0;
+        for (const p of pos) for (const [a0, a1] of spans) if (vertical ? inZ(p, (a0 + a1) / 2) : inZ((a0 + a1) / 2, p)) exp++;
+        const mine = got.filter((m) => inZ(m.x, m.y)).map((m) => Math.abs(m.v)).sort((p, q) => p - q);
+        // A zone with no rib found on this axis has no evidence there (median 0 = not checked): it then rests
+        // on the other axis's 50% rule, the fiducial and the 3 mm stability re-read.
+        return { exp, n: mine.length, med: mine.length ? mine[Math.floor(mine.length / 2)] : 0 };
+      });
+    const zx = zoneStats(mx, xs, rowsY, true);
+    const zy = zoneStats(my, ys, colsX, false);
+    const median = (v: number[]) => (v.length ? [...v].sort((p, q) => p - q)[Math.floor(v.length / 2)] : Infinity);
+    const axisOk = (got: { v: number }[], exp: number) => got.length >= RIBS_ON_GRID_MIN_AXIS * exp && median(got.map((m) => Math.abs(m.v))) <= RIBS_ON_GRID_MAX_SHIFT;
+    const onGrid =
+      !absent &&
+      ax.beyond + ay.beyond < RIBS_DISPLACED_SHARE * expected &&
+      axisOk(mx, ax.exp) &&
+      axisOk(my, ay.exp) &&
+      zx.every((a, k) => {
+        const b = zy[k];
+        return a.med <= RIBS_ON_GRID_MAX_SHIFT && b.med <= RIBS_ON_GRID_MAX_SHIFT && (a.n >= RIBS_ON_GRID_MIN_SHARE * a.exp || b.n >= RIBS_ON_GRID_MIN_SHARE * b.exp);
+      });
+    const r = none(
+      absent
+        ? `only ${found} of ${expected} frame ribs found, none displaced within the cells: the ribs look absent or partly printed (frame layer 2 cut short?)`
+        : onGrid
+          ? `only ${found} of ${expected} frame ribs found (low contrast), but in every zone those found sit where the corners put them, and none further off`
+          : `only ${found} of ${expected} frame ribs found where the corners put them (${ax.beyond + ay.beyond} more found further off): the corners are off by more than ${narrowSearch.toFixed(1)} mm, or the photo is blurry/low-contrast, so every zone is reported uncertain`,
+      found,
+      expected,
+    );
+    return absent ? { ...r, info: { ...r.info, ribsAbsent: true } } : onGrid ? { ...r, info: { ...r.info, ribsOnGrid: true } } : r;
   }
   const cx = (b.x0 + b.x1) / 2;
   const cy = (b.y0 + b.y1) / 2;
@@ -1099,6 +1221,7 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
   let corners: SheetCorners;
   let cornersSource: "auto" | "manual";
   let orientation: LadderAnalysis["orientation"];
+  let outlineProblem: string | null = null;
   if (input.corners) {
     corners = input.corners;
     cornersSource = "manual";
@@ -1108,6 +1231,7 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
     corners = loc.corners;
     cornersSource = "auto";
     orientation = { ...loc.orientation, agreesWithCorners: true };
+    outlineProblem = loc.outlineProblem;
   }
 
   const rect = rectify(image, corners, LADDER_ANALYSIS_SIZE);
@@ -1119,7 +1243,7 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
     const sorted = [...scores].sort((a, b) => b - a);
     const margin = scores[0] - sorted[1];
     // Identity must clearly win: a fiducial that is not where the corners put it scores near 0 everywhere.
-    orientation = { score: round3(scores[0]), margin: round3(margin), agreesWithCorners: best === 0 && scores[0] >= MANUAL_FIDUCIAL_MIN_SCORE && margin >= MANUAL_FIDUCIAL_MIN_MARGIN };
+    orientation = { score: round3(scores[0]), margin: round3(margin), agreesWithCorners: !outlineProblem && best === 0 && scores[0] >= MANUAL_FIDUCIAL_MIN_SCORE && margin >= MANUAL_FIDUCIAL_MIN_MARGIN };
   }
   const scores = patchScores(rect, layout, reg.field);
   // The fiducial is an empty window: a missing patch elsewhere looks the same, and a missing fiducial
@@ -1130,10 +1254,20 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
   if (cornersSource === "manual" && fiducialPatchMissing) orientation = { ...orientation, agreesWithCorners: true };
   const autoOrientationWeak = cornersSource === "auto" && !orientation.agreesWithCorners;
   const orientationRefused = !orientation.agreesWithCorners;
+  // Absent ribs (not displaced ones): the fiducial itself must be found (not merely a missing patch
+  // trusted as given), so it anchors the windows against a whole-cell error.
+  // Only with corners given by hand: an automatic outline of a sheet torn enough to lose its ribs is suspect.
+  // Faint ribs found on the corners' grid in every zone (any corners: the ribs found confirm them).
+  const noRibsFallback =
+    !!layout.frame &&
+    !reg.info.applied &&
+    ((cornersSource === "manual" && !!reg.info.ribsAbsent) || !!reg.info.ribsOnGrid) &&
+    orientation.agreesWithCorners &&
+    !fiducialPatchMissing;
   const { offsets } = layout.params;
   const offsetStep = (offsets[offsets.length - 1] - offsets[0]) / (offsets.length - 1);
   const gMax = maxZoneGradient(layout);
-  const zones: ZoneResult[] = layout.zones.map((zone) => {
+  const zonesFrom = (scores: ReturnType<typeof patchScores>): ZoneResult[] => layout.zones.map((zone) => {
     const idx = layout.patches.map((p, i) => (p.zx === zone.zx && p.zy === zone.zy ? i : -1)).filter((i) => i >= 0);
     // A missing patch says only "did not stick" (too high, or lost for another reason): it counts as too
     // high only when no other patch of the same offset in this zone could be read, since a sibling read
@@ -1157,10 +1291,16 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
     const fit0 = fitZone(samples, offsetStep, gMax);
     // With the frame, scores from windows that may sit on the ribs are not trusted; nor any score
     // when manual corners disagree with the fiducial (rotated/mirrored: the lattice is symmetric).
+    // Exception: the ribs are absent (nothing to sit on) and the fiducial is clearly where the
+    // corners put it: then the corners alone place the windows, at lower confidence.
+    // Without ribs an out-of-range zone is not trusted either: a window straddling the neighbouring
+    // patch (corners a few mm off) looks exactly like it.
     const fit =
-      (layout.frame && !reg.info.applied) || orientationRefused
+      (layout.frame && !reg.info.applied && !noRibsFallback) || orientationRefused || (noRibsFallback && fit0.status === "out_of_range")
         ? { ...fit0, status: "uncertain" as const, confidence: 0, edge: undefined, direction: undefined }
-        : fit0;
+        : noRibsFallback
+          ? { ...fit0, confidence: round2(fit0.confidence * NO_RIBS_CONFIDENCE) }
+          : fit0;
     return {
       zx: zone.zx,
       zy: zone.zy,
@@ -1178,7 +1318,27 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
       patches: idx.map((i) => (scores[i].missing && !used.includes(i) ? { ...scores[i], ignored: true } : scores[i])),
     };
   });
-  const globalShift = detectGlobalShift(zones);
+  let zones = zonesFrom(scores);
+  let unstable = 0;
+  const unstableZones = new Set<number>();
+  if (noRibsFallback) {
+    // Nothing but the corners places the windows: re-read with the corners moved by
+    // NO_RIBS_STABILITY_MM (the whole sheet along each axis, and each corner outward). A zone whose
+    // answer flips sign, moves more than half a step, or stops being readable in most re-reads is
+    // reported uncertain (corners a few mm off moved windows onto the neighbouring patch).
+    const reads = noRibsPerturbations(corners, layout).map((c) => zonesFrom(patchScores(rectify(image, c, LADDER_ANALYSIS_SIZE), layout, null)));
+    zones = zones.map((z, k) => {
+      if (z.status === "uncertain") return z;
+      const others = reads.map((r) => r[k]).filter((o) => o.status !== "uncertain");
+      const flips = others.some((o) => (o.delta > 0.005 && z.delta < -0.005) || (o.delta < -0.005 && z.delta > 0.005) || Math.abs(o.delta - z.delta) > offsetStep / 2);
+      if (!flips && others.length * 2 >= reads.length) return z;
+      unstable++;
+      unstableZones.add(k);
+      return { ...z, status: "uncertain" as const, delta: 0, gx: 0, gy: 0, confidence: 0, edge: undefined, direction: undefined };
+    });
+  }
+  // A global shift is a strong instruction: never from windows placed by the corners alone.
+  const globalShift = noRibsFallback ? null : detectGlobalShift(zones);
   const raw = zonesToMesh(layout, zones, mesh);
   // A global shift is not a mesh error: no local correction (it would be distorted by the clamp at the ladder's end).
   const deltas = raw.map((row) => row.map((v) => (globalShift ? 0 : roundTo(Math.max(-maxDelta, Math.min(maxDelta, v)), step))));
@@ -1220,7 +1380,11 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
         : "") +
       (limits.length ? `; this ladder ${limits.join("; and ")}.` : ".");
   }
-  if (autoOrientationWeak) {
+  if (outlineProblem) {
+    suggestion =
+      (suggestion ? suggestion + " " : "") +
+      `The automatically detected outline does not have the sheet's shape (${outlineProblem}: torn edges, strings or the background pulled a corner off), so it is not used and every zone is reported uncertain: pass the sheet's corners (front-left = the bed's front-left).`;
+  } else if (autoOrientationWeak) {
     suggestion =
       (suggestion ? suggestion + " " : "") +
       `The fiducial (the notch in the front-left zone) was not clearly found (score ${orientation.score}, margin ${orientation.margin}; missing patches can look like it), so the sheet's orientation is unknown and every zone is reported uncertain: pass the sheet's corners (front-left = the bed's front-left).`;
@@ -1232,7 +1396,11 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
   if (fiducialPatchMissing && cornersSource === "manual") {
     suggestion = (suggestion ? suggestion + " " : "") + "The fiducial patch is missing: the orientation is taken from the given corners as they are.";
   }
-  if (layout.frame && (!reg.info.applied || reg.info.note)) {
+  if (noRibsFallback) {
+    suggestion =
+      (suggestion ? suggestion + " " : "") +
+      `Lattice registration: ${reg.info.note}. The fiducial is where the ${cornersSource === "manual" ? "given" : "detected"} corners put it (score ${orientation.score}), so the patches are read from the corners alone, with zone confidence × ${NO_RIBS_CONFIDENCE}; zones that change with the corners moved by ${NO_RIBS_STABILITY_MM} mm (${unstable}) or read out of range are reported uncertain, and no global shift is inferred. Check the annotated image.`;
+  } else if (layout.frame && (!reg.info.applied || reg.info.note)) {
     suggestion =
       (suggestion ? suggestion + " " : "") +
       `Lattice registration: ${reg.info.note}. If the zone results look implausible, pass the sheet's corners manually (corners) or rephotograph flatter and sharper.`;
@@ -1256,10 +1424,33 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
       (suggestion ? ` (Details: ${suggestion})` : "");
   }
   const unread = zones.filter((z) => z.status === "uncertain").length;
-  if (unread && !globalShift) {
+  // Uncertain because every offset reads right (per-offset medians inside the deadband): the error there is
+  // within the ladder's resolution, which is not the same as an unreadable photo. Not when the whole
+  // reading was refused above, nor for zones dropped as unstable.
+  const refusedAll = (!!layout.frame && !reg.info.applied && !noRibsFallback) || orientationRefused;
+  const flatZones = refusedAll
+    ? 0
+    : zones.filter((z, k) => {
+        if (z.status !== "uncertain" || unstableZones.has(k)) return false;
+        const zp = layout.patches.filter((p) => p.zx === z.zx && p.zy === z.zy);
+        const by = new Map<number, number[]>();
+        z.patches.forEach((ps, i) => {
+          if (!ps.missing) by.set(zp[i].offset, [...(by.get(zp[i].offset) ?? []), ps.score]);
+        });
+        const med = (v: number[]) => [...v].sort((a, b) => a - b)[v.length >> 1];
+        return by.size === offsets.length && [...by.values()].every((v) => Math.abs(med(v)) < LADDER_DEADBAND);
+      }).length;
+  if (flatZones && !globalShift) {
     suggestion =
       (suggestion ? suggestion + " " : "") +
-      `${unread} zone(s) could not be read (too little contrast) and get no correction; check the annotated image, or rephotograph backlit.`;
+      `${flatZones} zone(s) show no clear defect at any offset (${offsets[0]}…${offsets[offsets.length - 1]}): either the error there is within the ladder's resolution, or the photo shows too little texture; they get no correction.`;
+  }
+  if (unread - flatZones && !globalShift) {
+    suggestion =
+      (suggestion ? suggestion + " " : "") +
+      (refusedAll
+        ? `${unread} zone(s) are reported uncertain (see above) and get no correction.`
+        : `${unread - flatZones} zone(s) could not be read (too little contrast, or unstable) and get no correction; check the annotated image, or rephotograph backlit.`);
   }
   const flat = deltas.flat();
   const result: LadderAnalysis = {

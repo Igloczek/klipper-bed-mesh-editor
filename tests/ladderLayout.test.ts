@@ -384,6 +384,9 @@ describe("ladder 3MF", () => {
     }
     // A rib whose half is not a sensible line width keeps the profile's widths.
     expect(frameSettings(generateLayout({ bedX: 245, bedY: 245, rib: 2, strip: 0.9 })).outer_wall_line_width).toBeUndefined();
+    // v1.5.2: Arachne left a tiny loop (retract, prime, lift) on every lattice node: classic walls, random seams.
+    expect(LADDER_FRAME_SETTINGS).toMatchObject({ wall_generator: "classic", seam_position: "random", gap_fill_target: "nowhere" });
+    expect(LADDER_PATCH_SETTINGS.seam_position).toBe("random");
     const model = new TextDecoder().decode(files.get("3D/3dmodel.model"));
     for (const [, id, name] of objs) expect(model).toContain(`<object id="${id}" name="${name}" type="model">`);
     const xml = new TextDecoder().decode(files.get("3D/3dmodel.model"));
