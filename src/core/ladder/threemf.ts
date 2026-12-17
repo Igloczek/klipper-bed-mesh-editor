@@ -260,10 +260,16 @@ export function ladderModelXml(layout: LadderLayout): string {
  * ~40% of a v1.2 print) and solid infill along X (lines as long as the patch,
  * fewer turns; first-layer infill on short lines is acceleration-bound).
  */
-export const LADDER_PATCH_SETTINGS: Record<string, string> = {
+const PATCH_BASE_SETTINGS: Record<string, string> = {
   elefant_foot_compensation: "0",
   wall_loops: "1",
   solid_infill_direction: "0",
+};
+
+/** Ladder patches: random seams (v1.5.2), so the wall does not start and end on a lattice node (the profile's aligned seams put it on a patch corner). */
+export const LADDER_PATCH_SETTINGS: Record<string, string> = {
+  ...PATCH_BASE_SETTINGS,
+  seam_position: "random",
 };
 
 /**
@@ -333,7 +339,7 @@ export function ladderModelSettingsXml(layout: LadderLayout): string {
  * they are what peels and gets dragged).
  */
 export const COARSE_PATCH_SETTINGS: Record<string, string> = {
-  ...LADDER_PATCH_SETTINGS,
+  ...PATCH_BASE_SETTINGS,
   brim_type: "no_brim",
 };
 
