@@ -2,6 +2,7 @@
  * Iteration history (pure part). The server persists a `Session` as one JSON
  * file per session; here we only build records and learn from them.
  */
+import type { ProbeOffsetRecord } from "./probe";
 import type { BedMesh } from "@/types/mesh";
 import type { SheetCorners } from "./geometry";
 import type { LadderParams } from "./ladder/layout";
@@ -53,6 +54,22 @@ export interface Session {
   iterations: IterationRecord[];
   /** Ladder-test results (v1.1+). */
   ladders?: LadderRecord[];
+  /** Probe pre-step (v1.5+): the probe↔mesh offset history and the merges. */
+  probe?: { offsets: ProbeOffsetRecord[]; runs?: ProbeRunRecord[] };
+}
+
+/** One merge_probe run, kept for comparing sessions. */
+export interface ProbeRunRecord {
+  timestamp: string;
+  offset: number;
+  offsetSource: "explicit" | "session";
+  gate: { range: number; stdev: number } | null;
+  points: { x: number; y: number; z: number }[];
+  status: "ok" | "refused";
+  reason?: string;
+  globalCorrection: number;
+  model: string;
+  fitRms: number;
 }
 
 /**

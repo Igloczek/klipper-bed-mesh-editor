@@ -145,7 +145,7 @@ describe("MCP tool surface", () => {
   it("hides printer tools without MOONRAKER_URL", async () => {
     const c = await connect({});
     const names = (await c.listTools()).tools.map((t) => t.name).sort();
-    expect(names).toEqual(["analyze_coarse_test", "analyze_ladder", "correct_mesh", "generate_coarse_test", "generate_ladder_test", "get_history", "prepare_ladder_gcode"]);
+    expect(names).toEqual(["analyze_coarse_test", "analyze_ladder", "calibrate_probe_offset", "correct_mesh", "generate_coarse_test", "generate_ladder_test", "get_history", "merge_probe", "plan_probe", "prepare_ladder_gcode"]);
   });
 
   it("exposes exactly the safe printer tools with MOONRAKER_URL", async () => {
@@ -156,12 +156,15 @@ describe("MCP tool surface", () => {
       "analyze_coarse_test",
       "analyze_ladder",
       "apply_mesh",
+      "calibrate_probe_offset",
       "capture_bed",
       "correct_mesh",
       "generate_coarse_test",
       "generate_ladder_test",
       "get_history",
       "get_mesh",
+      "merge_probe",
+      "plan_probe",
       "prepare_ladder_gcode",
       "printer_status",
     ]);

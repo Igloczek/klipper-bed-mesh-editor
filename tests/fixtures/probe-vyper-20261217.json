@@ -1,0 +1,16 @@
+{
+  "printer": "Anycubic Vyper (Klipper), strain-gauge nozzle probe, position_endstop 4.160",
+  "date": "2026-12-17",
+  "conditions": "clean cold nozzle, bed 60 C, empty bed, BED_MESH_CLEAR; mesh = the hand-tuned [bed_mesh auto] interpolated by Klipper at each point",
+  "gate": { "range": 0.0375, "stdev": 0.010562, "average": -0.71375, "samples": 10 },
+  "gate_console": "// probe accuracy results: maximum -0.682500, minimum -0.720000, range 0.037500, average -0.713750, median -0.717500, standard deviation 0.010562",
+  "points": [
+    { "x": 93, "y": 112, "z": -0.723, "mesh": -0.455 },
+    { "x": 73, "y": 14, "z": -0.948, "mesh": -0.639 },
+    { "x": 211, "y": 14, "z": -0.905, "mesh": -0.532 },
+    { "x": 14, "y": 172, "z": -1.018, "mesh": -0.772 },
+    { "x": 152, "y": 191, "z": -0.878, "mesh": -0.536 },
+    { "x": 172, "y": 231, "z": -0.953, "mesh": -0.634 }
+  ],
+  "dirty_nozzle_gate_range": 2.37
+}

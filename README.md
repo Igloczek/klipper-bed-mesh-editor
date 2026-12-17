@@ -8,7 +8,7 @@ A local app for tuning a Klipper bed mesh by hand when the probe can't be truste
 
 It runs as a **local web UI** and as an **MCP server**, so an AI agent can run the same loop. Everything stays on your machine. Nothing is hosted.
 
-**New in 1.1: the ladder test.** One print measures the Z error of every bed zone in millimetres, so a full tuning takes at most three prints (see [Ladder test](#ladder-test-three-print-workflow)). **1.2** adds a binding frame (on by default) so the ladder peels off in one piece. **1.4** makes the test prints fail-safe and adds a quick **coarse Z test** for when the global Z is off (see [Staged calibration](#staged-calibration-coarse--ladder--verify)). **1.4.1** links the coarse patches into one peelable sheet, prints them at 0.3 mm, and reads them from the smoothest patch (calibrated on the first real coarse print).
+**New in 1.1: the ladder test.** One print measures the Z error of every bed zone in millimetres, so a full tuning takes at most three prints (see [Ladder test](#ladder-test-three-print-workflow)). **1.2** adds a binding frame (on by default) so the ladder peels off in one piece. **1.4** makes the test prints fail-safe and adds a quick **coarse Z test** for when the global Z is off (see [Staged calibration](#staged-calibration-coarse--ladder--verify)). **1.4.1** links the coarse patches into one peelable sheet, prints them at 0.3 mm, and reads them from the smoothest patch (calibrated on the first real coarse print). **1.5** adds a **probe pre-step**: the printer's own nozzle probe sets the global Z and the coarse bed shape before the ladder, so the coarse print becomes a fallback (see [Probe pre-step](#probe-pre-step-15)).
 
 ## What the classifier looks for
 
@@ -65,17 +65,32 @@ Open the app and click **Photo fix** (or *Analyse a Test Print Photo*), then:
 
 The existing grid editor, image overlay, Backlight mode and STL generator are all still there.
 
-## Staged calibration (coarse → ladder → verify)
+## Staged calibration (probe → ladder → verify)
 
-At most three prints. Each one finishes, at least partly, and gives a reference point even when the printer's global Z is badly off.
+At most two prints after a few minutes of probing. Each print finishes, at least partly, and gives a reference point even when the printer's global Z is badly off.
 
-| Print | Test | Time (245 mm bed, Vyper profile) | Use it when | Result |
+| Step | Test | Time (245 mm bed, Vyper profile) | Use it when | Result |
 |---|---|---|---|---|
-| 1 | **Coarse Z test** (`generate_coarse_test`) | ~2.5 min | The global Z may be off: print head re-mounted or re-tightened, nozzle changed, a print that did not stick. Skip it when the last ladder or sheet was fine. | The global Z error (−0.20…+0.20 mm by default) and what to change: `position_endstop` or a uniform mesh shift |
+| 0 | **Probe pre-step** (`plan_probe` → the agent sends the commands → `merge_probe`) | ~3 min, no print | Always first, when the probe passes its gate (clean, cold nozzle). | The global Z error as a `position_endstop` change, plus a smooth (plane/quadratic) shape correction of the mesh, so the ladder starts within ~±0.06 mm |
+| 1 | **Coarse Z test** (`generate_coarse_test`), *fallback* | ~2.5 min | The probe gate fails (or there is no probe) and the global Z may be off: print head re-mounted or re-tightened, nozzle changed, a print that did not stick. | The global Z error (−0.20…+0.20 mm by default) and what to change: `position_endstop` or a uniform mesh shift |
 | 2 | **Ladder** (`generate_ladder_test`) | ~43 min | The global Z is within about ±0.05 mm. | Z error per bed zone → corrected mesh |
 | 3 | **Verify**: a uniform sheet (Photo fix) or a second ladder | 10–43 min | After applying the ladder's mesh. | The remaining small errors |
 
 Why: on 2026-12-17 a v1.3 ladder was printed right after the print head had been re-tightened. The nozzle sat more than 0.06 mm too high, so the high-offset patches did not stick, peeled, and were dragged around until the print turned to spaghetti and had to be cancelled at 49%. That print gave no data at all.
+
+### Probe pre-step (1.5)
+
+The Vyper's probe is a strain gauge on the nozzle: it measures where the nozzle itself touches the bed, so it catches what a re-mounted head does to the endstop-to-nozzle distance (0.12 mm on 2026-12-17). It cannot replace the ladder (it agreed with the hand-tuned mesh to ±0.04 mm, the ladder resolves 0.02–0.04), but it removes the big errors before the first print.
+
+1. **`plan_probe(bed_x, bed_y, mesh_text | mesh_min+mesh_max, count_x?, count_y?, inset?, keep_out?, bed_temp?)`** returns probe points (default 5×5, 10 mm inside the mesh bounds, moved off `keep_out` rectangles) and the exact commands for the **agent** to send: `G28`, `BED_MESH_CLEAR`, the **gate** `PROBE_ACCURACY SAMPLES=10` at the centre, then `G1 X… Y…` / `PROBE` / `G1 Z5` per point, and `BED_MESH_PROFILE LOAD=auto`. The tool sends nothing.
+2. **Gate.** Stop when `PROBE_ACCURACY` gives a range over 0.045 mm or a standard deviation over 0.015 mm: clean the nozzle (plastic on it gave a 2.37 mm range) and repeat; if it keeps failing, use the coarse test print. With 10 samples the range is about 3 standard deviations, so the two limits agree; the clean run of 2026-12-17 had 0.0375 / 0.011. Both limits can be passed (`max_range`, `max_stdev`).
+3. **`merge_probe(mesh_text, probe_log | points+gate, offset?, session?)`** takes the console replies (`probe at X,Y is z=Z`, `probe accuracy results: …`), refuses if the gate failed, and compares each reading with the current mesh through the printer's **probe↔mesh offset** (probe − mesh; the gauge triggers after a little overtravel: −0.309 mm on the Vyper, ±0.04 over 6 points). It returns:
+   - the **global correction** = the mean difference, as a `position_endstop` change (raising `position_endstop` lowers the nozzle);
+   - a **smooth shape correction**: constant, plane or quadratic, each step kept only when an F-test at 1% says it explains more than noise (a flat bed with noise gets no shape), evaluated only inside the probed area and clamped to ±0.10 mm per point; one reading far off the others (a blob) is left out;
+   - residual statistics, and the corrected mesh (`mesh` with the `position_endstop` change, or `mesh_with_global` when `position_endstop` stays).
+4. **`calibrate_probe_offset(session, points | probe_log, mesh_text?)`** records the offset from probe points on a **trusted** mesh (right after a ladder pass, same conditions), or a known value (`offset`). The history lives in `~/.klipper-bed-mesh/sessions/<printer>/session.json`; a new value more than 0.03 mm from the history's median is flagged, and `merge_probe` warns while the history spans more than 0.03 mm. Seed a Vyper with `calibrate_probe_offset({session: "vyper", offset: -0.309})` or with the 6 points in `tests/fixtures/probe-vyper-20261217.json`.
+
+Not verified yet: whether the offset holds between sessions (it was measured once). The earlier "random" probe results were most likely a dirty or hot nozzle; the gate exists for that.
 
 ### Coarse Z test
 
@@ -213,6 +228,9 @@ Claude Desktop, Cursor, or any client with a JSON config:
 | `generate_ladder_test(bed_x, bed_y, zones_x?, zones_y?, offsets?, patch_size?, layer_height?, gap?, margin?, frame?, band?, strip?, rib?, out_dir?)` | Writes the ladder 3MF (one named object per patch, plus the binding frame `L_frame` unless `frame: false`) and its layout JSON |
 | `generate_coarse_test(bed_x, bed_y, offsets?, layer_height?, patch_size?, gap?, links?, out_dir?)` | Writes the coarse Z test 3MF (one object per offset, in print order, linked by tabs into one peelable sheet) and its layout JSON |
 | `analyze_coarse_test(image_path \| image_base64, layout, mode, mesh_text?, corners?, rotation?, flip?)` | Global Z correction (best offset, status, confidence), the `position_endstop` change, the shifted mesh, per-patch state and an annotated PNG |
+| `plan_probe(bed_x, bed_y, mesh_text? \| mesh_min+mesh_max, count_x?, count_y?, inset?, keep_out?, bed_temp?, profile?, lift_z?)` | Probe points and the Klipper commands for the agent (gate first, `BED_MESH_CLEAR`, `PROBE` per point). Sends nothing |
+| `merge_probe(mesh_text, probe_log? \| points+gate, offset?, session?, max_range?, max_stdev?, max_model?)` | Refuses on a failed gate; otherwise the global correction (`position_endstop` change), the smooth shape correction (≤ ±0.10 mm), the corrected meshes and residual statistics |
+| `calibrate_probe_offset(session, points? \| probe_log?, mesh_text?, offset?, note?)` | Records the probe↔mesh offset in the printer's history; flags a drift > 0.03 mm |
 | `prepare_ladder_gcode(gcode_path, layout, out_path?, fail_safe?, hop?)` | Writes a **new** G-code file with per-patch `SET_GCODE_OFFSET Z_ADJUST=… MOVE=1` lines, for the ladder or the coarse test. `fail_safe` (default true, always on for the coarse test): travel hop (default 1 mm) above the highest offset, and ascending print order required. Fails and writes nothing when labels are missing, an object is unknown, the layout does not match, the order is wrong in fail-safe mode, the offsets would not return to 0, or any \|offset\| exceeds 0.20 mm (0.30 for the coarse test). Does not upload or start anything |
 | `analyze_ladder(image_path \| image_base64, layout, mesh_text, corners?, max_delta?, session?)` | Per-zone error (plane fit, confidence, out-of-range direction), mesh delta grid, corrected mesh and annotated PNG; clamp ±0.15 mm by default (max 0.20). Missing patches are read as too high; a global shift is reported instead of a local mesh |
 | `printer_status` * | Read-only Klipper state, print state and loaded mesh profile |
