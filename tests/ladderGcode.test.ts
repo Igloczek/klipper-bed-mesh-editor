@@ -1310,7 +1310,7 @@ describe("v1.5.3 council round 1", () => {
     expect(soak(src.replace("START_PRINT BED=60 EXTRUDER=210", "M109 T0 S215"))).toEqual({ standby: 150, print: 215 });
     expect(() => soak(src.replace("START_PRINT BED=60 EXTRUDER=210", "START_PRINT BED=60 EXTRUDER=210\nM104 S0"))).toThrow(/no nozzle temperature/);
     expect(() => soak(src.replace("START_PRINT BED=60 EXTRUDER=210", "START_PRINT BED=60 EXTRUDER=100"))).toThrow(/outside 150/);
-    expect(() => soak(src.replace("START_PRINT BED=60 EXTRUDER=210", "SET_HEATER_TEMPERATURE HEATER=extruder TARGET=210"))).toThrow(/no nozzle temperature/);
+    expect(soak(src.replace("START_PRINT BED=60 EXTRUDER=210", "SET_HEATER_TEMPERATURE HEATER=extruder TARGET=210"))).toEqual({ standby: 150, print: 210 });
   });
 
   it("settings check: a per-extruder list is read at its first entry before falling back", () => {
@@ -1657,5 +1657,46 @@ describe("v1.5.3 council round 5", () => {
     ({ lines, at } = soakAt(realSrc, real));
     expect(at).toBeGreaterThan(lines.findIndex((q) => q.startsWith("G1 Z5 F1000")));
     expect(at).toBeLessThan(lines.findIndex((q) => q.startsWith("G1 X0 Y-2 F1000")));
+  });
+});
+
+describe("v1.5.3 final council", () => {
+  const ascending = [...layout.patches].sort((a, b) => a.offset - b.offset).map((p) => p.name);
+  const src = fakeGcode(layout, "exclude", { names: ascending });
+  const real = validateLayout(JSON.parse(fixtureText("ladder-small-v153-layout.json")));
+  const realSrc = fixtureText("ladder-small-v153-orca-exclude.gcode");
+
+  it("real slice: every retracting wipe move still moves (no slope ends on a wipe move)", () => {
+    for (const failSafe of [true, false]) {
+      const out = prepareLadderGcode(realSrc, real, { failSafe }).gcode.split("\n");
+      let x = NaN;
+      let y = NaN;
+      let n = 0;
+      for (const l of out) {
+        const m = /^G[01]\b([^;]*)/.exec(l);
+        if (!m) continue;
+        const v = (k: string) => {
+          const t = new RegExp(`${k}\\s*(-?[\\d.]+)`).exec(m[1]);
+          return t ? Number(t[1]) : null;
+        };
+        const [nx, ny] = [v("X") ?? x, v("Y") ?? y];
+        if (!l.includes(LADDER_TAG) && /E-/.test(m[1]) && (v("X") !== null || v("Y") !== null)) {
+          expect(Math.hypot(nx - x, ny - y)).toBeGreaterThan(0.01);
+          n++;
+        }
+        [x, y] = [nx, ny];
+      }
+      expect(n).toBeGreaterThan(100);
+    }
+  });
+
+  it("heat soak: Klipper's SET_HEATER_TEMPERATURE sets the temperature to come back to", () => {
+    const seq = "M109 S150\nSET_HEATER_TEMPERATURE HEATER=extruder TARGET=190\nTEMPERATURE_WAIT SENSOR=extruder MINIMUM=189";
+    const r = prepareLadderGcode(src.replace("START_PRINT BED=60 EXTRUDER=210", seq), layout, { failSafe: true, heatSoakMinutes: 1 });
+    expect(r.heatSoakTemps).toEqual({ standby: 150, print: 190 });
+    expect(r.gcode).toContain("M109 S190 ; klipper-bed-mesh ladder heat soak done");
+    expect(() => prepareLadderGcode(src.replace("START_PRINT BED=60 EXTRUDER=210", "M109 S200\nSET_HEATER_TEMPERATURE HEATER=extruder"), layout, { heatSoakMinutes: 1 })).toThrow(/no nozzle temperature/);
+    // Another heater does not count.
+    expect(prepareLadderGcode(src.replace("START_PRINT BED=60 EXTRUDER=210", "M109 S200\nSET_HEATER_TEMPERATURE HEATER=heater_bed TARGET=60"), layout, { heatSoakMinutes: 1 }).heatSoakTemps).toEqual({ standby: 150, print: 200 });
   });
 });

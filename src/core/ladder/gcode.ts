@@ -752,6 +752,9 @@ export function prepareLadderGcode(gcode: string, layout: OffsetLayout, opts: Pr
     let total = 0;
     for (let i = lastTravel; i >= firstFree && total < RAMP_MM; i--) {
       if (labelStarts.has(i) || isEnd(lines[i])) break;
+      // Never over a move that retracts (E, e.g. Orca's wipe): a slope ending at its end would leave
+      // that retraction standing in place (council v1.5.3 final round).
+      if (kinds[i] === "travel" && parseCmd(lines[i]).params.has("E")) break;
       // Never before the end of the climb (a climb on the wipe uses that whole move).
       if (climbStop && (i < climbStop.line || (i === climbStop.line && climbStop.whole))) break;
       if (kinds[i] !== "travel") {
@@ -1044,11 +1047,19 @@ export function prepareLadderGcode(gcode: string, layout: OffsetLayout, opts: Pr
         continue;
       }
       const name = /^([A-Z_][A-Z0-9_]*)(?=\s|$)/i.exec(code)?.[1] ?? "";
+      if (/^SET_HEATER_TEMPERATURE$/i.test(name)) {
+        // Klipper's own heater command: HEATER=extruder TARGET=<t> (no TARGET = off).
+        if (/(?:^|\s)HEATER=extruder(?=\s|$)/i.test(code)) {
+          const tv = /(?:^|\s)TARGET=(\d+(?:\.\d+)?)(?=\s|$)/i.exec(code);
+          print = tv ? Number(tv[1]) : 0;
+        }
+        continue;
+      }
       if (!/START/i.test(name)) continue;
       const p = /(?:^|\s)(?:EXTRUDER|EXTRUDER_TEMP|HOTEND|HOTEND_TEMP|NOZZLE|NOZZLE_TEMP)=(\d+(?:\.\d+)?)(?=\s|$)/i.exec(code);
       if (p) print = Number(p[1]);
     }
-    if (!(print > 0)) throw new Error("Heat soak: no nozzle temperature (M104/M109 S…, or EXTRUDER=… on the start macro) before the first extrusion, so the temperature to come back to is unknown; pass heat_soak_minutes: 0 or set the temperature in the start G-code");
+    if (!(print > 0)) throw new Error("Heat soak: no nozzle temperature (M104/M109 S…, SET_HEATER_TEMPERATURE HEATER=extruder TARGET=…, or EXTRUDER=… on the start macro) before the first extrusion, so the temperature to come back to is unknown; pass heat_soak_minutes: 0 or set the temperature in the start G-code");
     if (print < MIN_PRINT_TEMP || print > MAX_PRINT_TEMP) throw new Error(`Heat soak: the nozzle temperature found before the first extrusion is ${print} °C, outside ${MIN_PRINT_TEMP}–${MAX_PRINT_TEMP} °C; pass heat_soak_minutes: 0 or check the start G-code`);
     const standby = Math.min(Math.round(standbyWanted), Math.round(print));
     heatSoakTemps = { standby, print };
