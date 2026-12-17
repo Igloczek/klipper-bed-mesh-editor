@@ -632,7 +632,9 @@ export function prepareLadderGcode(gcode: string, layout: OffsetLayout, opts: Pr
       }
     } else if (c.value === OTHER) {
       // Never run a command below the base (cur < 0), even where it would clear.
-      if (patchSeen && !(cur >= 0 && clearsAll(c.i, cur))) adjust(liftLine(c.i), lift, "lift before non-ladder command");
+      // Fail-safe: commands are lifted too, even where the nozzle clears every patch (a parking macro
+      // between frame extrusions on layer 2 would otherwise move at 0.4 mm over a possibly curled band).
+      if (patchSeen && !(cur >= 0 && !failSafe && clearsAll(c.i, cur))) adjust(liftLine(c.i), lift, "lift before non-ladder command");
     } else if (c.note) adjust(at, c.value, c.note, true);
     else adjust(at, c.value, c.seg >= 0 ? `${segments[c.seg].name} offset ${fmtUm(c.value)}` : "base height for non-ladder printing");
     if (c.seg >= 0) patchSeen = true;

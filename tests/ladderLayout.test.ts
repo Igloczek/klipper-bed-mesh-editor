@@ -332,6 +332,28 @@ describe("fail-safe band (v1.5.1 default): cut across on both layers, staggered"
     expect(() => validateLayout(edited)).toThrow(/does not match/);
     expect(() => generateLayout({ bedX: 245, bedY: 245, bandCut: 0.3 })).toThrow(/bandCut/);
     expect(() => generateLayout({ bedX: 245, bedY: 245, bandCut: 2.8 })).toThrow(/bandCut/);
+    // Council: a 3 mm band with cuts weakened the whole-cell check; cuts next to wide ribs broke the mesh.
+    expect(() => generateLayout({ bedX: 245, bedY: 245, band: 3 })).toThrow(/at least 3.5/);
+    expect(() => generateLayout({ bedX: 245, bedY: 245, band: 3, bandCut: 0 })).not.toThrow();
+    expect(() => generateLayout({ bedX: 300, bedY: 300, zonesX: 3, zonesY: 3, rib: 6, band: 4.5, bandCut: 2, patchSize: 13 })).toThrow(/within 0.3 mm of the 6 mm ribs/);
+    expect(() => generateLayout({ bedX: 80, bedY: 80, zonesX: 2, zonesY: 2 })).toThrow(/smaller margin/);
+    // Every accepted layout in a sweep has a closed frame mesh.
+    for (const [bed, rib, bandCut, patchSize] of [[300, 6, 2, 0], [150, 1.2, 2, 0], [245, 2.4, 1.2, 12], [120, 1.2, 0.8, 0]] as const) {
+      let lay;
+      try {
+        lay = generateLayout({ bedX: bed, bedY: bed, zonesX: 2, zonesY: 2, rib, bandCut, patchSize, band: Math.max(3.5, rib / 2 + 1.5, bandCut + 1) });
+      } catch {
+        continue;
+      }
+      const { tris } = frameMeshData(lay.frame!, lay.params.layerHeight);
+      const edges = new Map<string, number>();
+      for (const [a, b, c] of tris) for (const [p, q] of [[a, b], [b, c], [c, a]]) edges.set(`${p},${q}`, (edges.get(`${p},${q}`) ?? 0) + 1);
+      for (const [k, n] of edges) {
+        const [p, q] = k.split(",");
+        expect(n).toBe(1);
+        expect(edges.get(`${q},${p}`)).toBe(1);
+      }
+    }
   });
 });
 

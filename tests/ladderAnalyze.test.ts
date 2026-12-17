@@ -306,7 +306,7 @@ describe("analyze_ladder on a synthetic backlit photo", () => {
 
   it("narrowest allowed band (3 mm): a whole-cell corner error is still refused; narrower bands are refused at generation", () => {
     expect(() => generateLayout({ bedX: 245, bedY: 245, band: 2 })).toThrow(/band/);
-    const narrow = generateLayout({ bedX: 245, bedY: 245, band: 3 });
+    const narrow = generateLayout({ bedX: 245, bedY: 245, band: 3, bandCut: 0 });
     const img = renderLadderPhoto(narrow, field);
     const ppm = 1250 / (narrow.sheet.x1 - narrow.sheet.x0);
     for (const [mx, my] of [[0, narrow.patch], [narrow.patch, 0], [0, -narrow.patch]]) {

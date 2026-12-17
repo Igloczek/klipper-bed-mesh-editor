@@ -264,6 +264,10 @@ export function validateParams(p: LadderParams): LadderParams {
     if (p.gap !== 0) throw new Error("gap must be 0 with the binding frame (the frame strips are the only space between zones)");
     if (p.rib < p.strip + 0.4 - 1e-9) throw new Error(`rib (${p.rib} mm) must be at least 0.4 mm wider than strip (${p.strip} mm), so it lies on the patches' edges`);
   }
+  // The cuts are one layer thick: on a 3 mm band they let a whole-cell registration error pass the band check
+  // (council, synthetic photos); 3.5 mm (the default) kept refusing it.
+  if (p.frame && p.bandCut > 0 && p.band < 3.5) throw new Error(`with bandCut > 0 the band must be at least 3.5 mm (got ${p.band}); use bandCut: 0 for a narrower band`);
+
   if (!Array.isArray(p.offsets) || p.offsets.length < 2 || p.offsets.length > 9) {
     throw new Error("offsets must list 2 to 9 values (N offsets -> N×N patches per zone)");
   }
@@ -307,7 +311,12 @@ export function generateLayout(input: Partial<LadderParams> & Pick<LadderParams,
   }
   if (patch < MIN_PATCH) throw new Error(`Patches would be ${patch.toFixed(2)} mm; use fewer zones/offsets (min ${MIN_PATCH} mm)`);
   if (params.frame && patch - params.rib < MIN_FRAME_CLEAR - 1e-9) {
-    throw new Error(`Patches of ${patch} mm leave only ${r3(patch - params.rib)} mm clear of ${params.rib} mm ribs (min ${MIN_FRAME_CLEAR} mm); use fewer zones/offsets, narrower ribs, or frame: false`);
+    throw new Error(`Patches of ${patch} mm leave only ${r3(patch - params.rib)} mm clear of ${params.rib} mm ribs (min ${MIN_FRAME_CLEAR} mm); use fewer zones/offsets, narrower ribs, a smaller margin (now ${margin} mm), or frame: false`);
+  }
+  // Each band cut must stay clear of the ribs/strips at the cell's seams (30% / 70% of the cell), or the
+  // frame mesh is not closed and band pieces become slivers.
+  if (params.frame && params.bandCut > 0 && 0.3 * patch - params.bandCut / 2 < params.rib / 2 + 0.3 - 1e-9) {
+    throw new Error(`Band cuts of ${params.bandCut} mm at 30%/70% of ${patch} mm cells come within 0.3 mm of the ${params.rib} mm ribs; use larger patches, a narrower bandCut or rib, or bandCut: 0`);
   }
   const zoneSize = patch * n;
   // One block of zones, `gap` apart (0 by default: the ladder is one solid
