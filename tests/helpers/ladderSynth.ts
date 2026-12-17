@@ -21,8 +21,8 @@ export interface SynthOptions {
   seed?: number;
   /** Zones printed with no visible defect on any patch (an unreadable zone). */
   blankZones?: [number, number][];
-  /** Patches that peeled off / never stuck: the screen shows through their whole area (the frame stays). */
-  missing?: (patch: LadderLayout["patches"][number]) => boolean;
+  /** Patches that peeled off / never stuck: the screen shows through (the frame stays); (x, y) in bed mm for a partly torn patch. */
+  missing?: (patch: LadderLayout["patches"][number], x: number, y: number) => boolean;
 }
 
 function hash(a: number, b: number, seed: number) {
@@ -81,7 +81,7 @@ export function renderLadderPhoto(layout: LadderLayout, closeness: (x: number, y
           // one at the band's cuts.
           const two = inRects(fr.layer2, p.x, p.y) && (inRects(fr.layer1, p.x, p.y) || st);
           col = sheet.map((v) => v * (two ? 0.62 : 0.85));
-        } else if (st && opts.missing?.(st)) {
+        } else if (st && opts.missing?.(st, p.x, p.y)) {
           col = screen;
         } else if (st) {
           const blank = opts.blankZones?.some(([bx, by]) => bx === st.zx && by === st.zy);

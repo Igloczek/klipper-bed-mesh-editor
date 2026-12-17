@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { checkSimulation, LADDER_TAG, LineClassifier, prepareLadderGcode, verifyLadderOffsets } from "@/core/ladder/gcode";
+import { checkSimulation, LADDER_TAG, ladderSettingsWarnings, LineClassifier, prepareLadderGcode, verifyLadderOffsets } from "@/core/ladder/gcode";
 import { generateLayout, validateLayout, type LadderLayout } from "@/core/ladder/layout";
 import { fixtureText } from "./helpers/fixtures";
 
@@ -68,73 +68,123 @@ function fakeGcode(l: LadderLayout, fmt: "comment" | "exclude", opts: { names?: 
   return out.join(opts.eol ?? "\n");
 }
 
-/** Simulate Klipper's cumulative Z_ADJUST along the file, returning the offset in force on every line. */
+/**
+ * Simulate Klipper along the file: `baseUm` is the cumulative Z_ADJUST, `offsetUm` the offset the
+ * nozzle is physically at (a change without MOVE takes effect on the next absolute Z move); `still`:
+ * a G0-G3 that does not move in X/Y (e.g. the slicer's own travel after a ladder slope reached its end).
+ */
 function simulate(gcode: string) {
-  let cur = 0;
+  let base = 0;
+  let applied = 0;
+  let rel = false;
+  let x = NaN;
+  let y = NaN;
   return gcode.split("\n").map((line) => {
-    const m = line.includes(LADDER_TAG) ? /Z_ADJUST=(\S+)/.exec(line) : null;
-    if (m) cur += Math.round(Number(m[1]) * 1000);
-    return { line, offsetUm: cur };
+    const code = line.split(";")[0].trim().toUpperCase();
+    if (/^G91\b/.test(code)) rel = true;
+    if (/^G90\b/.test(code)) rel = false;
+    const m = line.includes(LADDER_TAG) ? /^SET_GCODE_OFFSET Z_ADJUST=(\S+)( MOVE=1)?/.exec(line) : null;
+    if (m) {
+      const d = Math.round(Number(m[1]) * 1000);
+      base += d;
+      if (m[2]) applied += d;
+    }
+    let still = false;
+    if (/^G0*[0-3](?![0-9])/.test(code)) {
+      const v = (k: string) => {
+        const t = new RegExp(`${k}\\s*([-+]?(?:\\d+\\.?\\d*|\\.\\d+))`).exec(code.slice(2));
+        return t ? Number(t[1]) : null;
+      };
+      const nx = v("X");
+      const ny = v("Y");
+      const px = x;
+      const py = y;
+      if (nx !== null) x = rel ? x + nx : nx;
+      if (ny !== null) y = rel ? y + ny : ny;
+      still = Math.hypot(x - px, y - py) <= 0.002;
+      if (v("Z") !== null && !rel) applied = base;
+    }
+    return { line, offsetUm: applied, baseUm: base, still };
   });
 }
 
 /**
- * Independent safety check of prepared G-code:
+ * Independent physical safety check of prepared G-code (nozzle height = slicer Z + the offset
+ * physically applied; a change without MOVE applies on the next absolute Z move):
  *   - patch extrusions at their offset, others at 0;
- *   - the nozzle is never lowered (MOVE=1 with a negative delta) before it has
- *     travelled away from the last thing it printed;
- *   - the first wipe after an extrusion stays at that extrusion's height;
- *   - once a patch exists, every other travel outside the patch being printed
- *     runs at the lift, unless the nozzle is at least max(lift, 0.1 mm) above
- *     every patch and not below anything else printed so far (e.g. the
- *     frame's second layer); the sum
- *     returns to 0.
+ *   - the nozzle is never lowered where it stands below what it just printed (no travel away first);
+ *   - the first wipe after an extrusion stays at that extrusion's height (or at the lift);
+ *   - a ladder slope (G1 with X/Y/Z) going up starts where the nozzle just printed (first wipe) or
+ *     at the top of everything printed, before any object label, and ends at the lift; one going
+ *     down stays at or above everything printed, and only non-moving lines follow until the
+ *     extrusion it leads to;
+ *   - once a patch exists, every other travel outside the patch being printed runs at the lift,
+ *     unless the nozzle is at least max(lift, 0.1 mm) above every patch and not below anything
+ *     else printed, or it is a hop under 2 mm at the top of everything printed; the sum returns to 0.
  */
 /** `liftUm`: the fail-safe lift (highest offset + hop); default the highest offset. */
 function assertSafe(gcode: string, l: LadderLayout, liftUm?: number) {
   const value = new Map(l.patches.map((p) => [p.name.toUpperCase(), Math.round(p.offset * 1000)]));
   const lift = liftUm ?? Math.max(0, ...value.values());
   const cls = new LineClassifier();
-  let cur = 0;
+  let cur = 0; // cumulative Z_ADJUST
+  let applied = 0; // physically applied
+  let pending = false;
+  let down = false; // after a slope down, until its extrusion
   let inside: { v: number; occ: number } | null = null;
   let occ = 0;
   let lastOcc = -1;
   let lastV = 0;
+  let lastWasExtrusion = false;
   let movedAway = true;
   let inWipe = false;
   let wipeOk = false;
   let wipe1 = false; // first wipe after an extrusion, end label or not: it ends over what was printed
   let patchSeen = false;
   let lowered = 0;
+  let slopes = 0;
   let ended = false;
   let labelSince = false;
   let curAtLabel = 0;
+  let hop = 0;
   const excl = /^EXCLUDE_OBJECT_START /m.test(gcode);
+  const layered = /^;LAYER_CHANGE/m.test(gcode);
+  let layerSeen = false;
   let patchTop = -Infinity;
   let otherTop = -Infinity;
+  let top = -Infinity; // for slopes and short hops: without the purge line before the first ;LAYER_CHANGE
   const margin = Math.max(lift, 100);
   for (const raw of gcode.split("\n")) {
     const line = raw.replace(/\r$/, "");
-    if (line.includes(LADDER_TAG)) {
+    const tagged = line.includes(LADDER_TAG);
+    if (tagged) {
       const m = /^SET_GCODE_OFFSET Z_ADJUST=(\S+)( MOVE=1)?/.exec(line);
-      if (!m) continue;
-      const d = Math.round(Number(m[1]) * 1000);
-      if (m[2] && d < 0) {
-        if (!movedAway && cur + d < lastV) throw new Error(`lowered in place below what was just printed: ${line}`);
-        lowered++;
+      if (!/^G1 /.test(line)) {
+        if (!m) continue;
+        if (pending || down) throw new Error(`offset change before the previous one was applied: ${line}`);
+        const d = Math.round(Number(m[1]) * 1000);
+        if (m[2]) {
+          if (d < 0) {
+            if (!movedAway && applied + d < lastV) throw new Error(`lowered in place below what was just printed: ${line}`);
+            lowered++;
+          }
+          applied += d;
+        } else if (/final reset/.test(line)) ended = true;
+        else pending = true;
+        cur += d;
+        continue;
       }
-      cur += d;
-      // After the final reset (no MOVE) the nozzle physically stays at the lift until an absolute Z move.
-      if (/final reset/.test(line)) ended = true;
-      continue;
     }
+    if (/^;LAYER_CHANGE/.test(line)) layerSeen = true;
     // An exclude-format file also carries Orca's comments: only EXCLUDE_OBJECT_* bound its blocks.
     const s = (excl ? /^EXCLUDE_OBJECT_START NAME=()(\S+?)_id_/ : /^; printing object (\S+) id/).exec(line);
+    const e = (excl ? /^EXCLUDE_OBJECT_END/ : /^; stop printing object/).test(line);
+    if ((s || e) && (pending || down)) throw new Error(`object label inside a slope: ${line}`);
     // The frame prints at 0 like any non-patch extrusion.
-    if (s && !labelSince) curAtLabel = cur;
+    if (s && !labelSince) curAtLabel = applied;
     if (s) labelSince = true;
     if (s) inside = (s[2] ?? s[1]).toUpperCase() === "L_FRAME" ? null : { v: value.get((s[2] ?? s[1]).toUpperCase())!, occ: ++occ };
-    if ((excl ? /^EXCLUDE_OBJECT_END/ : /^; stop printing object/).test(line)) {
+    if (e) {
       inside = null;
       wipeOk = false; // a wipe after the end label is outside the object's block: an ordinary travel
     }
@@ -147,49 +197,98 @@ function assertSafe(gcode: string, l: LadderLayout, liftUm?: number) {
       inWipe = false;
     }
     const zStart = cls.z;
+    const x0 = cls.x;
+    const y0 = cls.y;
+    const hBefore = zStart === null ? null : Math.round(zStart * 1000) + applied;
     const k = cls.classify(line);
+    if (pending) {
+      if (cls.zAbs) pending = false;
+      else if (k !== "quiet" || cls.zSet) throw new Error(`offset change without MOVE not applied by a Z move first: ${line}`);
+    }
+    if (cls.zAbs) applied = cur;
+    const hAfter = cls.z === null ? null : Math.round(cls.z * 1000) + applied;
     // Lowest point of the move: a move with X/Y climbs at a slant from where it starts.
     const sideways = /^\s*G0*[0-3](?![0-9])/i.test(line) && /[XYIJR]\s*[-+.\d]/i.test(line.split(";")[0].replace(/^\s*G0*[0-3]/i, ""));
-    const zLow = cls.z === null ? null : sideways ? (zStart === null ? null : Math.min(zStart, cls.z)) : cls.z;
-    const h = zLow === null ? -Infinity : Math.round(zLow * 1000) + cur;
+    const h = hAfter === null ? -Infinity : sideways ? (hBefore === null ? -Infinity : Math.min(hBefore, hAfter)) : hAfter;
     const clear = h >= patchTop + margin && h >= otherTop;
+    const atTop = h >= top;
+    const dist = x0 !== null && y0 !== null && cls.x !== null && cls.y !== null ? Math.hypot(cls.x - x0, cls.y - y0) : Infinity;
+    if (ended) {
+      if (k === "extrude") throw new Error(`extrusion after the final reset: ${line}`);
+      continue;
+    }
+    if (down && k !== "extrude") {
+      if (tagged && cls.zSet && hAfter !== null && hBefore !== null && hAfter <= hBefore && atTop) continue;
+      if (k === "quiet" && !cls.zSet) continue;
+      if (k === "travel" && dist <= 0.002 && hAfter === hBefore) continue;
+      throw new Error(`a slope down does not lead straight into its extrusion: ${line}`);
+    }
     // A travel after an object's label is never "clear": if the object is excluded, its moves (hop included) are dropped.
     const travelClear = clear && !labelSince;
     if (k === "extrude") {
       const want = inside ? inside.v : 0;
-      if (cur !== want) throw new Error(`extrusion at ${cur} µm instead of ${want}: ${line}`);
+      if (applied !== want || pending) throw new Error(`extrusion at ${applied} µm instead of ${want}: ${line}`);
+      down = false;
       lastOcc = inside ? inside.occ : -1;
       lastV = want;
+      lastWasExtrusion = true;
       labelSince = false;
+      hop = 0;
       if (inside) patchTop = Math.max(patchTop, Math.round(cls.z! * 1000) + want);
       else otherTop = Math.max(otherTop, Math.round(cls.z! * 1000));
+      if (inside || layerSeen || !layered) top = Math.max(top, Math.round(cls.z! * 1000) + want);
       movedAway = false;
       wipeOk = true;
       wipe1 = true;
       if (inside) patchSeen = true;
+    } else if (k === "quiet") {
+      if (cls.zSet && !movedAway && hAfter !== null && hBefore !== null && hAfter < hBefore && applied < lastV) throw new Error(`lowered in place below what was just printed: ${line}`);
     } else if (k === "travel") {
+      if (tagged && cls.zSet && hAfter !== null && hBefore !== null && hAfter !== hBefore) {
+        slopes++;
+        if (hAfter > hBefore) {
+          const fromWipe = inWipe && wipeOk && hBefore - Math.round(zStart! * 1000) === lastV;
+          if (!(fromWipe || atTop) || labelSince || applied !== lift) throw new Error(`climb not from the printed height to the lift: ${line}`);
+          if (!(inWipe && wipe1)) {
+            movedAway = true;
+            wipe1 = false;
+          }
+          continue;
+        }
+        if (!atTop) throw new Error(`slope down below what was printed: ${line}`);
+        down = true;
+        movedAway = true;
+        wipe1 = false;
+        wipeOk = false;
+        continue;
+      }
       if (!(inWipe && wipe1)) {
         movedAway = true;
         wipe1 = false;
       }
       if (inWipe && wipeOk) {
-        if (cur !== lastV && cur !== lift) throw new Error(`wipe at ${cur} µm instead of ${lastV}: ${line}`);
+        if (applied !== lastV && applied !== lift) throw new Error(`wipe at ${applied} µm instead of ${lastV}: ${line}`);
         continue;
       }
       wipeOk = false;
+      hop += dist;
+      if (lastWasExtrusion && !labelSince && hop < 2 && applied === lastV && atTop) continue;
       const samePatch = inside !== null && inside.occ === lastOcc;
-      if (patchSeen && !samePatch && cur !== lift && !travelClear) throw new Error(`travel at ${cur} µm instead of the lift ${lift}: ${line}`);
+      if (patchSeen && !samePatch && applied !== lift && !travelClear) throw new Error(`travel at ${applied} µm instead of the lift ${lift}: ${line}`);
       // If the object whose label came first is excluded, a lift inside its block does not move: it must be in force at the label.
       if (patchSeen && !samePatch && labelSince && curAtLabel !== lift) throw new Error(`lift only inside an object's block (${curAtLabel} µm at its label): ${line}`);
     } else if (k === "other") {
       wipeOk = false; // wipe1 stays: a command does not move the nozzle
+      lastWasExtrusion = false;
+      if (applied !== cur) throw new Error(`command before an offset change was applied: ${line}`);
       // Commands after a patch: at the lift, or where the nozzle clears everything at a non-negative offset.
-      if (patchSeen && !ended && cur !== lift && !(cur >= 0 && clear)) throw new Error(`command at ${cur} µm instead of the lift ${lift}: ${line}`);
-      if (patchSeen && !ended && labelSince && !(cur >= 0 && clear) && curAtLabel !== lift) throw new Error(`command lifted only inside an object's block (${curAtLabel} µm at its label): ${line}`);
+      if (patchSeen && applied !== lift && !(applied >= 0 && clear)) throw new Error(`command at ${applied} µm instead of the lift ${lift}: ${line}`);
+      if (patchSeen && labelSince && !(applied >= 0 && clear) && curAtLabel !== lift) throw new Error(`command lifted only inside an object's block (${curAtLabel} µm at its label): ${line}`);
     }
   }
   if (cur !== 0) throw new Error(`ends at ${cur} µm`);
-  return { lowered };
+  if (pending || down) throw new Error("ends inside an offset change");
+  return { lowered, slopes };
 }
 
 function stripTagged(g: string, eol = "\n") {
@@ -220,20 +319,21 @@ for (const fmt of ["comment", "exclude"] as const) {
       let current: string | null = null;
       let sawLiftedTravel = false;
       let patchSeen = false;
-      for (const { line, offsetUm } of simulate(r.gcode)) {
+      for (const { line, offsetUm, still } of simulate(r.gcode)) {
         const start = /^; printing object (\S+) id|^EXCLUDE_OBJECT_START NAME=(\S+?)_id_/.exec(line);
         if (start) current = start[1] ?? start[2];
         if (/^; stop printing object|^EXCLUDE_OBJECT_END/.test(line)) current = null;
         if (/^G1 X\S+ Y\S+ F30000$/.test(line) && offsetUm === 80) sawLiftedTravel = true;
-        // Every travel after the first patch (including patch -> brim -> patch) runs at the lift.
-        if (/^G1 X\S+ Y\S+ F30000$/.test(line) && patchSeen) expect(offsetUm).toBe(80);
+        // Every travel after the first patch (including patch -> brim -> patch) runs at the lift (a slicer
+        // travel that no longer moves, because a ladder slope already reached its end, is at the print height).
+        if (/^G1 X\S+ Y\S+ F30000$/.test(line) && patchSeen && !still) expect(offsetUm).toBe(80);
         if (current && /^G1 .*[XY].* E\.?\d/.test(line)) patchSeen = true;
         if (!/^G1 .*[XY].* E\.?\d/.test(line)) continue;
         const want = current ? Math.round(layout.patches.find((s) => s.name === current)!.offset * 1000) : 0;
         expect(offsetUm).toBe(want);
       }
       expect(sawLiftedTravel).toBe(true);
-      expect(simulate(r.gcode).at(-1)!.offsetUm).toBe(0);
+      expect(simulate(r.gcode).at(-1)!.baseUm).toBe(0);
       expect(verifyLadderOffsets(r.gcode)).toBe(0);
       expect(r.lift).toBe(0.08);
     });
@@ -247,15 +347,22 @@ for (const fmt of ["comment", "exclude"] as const) {
       const lift = lines.findIndex((l) => l.includes(`${LADDER_TAG} travel lift`));
       // Before the next object's label (an excluded object skips its whole block), else before the first free travel.
       // In the comment format the wipe follows "; stop printing object": it runs outside the object's block, so it is lifted too.
-      expect(lines[lift + 1]).toMatch(/^; printing object |^EXCLUDE_OBJECT_START |F30000$|^G1 X1\.5 Y1\.5$|^G1 X\S+ Y\S+$/);
+      // Or it climbs while moving: on the wipe right after the extrusion (exclude format: still inside the block just printed).
+      expect(lines[lift + 1]).toMatch(/^; printing object |^EXCLUDE_OBJECT_START |F30000$|^G1 X1\.5 Y1\.5$|^G1 X\S+ Y\S+$|ladder climb$/);
       const reset = lines.findIndex((l) => l.includes(`${LADDER_TAG} base height`));
-      expect(lines[reset - 1]).toBe("G1 X30 Y40 F30000"); // travel to the brim at the lift
-      expect(lines[reset + 1]).toBe("G1 E.8 F1800");
+      if (/descend while moving/.test(lines[reset])) {
+        // Comes down over the last 3 mm of the travel to the brim, then the slicer's travel no longer moves.
+        expect(lines[reset + 1]).toMatch(/^G1 X30 Y40 Z0\.200 ; klipper-bed-mesh ladder descend$/);
+        expect(lines[reset + 2]).toBe("G1 X30 Y40 F30000");
+      } else {
+        expect(lines[reset - 1]).toBe("G1 X30 Y40 F30000"); // travel to the brim at the lift
+        expect(lines[reset + 1]).toBe("G1 E.8 F1800");
+      }
       const end = lines.findIndex((l) => l.startsWith("END_PRINT"));
       // The last extrusion is a brim ear at 0: lift in place (up only), then back to 0 without a move.
       expect(lines[end - 2]).toMatch(/^SET_GCODE_OFFSET Z_ADJUST=0\.080 MOVE=1 ; klipper-bed-mesh ladder lift before the end G-code$/);
       expect(lines[end - 1]).toMatch(/^SET_GCODE_OFFSET Z_ADJUST=-0\.080 ; klipper-bed-mesh ladder final reset before the end G-code \(no move\)$/);
-      expect(simulate(r.gcode)[end].offsetUm).toBe(0);
+      expect(simulate(r.gcode)[end].baseUm).toBe(0);
       expect(r.resetBeforeEndGcode).toBe(true);
       assertSafe(r.gcode, layout);
     });
@@ -364,7 +471,8 @@ describe("prepare_ladder_gcode: council round 2", () => {
     for (const l of rr) {
       if (l.startsWith("EXCLUDE_OBJECT_START")) open = true;
       if (l.startsWith("EXCLUDE_OBJECT_END")) open = false;
-      if (open) expect(l).not.toMatch(/travel lift/);
+      // A climb on the wipe of the object just printed may sit inside its block (before its end label).
+      if (open) expect(l).not.toMatch(/travel lift(?! \(climb while moving\))/);
     }
   });
 
@@ -384,11 +492,12 @@ describe("prepare_ladder_gcode: council round 2", () => {
       // PRINT_END straight after the last patch's wipe (no travel): the nozzle is first lifted in place
       // (up only), so a park move in X/Y inside the macro cannot drag through the ladder. (Comment format:
       // the wipe after "; stop printing object" was already lifted, so no second lift line is needed.)
-      if (fmt === "exclude") expect(lines[end - 2]).toMatch(/ MOVE=1 ; klipper-bed-mesh ladder lift before the end G-code$/);
-      expect(simulate(r.gcode)[end - 2].offsetUm).toBe(80); // lifted before the final reset
+      // (Exclude format: it climbs on that wipe, while moving, before the end label.)
+      if (fmt === "exclude") expect(lines.some((l) => /ladder lift before the end G-code \(climb while moving\)$/.test(l))).toBe(true);
+      expect(simulate(r.gcode)[end - 1].offsetUm).toBe(80); // lifted before the final reset
       expect(lines[end - 1]).toMatch(/^SET_GCODE_OFFSET Z_ADJUST=-0\.080 ; klipper-bed-mesh ladder final reset before the end G-code \(no move\)$/);
-      expect(simulate(r.gcode)[end].offsetUm).toBe(0);
-      expect(lines.filter((l) => l.includes(LADDER_TAG) && !l.startsWith(LADDER_TAG) && !l.includes("MOVE=1")).length).toBe(1);
+      expect(simulate(r.gcode)[end].baseUm).toBe(0);
+      expect(lines.filter((l) => l.includes(LADDER_TAG) && /final reset/.test(l)).length).toBe(1);
       expect(r.resetBeforeEndGcode).toBe(true);
       assertSafe(r.gcode, layout);
     }
@@ -459,7 +568,8 @@ describe("prepare_ladder_gcode with the binding frame (L_frame, two layers)", ()
       let layer2Printed = false;
       let frameExtrusions = 0;
       let patchSeen = false;
-      for (const { line, offsetUm } of simulate(r.gcode)) {
+      let climbed = false;
+      for (const { line, offsetUm, still } of simulate(r.gcode)) {
         if (/^; printing object L_frame|^EXCLUDE_OBJECT_START NAME=L_frame_/.test(line)) inFrame = true;
         if (/^; stop printing object L_frame|^EXCLUDE_OBJECT_END NAME=L_frame_/.test(line)) inFrame = false;
         if (line === ";Z:0.4") layer2 = true;
@@ -473,8 +583,11 @@ describe("prepare_ladder_gcode with the binding frame (L_frame, two layers)", ()
         // the nozzle at 0.4 is >= max(lift, 0.1) above every patch (<= 0.28),
         // but the travel right after the frame's label stays lifted (if the
         // frame is excluded, Klipper drops its moves); once layer 2 prints, no lift.
-        if (patchSeen && /F30000$/.test(line)) expect(offsetUm).toBe(layer2Printed ? 0 : 80);
-        if (layer2Printed && /^G1 X\S+ Y\S+$/.test(line)) expect(offsetUm).toBe(0);
+        if (patchSeen && /F30000$/.test(line) && !still) expect(offsetUm).toBe(layer2Printed ? 0 : 80);
+        // On layer 2 the wipes stay at 0, except the last one: the lift before the end G-code climbs on it.
+        if (/ ladder climb$/.test(line)) climbed = true;
+        if (layer2Printed && /^G1 X\S+ Y\S+$/.test(line)) expect(offsetUm).toBe(climbed ? 80 : 0);
+        if (/^G1 .*[XY].* E\.?\d/.test(line)) climbed = false;
       }
       expect(frameExtrusions).toBe(6);
       expect(r.resetBeforeEndGcode).toBe(true);
@@ -574,8 +687,9 @@ describe("prepare_ladder_gcode: z-hop, slope lift and macros (council review v1.
     const lines = r.gcode.split("\n");
     const lifts = lines.map((l, i) => (/travel lift/.test(l) ? i : -1)).filter((i) => i >= 0);
     expect(lifts.length).toBeGreaterThan(20);
-    for (const i of lifts) expect(lines[i + 1].startsWith("EXCLUDE_OBJECT_START") || lines[i + 1] === "G1 Z.6").toBe(true);
-    expect(lifts.filter((i) => lines[i + 1].startsWith("EXCLUDE_OBJECT_START")).length).toBeGreaterThan(15);
+    // Or (climb while moving) on the wipe right after the extrusion, before both labels.
+    for (const i of lifts) expect(lines[i + 1].startsWith("EXCLUDE_OBJECT_START") || lines[i + 1] === "G1 Z.6" || / ladder climb$/.test(lines[i + 1])).toBe(true);
+    expect(lifts.filter((i) => lines[i + 1].startsWith("EXCLUDE_OBJECT_START") || / ladder climb$/.test(lines[i + 1])).length).toBeGreaterThan(15);
   });
 
   it("a command right after the next object's label: its lift goes before the label (an excluded object's lift would not move)", () => {
@@ -714,7 +828,7 @@ describe("prepare_ladder_gcode on real OrcaSlicer output with the binding frame 
       let layer2Inserted = 0;
       for (const { line, offsetUm } of simulate(r.gcode)) {
         if (/^;Z:/.test(line)) layer++;
-        if (line.includes(LADDER_TAG) && layer === 2 && !/final reset|end G-code/.test(line)) layer2Inserted++;
+        if (line.startsWith("SET_GCODE_OFFSET") && line.includes(LADDER_TAG) && layer === 2 && !/final reset|end G-code/.test(line)) layer2Inserted++;
         const s = /^; printing object (\S+) id|^EXCLUDE_OBJECT_START NAME=(\S+?)_id_/.exec(line);
         if (s) current = s[1] ?? s[2];
         if (/^; stop printing object|^EXCLUDE_OBJECT_END/.test(line)) current = null;
@@ -833,32 +947,39 @@ describe("fail-safe mode (ascending print order + travel hop)", () => {
   it("patches in ascending offset order: every travel between patches runs hop mm above the highest offset", () => {
     const r = prepareLadderGcode(fakeGcode(layout, "exclude", { names: ascending }), layout, { failSafe: true });
     expect(r.failSafe).toBe(true);
-    expect(r.hop).toBe(1);
-    expect(r.lift).toBeCloseTo(0.08 + 1, 6);
+    expect(r.hop).toBe(0.4);
+    expect(r.lift).toBeCloseTo(0.08 + 0.4, 6);
     expect(r.printOrder).toEqual(ascending);
     expect(verifyLadderOffsets(r.gcode)).toBe(0);
+    assertSafe(r.gcode, layout, 480);
     // Every travel outside the patch being printed (after the first patch, outside a wipe) is at the lift.
-    let cur = 0;
     let seen = false;
     let inside = false;
     let inWipe = false;
     let n = 0;
     const cls = new LineClassifier();
-    for (const line of r.gcode.split("\n")) {
-      const m = line.includes(LADDER_TAG) ? /Z_ADJUST=(\S+)/.exec(line) : null;
-      if (m) cur += Math.round(Number(m[1]) * 1000);
+    for (const { line, offsetUm, still } of simulate(r.gcode)) {
       if (/^EXCLUDE_OBJECT_START/.test(line)) inside = true;
       if (/^EXCLUDE_OBJECT_END/.test(line)) inside = false;
       if (/WIPE_START/.test(line)) inWipe = true;
       if (/WIPE_END/.test(line)) inWipe = false;
       const k = cls.classify(line);
       if (k === "extrude" && inside) seen = true;
-      if (k === "travel" && seen && !inside && !inWipe) {
-        expect(cur).toBe(1080);
+      if (k === "travel" && seen && !inside && !inWipe && !still && !line.includes(LADDER_TAG)) {
+        expect(offsetUm).toBe(480);
         n++;
       }
     }
-    expect(n).toBeGreaterThan(5);
+    expect(n).toBeGreaterThan(2);
+    // The nozzle comes down to each patch over the end of the travel, never where it stands.
+    expect(r.gcode.split("\n").filter((l) => /descend while moving/.test(l)).length).toBeGreaterThan(5);
+    // Except onto the -0.04 patches (0.16 mm) and the brim dabs at 0.2 after a +0.08 patch: this fake
+    // slice has a skirt at 0.2, and a slope only comes down where the nozzle stays at or above
+    // everything printed so far.
+    const neg = layout.patches.filter((p) => p.offset < 0).length;
+    const inPlace = r.gcode.split("\n").filter((l) => / MOVE=1 /.test(l) && /Z_ADJUST=-/.test(l));
+    expect(inPlace.filter((l) => /offset -0\.040/.test(l)).length).toBeLessThanOrEqual(neg);
+    expect(inPlace.every((l) => /offset -0\.040|base height for non-ladder/.test(l))).toBe(true);
     // Without fail-safe, the same file keeps the old lift (largest offset).
     expect(prepareLadderGcode(fakeGcode(layout, "exclude", { names: ascending }), layout).lift).toBeCloseTo(0.08, 6);
   });
@@ -883,15 +1004,15 @@ describe("fail-safe mode (ascending print order + travel hop)", () => {
     expect(r.gcode.split("\n").filter((l) => !l.includes(LADDER_TAG)).join("\n")).toBe(src);
     // Simulate: offset in effect, nominal Z, inside L_frame, first wipe after an extrusion.
     const liftUm = Math.round(r.lift * 1000);
-    let cur = 0;
     let z = 0;
     let inFrame = false;
     let patchSeen = false;
     let inWipe = false;
     let frameL2Travels = 0;
-    for (const line of r.gcode.split("\n")) {
-      const adj = /^SET_GCODE_OFFSET Z_ADJUST=(-?[\d.]+)/.exec(line);
-      if (adj) cur += Math.round(Number(adj[1]) * 1000);
+    let shortHops = 0;
+    let down = false; // from a ladder slope down to its extrusion
+    for (const { line, offsetUm, still } of simulate(r.gcode)) {
+      if (/ ladder descend$/.test(line)) down = true;
       const lab = /^; printing object (\S+)/.exec(line);
       if (lab) {
         inFrame = lab[1] === "L_frame";
@@ -905,12 +1026,15 @@ describe("fail-safe mode (ascending print order + travel hop)", () => {
       const zm = /Z(-?[\d.]+)/.exec(m[1]);
       if (zm) z = Number(zm[1]);
       const travel = /[XY]/.test(m[1]) && !/E\d*\.?\d*[1-9]/.test(m[1].replace(/E-[\d.]+/, ""));
-      if (travel && inFrame && patchSeen && Math.abs(z - 0.4) < 1e-6 && !inWipe) {
+      if (!travel) down = false;
+      // Travels on the frame's layer 2 at the lift, except hops under 2 mm and the slopes down into the next line.
+      if (travel && inFrame && patchSeen && Math.abs(z - 0.4) < 1e-6 && !inWipe && !down && !still && !line.includes(LADDER_TAG)) {
         frameL2Travels++;
-        expect(cur).toBe(liftUm);
+        if (offsetUm !== liftUm) shortHops++;
       }
     }
     expect(frameL2Travels).toBeGreaterThan(20);
+    expect(shortHops).toBeLessThan(frameL2Travels / 2);
     // Without fail-safe those travels run as sliced (they clear every patch).
     expect(prepareLadderGcode(src, real, { failSafe: false }).inserted).toBeLessThan(r.inserted);
   });
@@ -966,5 +1090,620 @@ describe("fail-safe mode (ascending print order + travel hop)", () => {
     expect(r.format).toBe("exclude_object");
     assertSafe(r.gcode, real, Math.round(r.lift * 1000));
     expect(r.gcode.split("\n").filter((l) => !l.includes(LADDER_TAG)).join("\n")).toBe(src);
+  });
+});
+
+/** Primes (an extruder-only move with E > 0) in a slice, with where they are and in which object. */
+function primes(g: string) {
+  const out: { x: number; y: number; obj: string; layer: number }[] = [];
+  let x = 0;
+  let y = 0;
+  let obj = "";
+  let layer = 0;
+  for (const line of g.split("\n")) {
+    if (line.startsWith(";LAYER_CHANGE")) layer++;
+    const lab = /^EXCLUDE_OBJECT_START NAME=(\S+?)_id_\d+_copy_\d+/.exec(line);
+    if (lab) obj = lab[1];
+    if (line.startsWith("EXCLUDE_OBJECT_END")) obj = "";
+    const m = /^G[01] ([^;]*)/.exec(line);
+    if (!m) continue;
+    const v = (k: string) => {
+      const t = new RegExp(`${k}(-?[\\d.]+)`).exec(m[1]);
+      return t ? Number(t[1]) : null;
+    };
+    if (v("X") !== null) x = v("X")!;
+    if (v("Y") !== null) y = v("Y")!;
+    const e = v("E");
+    if (e !== null && e > 0 && v("X") === null && v("Y") === null) out.push({ x, y, obj, layer });
+  }
+  return out;
+}
+
+describe("v1.5.3: real Orca slice of the default geometry (6.5 mm band, painted seams, project settings)", () => {
+  // ladder-small-v153: 100 mm bed, margin 2, 2×2 zones; sliced in Orca (Vyper profile) with the 3MF's
+  // per-object settings and LADDER_PROJECT_SETTINGS, exclude_object on.
+  const src = fixtureText("ladder-small-v153-orca-exclude.gcode");
+  const real = validateLayout(JSON.parse(fixtureText("ladder-small-v153-layout.json")));
+  // Orca centres the sheet on its plate: G-code = layout + shift (from the first object's polygon).
+  const def = /EXCLUDE_OBJECT_DEFINE NAME=(\S+?)_id_\d+_copy_0 CENTER=([\d.]+),([\d.]+)/.exec(src)!;
+  const p0 = real.patches.find((p) => p.name === def[1])!;
+  const sx = Number(def[2]) - (p0.rect.x0 + p0.rect.x1) / 2;
+  const sy = Number(def[3]) - (p0.rect.y0 + p0.rect.y1) / 2;
+  const xs = [...new Set(real.patches.flatMap((p) => [p.cell.x0, p.cell.x1]))].map((v) => v + sx);
+  const ys = [...new Set(real.patches.flatMap((p) => [p.cell.y0, p.cell.y1]))].map((v) => v + sy);
+  const node = (x: number, y: number) => Math.min(...xs.flatMap((a) => ys.map((b) => Math.hypot(x - a, y - b))));
+  const edge = (x: number, y: number) => Math.min(x - (real.sheet.x0 + sx), real.sheet.x1 + sx - x, y - (real.sheet.y0 + sy), real.sheet.y1 + sy - y);
+
+  it("no patch prime within 3 mm of a lattice node, no prime within 3 mm of the sheet's outer edge", () => {
+    const ps = primes(src).filter((p) => p.obj !== "");
+    const patch = ps.filter((p) => p.obj !== "L_frame");
+    expect(patch.length).toBeGreaterThan(real.patches.length / 2);
+    expect(patch.filter((p) => node(p.x, p.y) < 3)).toEqual([]);
+    expect(ps.filter((p) => edge(p.x, p.y) < 3)).toEqual([]);
+    // No brim (ears) anywhere.
+    expect(src).not.toMatch(/^;TYPE:Brim/m);
+  });
+
+  it("prepare (fail-safe): no Z move down where the nozzle stands, every descent a slope into the start point", () => {
+    const r = prepareLadderGcode(src, real, { failSafe: true });
+    assertSafe(r.gcode, real, Math.round(r.lift * 1000));
+    expect(r.gcode.split("\n").filter((l) => !l.includes(LADDER_TAG)).join("\n")).toBe(src);
+    const lines = r.gcode.split("\n");
+    const firstPatch = lines.findIndex((l) => /^EXCLUDE_OBJECT_START NAME=L_z/.test(l));
+    const inPlaceDown = lines.slice(firstPatch).filter((l) => l.includes(LADDER_TAG) && / MOVE=1/.test(l) && /Z_ADJUST=-0*\.?0*[1-9]/.test(l));
+    expect(inPlaceDown).toEqual([]);
+    // Physically: nozzle height = slicer Z + the applied offset; no line lowers it without moving in X/Y.
+    let z = 0;
+    let h = 0;
+    let started = false;
+    let inPatch = false;
+    const down: string[] = [];
+    for (const { line, offsetUm, still } of simulate(r.gcode)) {
+      // From the first patch extrusion on (before it, Orca's own first "G1 Z.2" brings the nozzle down from the start macro).
+      if (/^EXCLUDE_OBJECT_START NAME=L_z/.test(line)) inPatch = true;
+      if (inPatch && /^G1 [^;]*X[^;]*E\.?\d/.test(line)) started = true;
+      const zm = /^G[01]\b[^;]*\bZ([\d.]+)/.exec(line);
+      if (zm) z = Math.round(Number(zm[1]) * 1000);
+      const nh = z + offsetUm;
+      if (started && still && nh < h) down.push(line);
+      h = nh;
+    }
+    expect(down).toEqual([]);
+    expect(r.slopeMoves).toBeGreaterThan(real.patches.length);
+    // The only in-place moves left are climbs between adjacent patches that Orca joins without a
+    // retract or wipe (the climb must come before the next object's label).
+    expect(r.standstillZMoves).toBeLessThanOrEqual(8);
+  });
+});
+
+describe("v1.5.3 heat soak", () => {
+  const ascending = [...layout.patches].sort((a, b) => a.offset - b.offset).map((p) => p.name);
+  const src = fakeGcode(layout, "exclude", { names: ascending });
+  it("nozzle at standby, N one-minute dwells, back to printing temperature, before the first object", () => {
+    const r = prepareLadderGcode(src, layout, { failSafe: true, heatSoakMinutes: 15 });
+    expect(r.heatSoakMinutes).toBe(15);
+    expect(r.heatSoakTemps).toEqual({ standby: 150, print: 210 });
+    const lines = r.gcode.split("\n");
+    const at = lines.findIndex((l) => l.startsWith("M104 S150") && l.includes(LADDER_TAG));
+    const first = lines.findIndex((l) => l.startsWith("EXCLUDE_OBJECT_START"));
+    expect(at).toBeGreaterThan(lines.findIndex((l) => l.startsWith("START_PRINT")));
+    expect(at).toBeLessThan(first);
+    expect(lines.slice(at, first).filter((l) => /^G4 P60000/.test(l)).length).toBe(15);
+    const done = lines.findIndex((l) => l.startsWith("M109 S210") && l.includes(LADDER_TAG));
+    expect(done).toBeGreaterThan(at);
+    expect(done).toBeLessThan(first);
+    expect(lines.filter((l) => !l.includes(LADDER_TAG)).join("\n")).toBe(src);
+    assertSafe(r.gcode, layout, Math.round(r.lift * 1000));
+    expect(prepareLadderGcode(src, layout, { failSafe: true }).heatSoakTemps).toBeNull();
+  });
+  it("standby never above the printing temperature; refuses without a known printing temperature or a bad duration", () => {
+    expect(prepareLadderGcode(src, layout, { heatSoakMinutes: 1, standbyTemp: 250 }).heatSoakTemps).toEqual({ standby: 210, print: 210 });
+    expect(prepareLadderGcode(src.replace("START_PRINT BED=60 EXTRUDER=210", "M109 S205"), layout, { heatSoakMinutes: 1 }).heatSoakTemps).toEqual({ standby: 150, print: 205 });
+    expect(() => prepareLadderGcode(src.replace("START_PRINT BED=60 EXTRUDER=210", "START_PRINT"), layout, { heatSoakMinutes: 1 })).toThrow(/no nozzle temperature/);
+    for (const m of [-1, 1.5, 61]) expect(() => prepareLadderGcode(src, layout, { heatSoakMinutes: m })).toThrow(/heat soak/);
+  });
+});
+
+describe("v1.5.3 project settings check", () => {
+  it("reads the slicer's config block; a filament key without an override takes the printer's value", () => {
+    const block = (kv: string[]) => ["G1 X1 Y1", "; CONFIG_BLOCK_START", ...kv.map((l) => `; ${l}`), "; CONFIG_BLOCK_END"];
+    expect(ladderSettingsWarnings(["G1 X1"])).toEqual([]);
+    const good = ["print_order = as_obj_list", "reduce_crossing_wall = 0", "filament_retraction_minimum_travel = 5", "filament_retract_before_wipe = 70%", "filament_wipe_distance = 2", "retraction_minimum_travel = 1.5"];
+    expect(ladderSettingsWarnings(block(good))).toEqual([]);
+    const bad = ["print_order = default", "reduce_crossing_wall = 1", "filament_retraction_minimum_travel = nil", "retraction_minimum_travel = 1.5", "filament_retract_before_wipe = 70%,70%", "wipe_distance = 1"];
+    expect(ladderSettingsWarnings(block(bad))).toEqual([
+      "print_order = default (want as_obj_list)",
+      "reduce_crossing_wall = 1 (want 0)",
+      "filament_retraction_minimum_travel = 1.5 (want 5)",
+      "filament_wipe_distance = 1 (want 2)",
+    ]);
+    // Prepared files carry it; the truncated fixtures have no config block.
+    const real = validateLayout(JSON.parse(fixtureText("ladder-small-v153-layout.json")));
+    const src = fixtureText("ladder-small-v153-orca-exclude.gcode");
+    expect(prepareLadderGcode(src, real).settingsWarnings).toEqual([]);
+    expect(prepareLadderGcode(src + "\n" + block(bad).slice(1).join("\n"), real).settingsWarnings.length).toBe(4);
+  });
+});
+
+describe("v1.5.3 council round 1", () => {
+  const ascending = [...layout.patches].sort((a, b) => a.offset - b.offset).map((p) => p.name);
+  const real = validateLayout(JSON.parse(fixtureText("ladder-small-v153-layout.json")));
+  const realSrc = fixtureText("ladder-small-v153-orca-exclude.gcode");
+  const offsetLiftOf = (l: LadderLayout) => Math.max(0, ...l.patches.map((p) => Math.round(p.offset * 1000)));
+
+  it("a purge line inside the print area counts for slopes that pass near it (start G-code before the first ;LAYER_CHANGE)", () => {
+    // Purge at Z 0.5 straight across the sheet where the fake travels end (each patch's rect.y0 + 1 of
+    // the first row), before the slicer's first layer change.
+    const py0 = Math.min(...layout.patches.map((p) => p.rect.y0)) + 1;
+    const base = fakeGcode(layout, "exclude", { names: ascending }).split("\n");
+    const lc = base.indexOf(";LAYER_CHANGE");
+    const purgeAt = base.findIndex((l) => l.includes("; purge"));
+    const head = base.slice(0, lc).concat(["G1 Z.5 F720", `G1 X-5 Y${py0} F3000`, `G1 X85 Y${py0} E15 F400 ; purge`]);
+    const src = head.concat(base.slice(lc, purgeAt), base.slice(purgeAt + 1)).join("\n");
+    const r = prepareLadderGcode(src, layout, { failSafe: true });
+    assertSafe(r.gcode, layout, Math.round(r.lift * 1000));
+    // Physically: no ladder move within 2 mm of the purge runs below its top (0.5 mm).
+    let x = NaN;
+    let y = NaN;
+    let z = 0;
+    for (const { line, offsetUm } of simulate(r.gcode)) {
+      const m = /^G[01]\b([^;]*)/.exec(line);
+      if (!m) continue;
+      const v = (k: string) => {
+        const t = new RegExp(`${k}(-?[\\d.]+)`).exec(m[1]);
+        return t ? Number(t[1]) : null;
+      };
+      const [py, pz] = [y, z];
+      x = v("X") ?? x;
+      y = v("Y") ?? y;
+      z = v("Z") ?? z;
+      if (/E[\d.]/.test(m[1]) && !/E-/.test(m[1])) continue; // extrusions are the slicer's
+      if (!line.includes(LADDER_TAG)) continue;
+      const crosses = Math.min(py, y) <= py0 + 2 && Math.max(py, y) >= py0 - 2;
+      if (crosses && v("Z") !== null) expect(Math.round(Math.min(pz, z) * 1000) + offsetUm).toBeGreaterThanOrEqual(500);
+    }
+    // The same purge outside the print area (Y -2) does not block slopes; a flat one (Z 0.1) neither.
+    const far = src.replace(`G1 X-5 Y${py0} F3000`, "G1 X-5 Y-6 F3000").replace(`G1 X85 Y${py0} E15`, "G1 X85 Y-6 E15");
+    const flat = src.replace("G1 Z.5 F720", "G1 Z.1 F720");
+    const farSlopes = prepareLadderGcode(far, layout, { failSafe: true }).slopeMoves;
+    expect(prepareLadderGcode(flat, layout, { failSafe: true }).slopeMoves).toBe(farSlopes);
+    expect(farSlopes).toBeGreaterThan(r.slopeMoves);
+  });
+
+  it("a climb on a retracting wipe leaves the wipe moving: the retraction never runs where the nozzle stands", () => {
+    const r = prepareLadderGcode(realSrc, real, { failSafe: true });
+    const lines = r.gcode.split("\n");
+    let climbs = 0;
+    for (let i = 0; i < lines.length; i++) {
+      const m = /^G1 X([-\d.]+) Y([-\d.]+) Z[-\d.]+ ; klipper-bed-mesh ladder climb/.exec(lines[i]);
+      if (!m) continue;
+      climbs++;
+      // The next slicer move with X/Y.
+      const next = lines.slice(i + 1).find((l) => /^G1 [^;]*[XY]/.test(l) && !l.includes(LADDER_TAG))!;
+      if (!/E-/.test(next)) continue;
+      const nx = Number(/X([-\d.]+)/.exec(next)?.[1] ?? m[1]);
+      const ny = Number(/Y([-\d.]+)/.exec(next)?.[1] ?? m[2]);
+      expect(Math.hypot(nx - Number(m[1]), ny - Number(m[2]))).toBeGreaterThanOrEqual(0.2);
+    }
+    expect(climbs).toBeGreaterThan(real.patches.length / 2);
+  });
+
+  it("checkSimulation catches a tagged move that puts an extrusion at another height or place", () => {
+    const r = prepareLadderGcode(realSrc, real, { failSafe: true });
+    const lines = r.gcode.split("\n");
+    const lift = Math.round(r.lift * 1000);
+    expect(checkSimulation(r.gcode, real, "exclude_object", lift, offsetLiftOf(real))).toBeGreaterThan(0);
+    const last = lines.map((l, i) => (/ladder descend$/.test(l) ? i : -1)).filter((i) => i >= 0).pop()!;
+    const higher = [...lines];
+    higher[last] = higher[last].replace(/Z([\d.]+)/, (_m, z) => `Z${(Number(z) + 0.3).toFixed(3)}`);
+    expect(() => checkSimulation(higher.join("\n"), real, "exclude_object", lift, offsetLiftOf(real))).toThrow(/slicer's lines put it|slope/);
+    const moved = [...lines];
+    moved[last] = moved[last].replace(/X([\d.]+)/, (_m, x) => `X${(Number(x) + 1).toFixed(3)}`);
+    expect(() => checkSimulation(moved.join("\n"), real, "exclude_object", lift, offsetLiftOf(real))).toThrow();
+  });
+
+  it("heat soak: only M104/M109 for tool 0 or a start macro set the temperature to come back to", () => {
+    const src = fakeGcode(layout, "exclude", { names: ascending });
+    const soak = (g: string) => prepareLadderGcode(g, layout, { failSafe: true, heatSoakMinutes: 1 }).heatSoakTemps;
+    expect(soak(src.replace("START_PRINT BED=60 EXTRUDER=210", "START_PRINT BED=60 EXTRUDER=210\nM117 EXTRUDER=1"))).toEqual({ standby: 150, print: 210 });
+    expect(soak(src.replace("START_PRINT BED=60 EXTRUDER=210", "START_PRINT BED=60 EXTRUDER=210\nM104 T1 S250"))).toEqual({ standby: 150, print: 210 });
+    expect(soak(src.replace("START_PRINT BED=60 EXTRUDER=210", "M109 T0 S215"))).toEqual({ standby: 150, print: 215 });
+    expect(() => soak(src.replace("START_PRINT BED=60 EXTRUDER=210", "START_PRINT BED=60 EXTRUDER=210\nM104 S0"))).toThrow(/no nozzle temperature/);
+    expect(() => soak(src.replace("START_PRINT BED=60 EXTRUDER=210", "START_PRINT BED=60 EXTRUDER=100"))).toThrow(/outside 150/);
+    expect(soak(src.replace("START_PRINT BED=60 EXTRUDER=210", "SET_HEATER_TEMPERATURE HEATER=extruder TARGET=210"))).toEqual({ standby: 150, print: 210 });
+  });
+
+  it("settings check: a per-extruder list is read at its first entry before falling back", () => {
+    const block = (kv: string[]) => ["; CONFIG_BLOCK_START", ...kv.map((l) => `; ${l}`), "; CONFIG_BLOCK_END"];
+    expect(ladderSettingsWarnings(block(["filament_wipe_distance = nil,2", "wipe_distance = 2,1"]))).toEqual([]);
+    expect(ladderSettingsWarnings(block(["filament_wipe_distance = 1,2"]))).toEqual(["filament_wipe_distance = 1 (want 2)"]);
+  });
+});
+
+describe("v1.5.3 council round 1 (Opus)", () => {
+  const ascending = [...layout.patches].sort((a, b) => a.offset - b.offset).map((p) => p.name);
+  const src = fakeGcode(layout, "exclude", { names: ascending });
+
+  it("heat soak goes before the first extrusion (the purge), so the purge cleans the nozzle; comment labels too", () => {
+    for (const fmt of ["exclude", "comment"] as const) {
+      const g = fakeGcode(layout, fmt, { names: ascending });
+      const r = prepareLadderGcode(g, layout, { failSafe: true, heatSoakMinutes: 2 });
+      const lines = r.gcode.split("\n");
+      const soak = lines.findIndex((l) => l.startsWith("M104 S150") && l.includes(LADDER_TAG));
+      const purge = lines.findIndex((l) => l.includes("; purge"));
+      expect(soak).toBeGreaterThan(lines.findIndex((l) => l.startsWith("START_PRINT")));
+      expect(soak).toBeLessThan(purge);
+      // Before the travel that leads into the purge, but not before "G1 Z.2": the height before it is
+      // unknown (council round 4: never back past a Z move from an unknown height).
+      expect(soak).toBeGreaterThan(lines.indexOf("G1 Z.2 F720"));
+      for (const l of lines.slice(soak, purge).filter((q) => !q.includes(LADDER_TAG))) expect(l).toMatch(/^(;|G1 [XYF][^EZ]*$)/);
+      assertSafe(r.gcode, layout, Math.round(r.lift * 1000));
+    }
+    // Without anything extruded before the first object, it stays before the first object.
+    const noPurge = src.replace(/\nG1 X65 E15 F400 ; purge\n;TYPE:Skirt\nG1 X1 Y1 E.5\nG1 X5 Y1 E.5/, "");
+    const lines = prepareLadderGcode(noPurge, layout, { failSafe: true, heatSoakMinutes: 1 }).gcode.split("\n");
+    const soak = lines.findIndex((l) => l.startsWith("M104 S150") && l.includes(LADDER_TAG));
+    expect(soak).toBeLessThan(lines.findIndex((l) => l.startsWith("EXCLUDE_OBJECT_START")));
+    expect(soak).toBeGreaterThan(lines.findIndex((l) => l.startsWith("G1 X1.5 Y1.5")));
+  });
+
+  it("slope moves carry the replaced travel's own feed rate", () => {
+    const r = prepareLadderGcode(src, layout, { failSafe: true });
+    const lines = r.gcode.split("\n");
+    let n = 0;
+    lines.forEach((l, i) => {
+      if (!/ladder (descend|slope start)$/.test(l)) return;
+      const next = lines.slice(i + 1).find((q) => !q.includes(LADDER_TAG))!;
+      const f = / F(\d+)/.exec(next)?.[1];
+      expect(f).toBeDefined();
+      expect(l).toContain(` F${f} `);
+      n++;
+    });
+    expect(n).toBeGreaterThan(0);
+    // Wipe climbs keep the wipe's own modal feed.
+    for (const l of lines.filter((q) => /ladder climb$/.test(q))) if (!/F30000/.test(l)) expect(l).not.toMatch(/ F\d/);
+  });
+
+  it("a travel split so its slope starts 0.001 mm into a piece: that piece is travelled flat, the file is accepted", () => {
+    let x = 0;
+    let y = 0;
+    let split = 0;
+    const out: string[] = [];
+    for (const l of src.split("\n")) {
+      const t = /^G1 X([-\d.]+) Y([-\d.]+) F30000$/.exec(l);
+      if (t) {
+        const [tx, ty] = [Number(t[1]), Number(t[2])];
+        const d = Math.hypot(tx - x, ty - y);
+        if (d > 4) {
+          const k = (d - 2.999) / d;
+          out.push(`G1 X${(x + (tx - x) * k).toFixed(4)} Y${(y + (ty - y) * k).toFixed(4)} F30000`);
+          split++;
+        }
+      }
+      out.push(l);
+      const m = /^G[01] .*?X([-\d.]+) Y([-\d.]+)/.exec(l);
+      if (m) [x, y] = [Number(m[1]), Number(m[2])];
+    }
+    expect(split).toBeGreaterThan(3);
+    const g = out.join("\n");
+    const r = prepareLadderGcode(g, layout, { failSafe: true });
+    assertSafe(r.gcode, layout, Math.round(r.lift * 1000));
+    expect(r.standstillZMoves).toBe(prepareLadderGcode(src, layout, { failSafe: true }).standstillZMoves);
+    // Every descend move goes down.
+    let z = Infinity;
+    for (const l of r.gcode.split("\n")) {
+      if (/ladder slope start$/.test(l) || /SET_GCODE_OFFSET.*descend while moving/.test(l)) z = Infinity;
+      const d = /ladder descend$/.test(l) ? /Z([-\d.]+)/.exec(l) : null;
+      if (!d) continue;
+      expect(Number(d[1])).toBeLessThan(z);
+      z = Number(d[1]);
+    }
+  });
+});
+
+describe("v1.5.3 council round 2", () => {
+  const ascending = [...layout.patches].sort((a, b) => a.offset - b.offset).map((p) => p.name);
+  const src = fakeGcode(layout, "exclude", { names: ascending });
+  const real = validateLayout(JSON.parse(fixtureText("ladder-small-v153-layout.json")));
+  const realSrc = fixtureText("ladder-small-v153-orca-exclude.gcode");
+  const offsetLiftOf = (l: LadderLayout) => Math.max(0, ...l.patches.map((p) => Math.round(p.offset * 1000)));
+
+  it("a purge arc counts by its whole circle, not just its ends", () => {
+    const py0 = Math.min(...layout.patches.map((p) => p.rect.y0)) + 1;
+    const base = src.split("\n");
+    const lc = base.indexOf(";LAYER_CHANGE");
+    const purgeAt = base.findIndex((l) => l.includes("; purge"));
+    // Ends 10 mm in front of the first row; the arc bulges 45 mm back across it.
+    const head = base.slice(0, lc).concat(["G1 Z.5 F720", `G1 X-5 Y${py0 - 10} F3000`, `G2 X85 Y${py0 - 10} I45 J0 E15 F400 ; purge`]);
+    const g = head.concat(base.slice(lc, purgeAt), base.slice(purgeAt + 1)).join("\n");
+    const r = prepareLadderGcode(g, layout, { failSafe: true });
+    let y = NaN;
+    let z = 0;
+    let checked = 0;
+    for (const { line, offsetUm } of simulate(r.gcode)) {
+      const m = /^G[01]\b([^;]*)/.exec(line);
+      if (!m) continue;
+      const v = (k: string) => {
+        const t = new RegExp(`${k}(-?[\\d.]+)`).exec(m[1]);
+        return t ? Number(t[1]) : null;
+      };
+      const [py, pz] = [y, z];
+      y = v("Y") ?? y;
+      z = v("Z") ?? z;
+      if (!line.includes(LADDER_TAG) || v("Z") === null) continue;
+      if (Math.min(py, y) <= py0 + 2 && Math.max(py, y) >= py0 - 2) {
+        expect(Math.round(Math.min(pz, z) * 1000) + offsetUm).toBeGreaterThanOrEqual(500);
+        checked++;
+      }
+    }
+    expect(checked).toBeGreaterThan(0);
+  });
+
+  it("checker: a climb must end at the slicer's own Z (else the travel after it runs below the lift)", () => {
+    const r = prepareLadderGcode(realSrc, real, { failSafe: true });
+    const lift = Math.round(r.lift * 1000);
+    const lines = r.gcode.split("\n");
+    const k = lines.findIndex((l) => /ladder climb$/.test(l));
+    expect(k).toBeGreaterThan(0);
+    const bad = [...lines];
+    bad[k] = bad[k].replace(/Z[-\d.]+/, "Z-0.310");
+    expect(() => checkSimulation(bad.join("\n"), real, "exclude_object", lift, offsetLiftOf(real))).toThrow(/climb ends at/);
+  });
+
+  it("checker: an offset change applied by the extrusion itself is refused", () => {
+    const r = prepareLadderGcode(realSrc, real, { failSafe: true });
+    const lift = Math.round(r.lift * 1000);
+    const lines = r.gcode.split("\n");
+    const s = lines.findIndex((l) => /descend while moving/.test(l));
+    const e = lines.findIndex((l, i) => i > s && !l.includes(LADDER_TAG) && /^G1 X.*E[\d.]/.test(l));
+    // The SET (no MOVE) right before the extrusion, which now carries the Z that applies it.
+    const moved = lines.flatMap((l, i) => (i >= s && i < e && l.includes(LADDER_TAG) ? [] : i === e ? [lines[s], l.replace(/^G1 /, "G1 Z.2 ")] : [l]));
+    expect(() => checkSimulation(moved.join("\n"), real, "exclude_object", lift, offsetLiftOf(real))).toThrow(/applied by an extrusion/);
+  });
+
+  it("heat soak temperatures are parsed like Klipper (M109S190, M104S0)", () => {
+    const soak = (g: string) => prepareLadderGcode(g, layout, { failSafe: true, heatSoakMinutes: 1 }).heatSoakTemps;
+    expect(soak(src.replace("START_PRINT BED=60 EXTRUDER=210", "M104 S260\nM109S190"))).toEqual({ standby: 150, print: 190 });
+    expect(() => soak(src.replace("START_PRINT BED=60 EXTRUDER=210", "M104 S210\nM104S0"))).toThrow(/no nozzle temperature/);
+  });
+
+  it("a compact wipe that retracts (G1X..Y..E-..) keeps its second half after the climb", () => {
+    const lines = src.split("\n");
+    for (let i = 2; i < lines.length; i++) {
+      const m = /^G1 X([-\d.]+) Y([-\d.]+)$/.exec(lines[i]);
+      if (m && lines[i - 1] === "G1 F6000" && lines[i - 2] === ";WIPE_START") lines[i] = `G1X${m[1]}Y${m[2]}E-.24`;
+    }
+    const r = prepareLadderGcode(lines.join("\n"), layout, { failSafe: true });
+    const out = r.gcode.split("\n");
+    let n = 0;
+    out.forEach((l, i) => {
+      if (!/ladder climb$/.test(l)) return;
+      const next = out.slice(i + 1).find((q) => !q.includes(LADDER_TAG))!;
+      const w = /^G1X([-\d.]+)Y([-\d.]+)E/.exec(next);
+      if (!w) return;
+      const c = /X([-\d.]+) Y([-\d.]+)/.exec(l)!;
+      expect(Math.hypot(Number(c[1]) - Number(w[1]), Number(c[2]) - Number(w[2]))).toBeGreaterThan(0.2);
+      n++;
+    });
+    expect(n).toBeGreaterThan(0);
+  });
+});
+
+describe("v1.5.3 council round 3", () => {
+  const ascending = [...layout.patches].sort((a, b) => a.offset - b.offset).map((p) => p.name);
+  const src = fakeGcode(layout, "exclude", { names: ascending });
+  const real = validateLayout(JSON.parse(fixtureText("ladder-small-v153-layout.json")));
+  const realSrc = fixtureText("ladder-small-v153-orca-exclude.gcode");
+  const offsetLiftOf = (l: LadderLayout) => Math.max(0, ...l.patches.map((p) => Math.round(p.offset * 1000)));
+  const prepared = prepareLadderGcode(realSrc, real, { failSafe: true });
+  const lift = Math.round(prepared.lift * 1000);
+  const check = (g: string) => checkSimulation(g, real, "exclude_object", lift, offsetLiftOf(real));
+
+  it("checker: a climb flattened by its own offset change, or moved off the slicer's next move, is refused", () => {
+    const lines = prepared.gcode.split("\n");
+    const ks = lines.map((l, i) => (/ladder climb$/.test(l) ? i : -1)).filter((i) => i >= 0);
+    expect(ks.length).toBeGreaterThan(3);
+    for (const k of ks.slice(0, 4)) {
+      const z = Number(/Z([-\d.]+)/.exec(lines[k])![1]);
+      const flat = [...lines];
+      flat[k] = flat[k].replace(/Z[-\d.]+/, `Z${(z - prepared.lift).toFixed(3)}`);
+      expect(() => check(flat.join("\n"))).toThrow(/climb ends at/);
+      const away = [...lines];
+      away[k] = away[k].replace(/X[-\d.]+ Y[-\d.]+/, "X1 Y1");
+      expect(() => check(away.join("\n"))).toThrow(/climb/);
+    }
+  });
+
+  it("checker: offset changes finer than 1 µm are refused (Klipper sums them exactly)", () => {
+    const fine = prepared.gcode.replace(/Z_ADJUST=([-\d.]+)/, (_m, v) => `Z_ADJUST=${(Number(v) - 0.0004).toFixed(4)}`);
+    expect(() => check(fine)).toThrow(/Malformed/);
+    expect(() => verifyLadderOffsets(fine)).toThrow(/Malformed/);
+  });
+
+  it("a purge line that slopes down counts at its higher end", () => {
+    const py0 = Math.min(...layout.patches.map((p) => p.rect.y0)) + 1;
+    const base = src.split("\n");
+    const lc = base.indexOf(";LAYER_CHANGE");
+    const purgeAt = base.findIndex((l) => l.includes("; purge"));
+    const head = base.slice(0, lc).concat(["G1 Z.5 F720", `G1 X-5 Y${py0} F3000`, `G1 X85 Y${py0} Z.14 E15 F400 ; purge`]);
+    const g = head.concat(base.slice(lc, purgeAt), base.slice(purgeAt + 1)).join("\n");
+    const r = prepareLadderGcode(g, layout, { failSafe: true });
+    let y = NaN;
+    let z = 0;
+    let checked = 0;
+    for (const { line, offsetUm } of simulate(r.gcode)) {
+      const m = /^G[01]\b([^;]*)/.exec(line);
+      if (!m) continue;
+      const v = (k: string) => {
+        const t = new RegExp(`${k}(-?[\\d.]+)`).exec(m[1]);
+        return t ? Number(t[1]) : null;
+      };
+      const [py, pz] = [y, z];
+      y = v("Y") ?? y;
+      z = v("Z") ?? z;
+      if (!line.includes(LADDER_TAG) || v("Z") === null) continue;
+      if (Math.min(py, y) <= py0 + 2 && Math.max(py, y) >= py0 - 2) {
+        expect(Math.round(Math.min(pz, z) * 1000) + offsetUm).toBeGreaterThanOrEqual(500);
+        checked++;
+      }
+    }
+    expect(checked).toBeGreaterThan(0);
+  });
+
+  it("heat soak: M104/M109 without S turn the heater off, as in Klipper", () => {
+    const soak = (g: string) => prepareLadderGcode(g, layout, { failSafe: true, heatSoakMinutes: 1 }).heatSoakTemps;
+    expect(() => soak(src.replace("START_PRINT BED=60 EXTRUDER=210", "M109 S190\nM104"))).toThrow(/no nozzle temperature/);
+    expect(() => soak(src.replace("START_PRINT BED=60 EXTRUDER=210", "M109 S190\nM109 T0"))).toThrow(/no nozzle temperature/);
+    expect(soak(src.replace("START_PRINT BED=60 EXTRUDER=210", "M109 S190\nM104 T1"))).toEqual({ standby: 150, print: 190 });
+  });
+
+  it("heat soak with a skirt as the first extrusion: before the travel, Z move and unretract into it", () => {
+    for (const fmt of ["exclude", "comment"] as const) {
+      const g = fakeGcode(layout, fmt, { names: ascending }).replace("\nG1 X65 E15 F400 ; purge", "\nG1 X0 Y-1\nG1 E.8 F1800");
+      const lines = prepareLadderGcode(g, layout, { failSafe: true, heatSoakMinutes: 1 }).gcode.split("\n");
+      const soak = lines.findIndex((l) => l.startsWith("M104 S150") && l.includes(LADDER_TAG));
+      expect(soak).toBeGreaterThan(lines.indexOf("G1 Z.2 F720")); // from an unknown height: not crossed
+      expect(soak).toBeLessThan(lines.indexOf("G1 X0 Y-2 F1000"));
+      expect(soak).toBeLessThan(lines.indexOf("G1 E.8 F1800"));
+    }
+  });
+});
+
+describe("v1.5.3 council round 4", () => {
+  const ascending = [...layout.patches].sort((a, b) => a.offset - b.offset).map((p) => p.name);
+  const src = fakeGcode(layout, "exclude", { names: ascending });
+  const real = validateLayout(JSON.parse(fixtureText("ladder-small-v153-layout.json")));
+  const realSrc = fixtureText("ladder-small-v153-orca-exclude.gcode");
+  const offsetLiftOf = (l: LadderLayout) => Math.max(0, ...l.patches.map((p) => Math.round(p.offset * 1000)));
+  const prepared = prepareLadderGcode(realSrc, real, { failSafe: true });
+  const check = (g: string) => checkSimulation(g, real, "exclude_object", Math.round(prepared.lift * 1000), offsetLiftOf(real));
+  const soakAt = (g: string, l: LadderLayout = layout) => {
+    const lines = prepareLadderGcode(g, l, { failSafe: true, heatSoakMinutes: 15 }).gcode.split("\n");
+    return { lines, at: lines.findIndex((q) => /^M104 S\d+ ; klipper-bed-mesh ladder heat soak/.test(q)) };
+  };
+
+  it("any extrusion that slopes down counts at its higher end (not only the purge)", () => {
+    const g = src.replace(";LAYER_CHANGE\n;Z:0.2\n", ";LAYER_CHANGE\n;Z:0.2\nG1 X30 Y-1 Z0.5 F3000\nG1 X30 Y78 Z0.14 E15 F400\n");
+    const r = prepareLadderGcode(g, layout, { failSafe: true });
+    let z = 0;
+    let n = 0;
+    for (const { line, offsetUm } of simulate(r.gcode)) {
+      const m = /^G[01]\b([^;]*)/.exec(line);
+      if (!m) continue;
+      const pz = z;
+      const t = /Z(-?[\d.]+)/.exec(m[1]);
+      z = t ? Number(t[1]) : z;
+      if (!line.includes(LADDER_TAG) || !t) continue;
+      expect(Math.round(Math.min(pz, z) * 1000) + offsetUm).toBeGreaterThanOrEqual(500);
+      n++;
+    }
+    expect(n).toBeGreaterThan(0);
+  });
+
+  it("checker: tagged moves must say exactly what they are, and do it", () => {
+    const lines = prepared.gcode.split("\n");
+    const k = lines.findIndex((l) => /ladder climb$/.test(l));
+    const z = Number(/Z([-\d.]+)/.exec(lines[k])![1]);
+    const spaced = [...lines];
+    spaced[k] = spaced[k].replace(/Z[-\d.]+/, `Z${(z - 0.519).toFixed(3)}`) + " ";
+    expect(() => check(spaced.join("\n"))).toThrow(/Malformed/);
+    // A climb relabelled "descend" (up, but not pinned as a climb) is refused.
+    const relabel = [...lines];
+    relabel[k] = relabel[k].replace(/ climb$/, " descend");
+    expect(() => check(relabel.join("\n"))).toThrow();
+    // A descend move that goes up is refused.
+    const d = lines.findIndex((l) => /ladder descend$/.test(l));
+    const up = [...lines];
+    up[d] = up[d].replace(/Z([-\d.]+)/, (_m, v) => `Z${(Number(v) + 1).toFixed(3)}`);
+    expect(() => check(up.join("\n"))).toThrow();
+  });
+
+  it("heat soak never backs past a Z raise or a move from an unknown height (after G28)", () => {
+    // Cura/Creality style: G28, G92 E0, G1 Z2, then down to the purge start.
+    const cura = src.replace("START_PRINT BED=60 EXTRUDER=210", "M109 S210\nG28\nG92 E0\nG1 Z2.0 F3000\nG1 X0 Y-2 Z0.35 F5000\nG1 X60 Y-2 E10 F400 ; cura purge");
+    let { lines, at } = soakAt(cura);
+    expect(at).toBeGreaterThan(lines.indexOf("G1 Z2.0 F3000"));
+    expect(at).toBeLessThan(lines.indexOf("G1 X0 Y-2 Z0.35 F5000"));
+    // No G92: G28, M109, X/Y, Z0.35 from an unknown height.
+    const plain = src.replace("START_PRINT BED=60 EXTRUDER=210", "G28\nM109 S210\nG1 X0 Y-2\nG1 Z0.35\nG1 X60 Y-2 E10 F400 ; plain purge");
+    ({ lines, at } = soakAt(plain));
+    expect(at).toBeGreaterThan(lines.indexOf("G1 Z0.35"));
+    // The real Vyper start G-code: back past G92 E0, Z0.35 (down from Z5) and the move to the purge start.
+    ({ lines, at } = soakAt(realSrc, real));
+    expect(at).toBeGreaterThan(lines.findIndex((q) => q.startsWith("G1 Z5 F1000")));
+    expect(at).toBeLessThan(lines.findIndex((q) => q.startsWith("G1 X0 Y-2 F1000")));
+  });
+});
+
+describe("v1.5.3 council round 5", () => {
+  const ascending = [...layout.patches].sort((a, b) => a.offset - b.offset).map((p) => p.name);
+  const src = fakeGcode(layout, "exclude", { names: ascending });
+  const real = validateLayout(JSON.parse(fixtureText("ladder-small-v153-layout.json")));
+  const realSrc = fixtureText("ladder-small-v153-orca-exclude.gcode");
+  const soakAt = (g: string, l: LadderLayout = layout) => {
+    const lines = prepareLadderGcode(g, l, { failSafe: true, heatSoakMinutes: 15 }).gcode.split("\n");
+    return { lines, at: lines.findIndex((q) => /^M104 S\d+ ; klipper-bed-mesh ladder heat soak/.test(q)) };
+  };
+  it("heat soak: a re-home or a macro between a Z move and the lowering makes the height unknown again", () => {
+    // Real Vyper start with a G28 Z after G1 Z5: the soak stays after the lowering to Z0.35.
+    const rehomed = realSrc.replace(/^(G1 Z5 F1000.*)$/m, "$1\nG28 Z");
+    let { lines, at } = soakAt(rehomed, real);
+    expect(at).toBeGreaterThan(lines.findIndex((q) => q.startsWith("G1 Z0.35")));
+    // A nozzle-cleaning macro.
+    const macro = src.replace("START_PRINT BED=60 EXTRUDER=210", "M109 S210\nG1 Z10 F600\nCLEAN_NOZZLE\nG1 X0 Y-2 Z0.3 F3000\nG1 X60 Y-2 E10 F400 ; purge2");
+    ({ lines, at } = soakAt(macro));
+    expect(at).toBeGreaterThan(lines.indexOf("G1 X0 Y-2 Z0.3 F3000"));
+    // Without them the real start still soaks at Z5.
+    ({ lines, at } = soakAt(realSrc, real));
+    expect(at).toBeGreaterThan(lines.findIndex((q) => q.startsWith("G1 Z5 F1000")));
+    expect(at).toBeLessThan(lines.findIndex((q) => q.startsWith("G1 X0 Y-2 F1000")));
+  });
+});
+
+describe("v1.5.3 final council", () => {
+  const ascending = [...layout.patches].sort((a, b) => a.offset - b.offset).map((p) => p.name);
+  const src = fakeGcode(layout, "exclude", { names: ascending });
+  const real = validateLayout(JSON.parse(fixtureText("ladder-small-v153-layout.json")));
+  const realSrc = fixtureText("ladder-small-v153-orca-exclude.gcode");
+
+  it("real slice: every retracting wipe move still moves (no slope ends on a wipe move)", () => {
+    for (const failSafe of [true, false]) {
+      const out = prepareLadderGcode(realSrc, real, { failSafe }).gcode.split("\n");
+      let x = NaN;
+      let y = NaN;
+      let n = 0;
+      for (const l of out) {
+        const m = /^G[01]\b([^;]*)/.exec(l);
+        if (!m) continue;
+        const v = (k: string) => {
+          const t = new RegExp(`${k}\\s*(-?[\\d.]+)`).exec(m[1]);
+          return t ? Number(t[1]) : null;
+        };
+        const [nx, ny] = [v("X") ?? x, v("Y") ?? y];
+        if (!l.includes(LADDER_TAG) && /E-/.test(m[1]) && (v("X") !== null || v("Y") !== null)) {
+          expect(Math.hypot(nx - x, ny - y)).toBeGreaterThan(0.01);
+          n++;
+        }
+        [x, y] = [nx, ny];
+      }
+      expect(n).toBeGreaterThan(100);
+    }
+  });
+
+  it("heat soak: Klipper's SET_HEATER_TEMPERATURE sets the temperature to come back to", () => {
+    const seq = "M109 S150\nSET_HEATER_TEMPERATURE HEATER=extruder TARGET=190\nTEMPERATURE_WAIT SENSOR=extruder MINIMUM=189";
+    const r = prepareLadderGcode(src.replace("START_PRINT BED=60 EXTRUDER=210", seq), layout, { failSafe: true, heatSoakMinutes: 1 });
+    expect(r.heatSoakTemps).toEqual({ standby: 150, print: 190 });
+    expect(r.gcode).toContain("M109 S190 ; klipper-bed-mesh ladder heat soak done");
+    expect(() => prepareLadderGcode(src.replace("START_PRINT BED=60 EXTRUDER=210", "M109 S200\nSET_HEATER_TEMPERATURE HEATER=extruder"), layout, { heatSoakMinutes: 1 })).toThrow(/no nozzle temperature/);
+    // Placement: the Klipper heater commands do not move Z, so the soak stays at Z5 as with M109.
+    const z5 = "G1 Z5 F600\nSET_HEATER_TEMPERATURE HEATER=extruder TARGET=190\nTEMPERATURE_WAIT SENSOR=extruder MINIMUM=189\nG1 X5 Y5 F3000\nG1 Z0.2 F600\nG1 X60 Y5 E10 F400 ; klipper purge";
+    const lines = prepareLadderGcode(src.replace("START_PRINT BED=60 EXTRUDER=210", z5), layout, { failSafe: true, heatSoakMinutes: 15 }).gcode.split("\n");
+    const at = lines.findIndex((q) => /^M104 S150 ; klipper-bed-mesh ladder heat soak/.test(q));
+    expect(at).toBeGreaterThan(lines.findIndex((q) => q.startsWith("TEMPERATURE_WAIT")));
+    expect(at).toBeLessThan(lines.indexOf("G1 X5 Y5 F3000"));
+    expect(lines.slice(at).find((q) => q.startsWith("M109 S"))).toMatch(/^M109 S190 /);
+    // Another heater does not count.
+    expect(prepareLadderGcode(src.replace("START_PRINT BED=60 EXTRUDER=210", "M109 S200\nSET_HEATER_TEMPERATURE HEATER=heater_bed TARGET=60"), layout, { heatSoakMinutes: 1 }).heatSoakTemps).toEqual({ standby: 150, print: 200 });
   });
 });

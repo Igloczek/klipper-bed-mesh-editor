@@ -222,7 +222,7 @@ describe("web API ladder endpoints", () => {
 
   it("generate -> prepare -> analyze", async () => {
     // The fixture predates the v1.3 strip/rib defaults (they are in params even without a frame).
-    const g = await post("/api/ladder/generate", JSON.stringify({ bedX: 80, bedY: 80, zonesX: 2, zonesY: 2, offsets: [-0.04, 0, 0.04], frame: false, strip: 0.9, rib: 1.8, margin: 0.5, bandCut: 0 }), {
+    const g = await post("/api/ladder/generate", JSON.stringify({ bedX: 80, bedY: 80, zonesX: 2, zonesY: 2, offsets: [-0.04, 0, 0.04], frame: false, strip: 0.9, rib: 1.8, margin: 0.5, bandCut: 0, band: 3.5 }), {
       "content-type": "application/json",
     });
     expect(g.status).toBe(200);
@@ -282,7 +282,7 @@ describe("MCP coarse Z test tools", () => {
     const threemf = join(work, "coarse", "bed-coarse-z.3mf");
     expect(existsSync(threemf)).toBe(true);
     // A minimal one-layer slice in print order (comment labels), prepared through the tool.
-    const lines = ["START_PRINT", "M83", ";LAYER_CHANGE", "G1 Z0.3 F720"];
+    const lines = ["START_PRINT BED=60 EXTRUDER=210", "M83", ";LAYER_CHANGE", "G1 Z0.3 F720"];
     layout.patches.forEach((p, i) => {
       lines.push(`; printing object ${p.name} id:${i} copy 0`, `G1 X${p.rect.x0 + 1} Y${p.rect.y0 + 1} F9000`, `G1 X${p.rect.x1 - 1} Y${p.rect.y0 + 1} E.5`, `; stop printing object ${p.name} id:${i} copy 0`);
     });
@@ -292,6 +292,7 @@ describe("MCP coarse Z test tools", () => {
     const pr = await call(c, "prepare_ladder_gcode", { gcode_path: gc, layout: threemf, fail_safe: false });
     expect(pr.isError).toBeFalsy();
     expect(textOf(pr)).toMatch(/Fail-safe: travels between objects at \+1\.2 mm/); // always on for the coarse test
+    expect(textOf(pr)).toMatch(/Heat soak: 15 min before the first extrusion, nozzle at 150 °C, then back to 210 °C/); // from START_PRINT EXTRUDER=210
     expect(verifyLadderOffsets(readFileSync(join(work, "coarse.ladder.gcode"), "utf8"))).toBe(0);
     const png = encodeImagePng(renderCoarsePhoto(layout, -0.12));
     const a = await call(c, "analyze_coarse_test", { image_base64: Buffer.from(png).toString("base64"), layout: threemf, mode: "backlit", mesh_text: block });
