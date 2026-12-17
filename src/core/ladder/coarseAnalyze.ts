@@ -267,7 +267,7 @@ function orientationScores(L: Float32Array, S: number, layout: CoarseLayout, lv:
 
 /** Why the auto-detected outline is not the block (null when it fits): convex, side ratios and aspect within 15%. */
 function outlineMismatch(layout: CoarseLayout, c: SheetCorners): string | null {
-  return quadShapeProblem(c, (layout.block.x1 - layout.block.x0) / (layout.block.y1 - layout.block.y0), OUTLINE_TOLERANCE)?.replace("the sheet is", "the block is") ?? null;
+  return quadShapeProblem(c, (layout.block.x1 - layout.block.x0) / (layout.block.y1 - layout.block.y0), OUTLINE_TOLERANCE, "block");
 }
 
 /** The rank-0 patch itself (outside its notch) is plastic in this orientation: an empty cell is no fiducial. */

@@ -295,9 +295,11 @@ describe("analyze_ladder on a synthetic backlit photo", () => {
     expect(r.registration!.applied).toBe(false);
     expect(r.registration!.ribsAbsent).toBe(true);
     expect(r.orientation.agreesWithCorners).toBe(true);
-    expect(r.suggestion).toMatch(/ribs look absent.*confidence × 0.6/);
+    expect(r.suggestion).toMatch(/ribs look absent.*confidence × 0.6.*no global shift is inferred/);
+    expect(r.globalShift).toBeNull();
+    // Zones whose reading moves with the corners shifted 3 mm are dropped, so not all are read.
     const read = r.zones.filter((z) => z.status !== "uncertain");
-    expect(read.length).toBeGreaterThanOrEqual(6);
+    expect(read.length).toBeGreaterThanOrEqual(4);
     for (const z of read) {
       const zr = layout.zones.find((q) => q.zx === z.zx && q.zy === z.zy)!;
       expect(Math.abs(field(zr.cx, zr.cy) - z.delta)).toBeLessThanOrEqual(step / 2);
@@ -321,6 +323,114 @@ describe("analyze_ladder on a synthetic backlit photo", () => {
     const cell = analyzeLadder({ image: img, layout, mesh, corners: off(layout.patch), annotate: false });
     expect(cell.summary.uncertain).toBe(cell.zones.length);
     expect(cell.deltas.flat().every((v) => v === 0)).toBe(true);
+  });
+
+  it("no ribs: one corner or the whole sheet given a few mm off never gives a wrong reading or a global shift", () => {
+    const noRibs = { ...layout, frame: { ...layout.frame!, layer2: [] } };
+    const img = renderLadderPhoto(noRibs, field);
+    const ppm = 1250 / (layout.sheet.x1 - layout.sheet.x0);
+    const c = { frontLeft: { x: 260, y: 1400 }, frontRight: { x: 1560, y: 1380 }, backRight: { x: 1500, y: 110 }, backLeft: { x: 300, y: 90 } };
+    const cases: (typeof c)[] = [];
+    for (const k of ["frontLeft", "frontRight", "backRight", "backLeft"] as const)
+      for (const [dx, dy] of [[5, 0], [0, 5]]) {
+        const w = structuredClone(c);
+        w[k].x += dx * ppm;
+        w[k].y += dy * ppm;
+        cases.push(w);
+      }
+    for (const m of [5, 8]) cases.push({ frontLeft: { x: 260 + m * ppm, y: 1400 }, frontRight: { x: 1560 + m * ppm, y: 1380 }, backRight: { x: 1500 + m * ppm, y: 110 }, backLeft: { x: 300 + m * ppm, y: 90 } });
+    for (const w of cases) {
+      const r = analyzeLadder({ image: img, layout, mesh, corners: w, annotate: false });
+      expect(r.globalShift).toBeNull();
+      for (const z of r.zones) {
+        if (z.status === "uncertain") continue;
+        const zr = layout.zones.find((q) => q.zx === z.zx && q.zy === z.zy)!;
+        expect(Math.abs(field(zr.cx, zr.cy) - z.delta)).toBeLessThanOrEqual(step / 2);
+      }
+    }
+  });
+
+  it("blurred, faint ribs with the corners 3 mm off are not taken for absent ribs (no fallback, no global shift)", () => {
+    const sharp = renderLadderPhoto(layout, field);
+    const W = sharp.width;
+    const H = sharp.height;
+    const r0 = 3;
+    const tmp = new Float32Array(W * H * 3);
+    for (let y = 0; y < H; y++)
+      for (let x = 0; x < W; x++)
+        for (let k = 0; k < 3; k++) {
+          let s = 0;
+          let n = 0;
+          for (let d = -r0; d <= r0; d++) if (x + d >= 0 && x + d < W) (s += sharp.data[(y * W + x + d) * 4 + k]), n++;
+          tmp[(y * W + x) * 3 + k] = s / n;
+        }
+    const img = renderLadderPhoto(layout, field);
+    for (let y = 0; y < H; y++)
+      for (let x = 0; x < W; x++)
+        for (let k = 0; k < 3; k++) {
+          let s = 0;
+          let n = 0;
+          for (let d = -r0; d <= r0; d++) if (y + d >= 0 && y + d < H) (s += tmp[((y + d) * W + x) * 3 + k]), n++;
+          img.data[(y * W + x) * 4 + k] = 128 + (s / n - 128) * 0.6;
+        }
+    const ppm = 1250 / (layout.sheet.x1 - layout.sheet.x0);
+    for (const m of [2, 3, 4]) {
+      const r = analyzeLadder({ image: img, layout, mesh, corners: { frontLeft: { x: 260 + m * ppm, y: 1400 }, frontRight: { x: 1560 + m * ppm, y: 1380 }, backRight: { x: 1500 + m * ppm, y: 110 }, backLeft: { x: 300 + m * ppm, y: 90 } }, annotate: false });
+      expect(r.registration!.ribsAbsent).toBeFalsy();
+      expect(r.globalShift).toBeNull();
+      expect(r.summary.uncertain).toBe(r.zones.length);
+    }
+  });
+
+  it("faint ribs on one axis (front-lit sheet: most horizontal ribs not found): read from the corners when the ribs found sit on their grid; refused when the corners are off", () => {
+    // Keep 3 of the 11 horizontal ribs (the real v1.5.1 photo: 30 of 136 found), all vertical ones.
+    const hRibs = [...new Set(layout.frame!.layer2.filter((q) => q.y1 - q.y0 < 2 && q.x1 - q.x0 > 10).map((q) => q.y0))].sort((a, b) => a - b);
+    const keep = new Set([hRibs[1], hRibs[5], hRibs[9]]);
+    const faint = { ...layout, frame: { ...layout.frame!, layer2: layout.frame!.layer2.filter((q) => !(q.y1 - q.y0 < 2 && q.x1 - q.x0 > 10) || keep.has(q.y0)) } };
+    const img = renderLadderPhoto(faint, field);
+    const ppm = 1250 / (layout.sheet.x1 - layout.sheet.x0);
+    const at = (mx: number, my: number) => ({ frontLeft: { x: 260 + mx * ppm, y: 1400 - my * ppm }, frontRight: { x: 1560 + mx * ppm, y: 1380 - my * ppm }, backRight: { x: 1500 + mx * ppm, y: 110 - my * ppm }, backLeft: { x: 300 + mx * ppm, y: 90 - my * ppm } });
+    for (const corners of [undefined, at(0, 0)]) {
+      const r = analyzeLadder({ image: img, layout, mesh, corners, annotate: false });
+      expect(r.registration!.applied).toBe(false);
+      expect(r.registration!.ribsOnGrid).toBe(true);
+      expect(r.orientation.agreesWithCorners).toBe(true);
+      expect(r.globalShift).toBeNull();
+      const read = r.zones.filter((z) => z.status !== "uncertain");
+      // Zones that move with the corners shifted 3 mm are dropped: fewer are read than with clear ribs.
+      expect(read.length).toBeGreaterThanOrEqual(2);
+      for (const z of read) {
+        const zr = layout.zones.find((q) => q.zx === z.zx && q.zy === z.zy)!;
+        expect(Math.abs(field(zr.cx, zr.cy) - z.delta)).toBeLessThanOrEqual(step / 2);
+        expect(z.confidence).toBeLessThanOrEqual(0.6);
+      }
+    }
+    // Corners 3 mm off along either axis, or one corner 4 mm off: the ribs found are off their grid.
+    const one = at(0, 0);
+    one.backRight.x += 4 * ppm;
+    for (const c of [at(3, 0), at(0, 3), one]) {
+      const r = analyzeLadder({ image: img, layout, mesh, corners: c, annotate: false });
+      expect(r.registration!.ribsOnGrid).toBeFalsy();
+      expect(r.summary.uncertain).toBe(r.zones.length);
+      expect(r.globalShift).toBeNull();
+    }
+  });
+
+  it("automatic corners: a non-square sheet photographed rotated 90°, and a 20% keystone, are still read", () => {
+    const wide = generateLayout({ bedX: 245, bedY: 245, zonesX: 3, zonesY: 2 });
+    const aspect = (wide.sheet.x1 - wide.sheet.x0) / (wide.sheet.y1 - wide.sheet.y0);
+    const w = 1000;
+    const h = w / aspect;
+    const rotated = { frontLeft: { x: 1300, y: 200 }, frontRight: { x: 1300, y: 200 + w }, backRight: { x: 1300 - h, y: 200 + w }, backLeft: { x: 1300 - h, y: 200 } };
+    const r = analyzeLadder({ image: renderLadderPhoto(wide, field, { corners: rotated }), layout: wide, mesh, annotate: false });
+    expect(r.summary.uncertain).toBe(0);
+    for (const z of r.zones) {
+      const zr = wide.zones.find((q) => q.zx === z.zx && q.zy === z.zy)!;
+      expect(Math.abs(field(zr.cx, zr.cy) - z.delta)).toBeLessThanOrEqual(step / 2);
+    }
+    const keystone = { frontLeft: { x: 200, y: 1400 }, frontRight: { x: 1620, y: 1400 }, backRight: { x: 1460, y: 110 }, backLeft: { x: 360, y: 110 } };
+    const k = analyzeLadder({ image: renderLadderPhoto(layout, field, { corners: keystone }), layout, mesh, annotate: false });
+    expect(k.summary.uncertain).toBe(0);
   });
 
   it("manual corners rotated or mirrored (the lattice is symmetric): the fiducial disagrees, every zone uncertain", () => {
@@ -495,7 +605,7 @@ describe("analyze_ladder: non-square bed and unreadable zones (council review)",
     const z = r.zones.find((q) => q.zx === 2 && q.zy === 1)!;
     expect(z.status).toBe("uncertain");
     expect(z.delta).toBe(0);
-    expect(r.suggestion).toMatch(/could not be read/);
+    expect(r.suggestion).toMatch(/could not be read|no clear defect at any offset/);
     // The others still read about -0.05.
     const others = r.zones.filter((q) => q !== z);
     expect(others.every((q) => Math.abs(q.delta + 0.05) <= 0.04)).toBe(true);

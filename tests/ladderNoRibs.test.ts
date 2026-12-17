@@ -43,6 +43,31 @@ describe("real ladder photo without ribs (v1.4 print cancelled during frame laye
     expect(r.orientation.agreesWithCorners).toBe(false);
     expect(r.summary.uncertain).toBe(r.zones.length);
     expect(r.deltas.flat().every((v) => v === 0)).toBe(true);
-    expect(r.suggestion).toMatch(/outline does not have the sheet's shape/);
+    // The torn edge either pulls the outline off the sheet's shape, or leaves the fiducial unfound.
+    expect(r.suggestion).toMatch(/outline does not have the sheet's shape|fiducial .* was not clearly found/);
+  });
+
+  it("manual corners a few mm off: zones read never change sign (unstable ones are reported uncertain)", () => {
+    const base = analyzeLadder({ image: photo(), layout, mesh, corners: CORNERS, annotate: false });
+    const ppm = (CORNERS.backRight.x - CORNERS.backLeft.x) / (layout.sheet.x1 - layout.sheet.x0);
+    const keys = ["frontLeft", "frontRight", "backRight", "backLeft"] as const;
+    for (const k of [...keys, "all"] as const)
+      for (const [dx, dy] of [[6, 0], [-4, 0], [0, -4]]) {
+        const c = structuredClone(CORNERS);
+        for (const kk of k === "all" ? keys : [k]) {
+          c[kk].x += dx * ppm;
+          c[kk].y += dy * ppm;
+        }
+        const r = analyzeLadder({ image: photo(), layout, mesh, corners: c, annotate: false });
+        expect(r.globalShift).toBeNull();
+        for (const z of r.zones) {
+          if (z.status === "uncertain" || Math.abs(z.delta) < 0.01) continue;
+          expect(Math.abs(z.delta)).toBeLessThanOrEqual(0.06);
+          const b = base.zones.find((q) => q.zx === z.zx && q.zy === z.zy)!;
+          if (b.status !== "uncertain" && Math.abs(b.delta) >= 0.01) expect(Math.sign(z.delta)).toBe(Math.sign(b.delta));
+          // Zones the base reading leaves uncertain must not read the opposite way to the base's other zones.
+          else expect(z.delta).toBeLessThan(0);
+        }
+      }
   });
 });

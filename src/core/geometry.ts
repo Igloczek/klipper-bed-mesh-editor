@@ -77,7 +77,7 @@ export function quadArea(pts: Point[]): number {
  * much. Torn edges, strings or a busy background can pull a corner far off (one real ladder photo
  * gave a quad with sides of 838 and 1293 px).
  */
-export function quadShapeProblem(c: SheetCorners, aspect: number, tolerance = 0.85): string | null {
+export function quadShapeProblem(c: SheetCorners, aspect: number, tolerance = 0.85, noun = "sheet"): string | null {
   const pts = [c.backLeft, c.backRight, c.frontRight, c.frontLeft];
   let sign = 0;
   for (let i = 0; i < 4; i++) {
@@ -86,7 +86,7 @@ export function quadShapeProblem(c: SheetCorners, aspect: number, tolerance = 0.
     const d = pts[(i + 2) % 4];
     const cross = (b.x - a.x) * (d.y - b.y) - (b.y - a.y) * (d.x - b.x);
     const sg = Math.sign(cross);
-    if (sg === 0 || (sign !== 0 && sg !== sign)) return "the outline is not convex";
+    if (sg === 0 || (sign !== 0 && sg !== sign)) return sg === 0 ? "the outline is degenerate (three corners in a line)" : "the outline is not convex";
     sign = sg;
   }
   const d = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y);
@@ -98,6 +98,6 @@ export function quadShapeProblem(c: SheetCorners, aspect: number, tolerance = 0.
   const got = (top + bottom) / (left + right);
   if (ratio(top, bottom) < tolerance) return `front and back edges differ ${Math.round((1 - ratio(top, bottom)) * 100)}%`;
   if (ratio(left, right) < tolerance) return `left and right edges differ ${Math.round((1 - ratio(left, right)) * 100)}%`;
-  if (ratio(got, aspect) < tolerance) return `width/height ${got.toFixed(2)}, the sheet is ${aspect.toFixed(2)}`;
+  if (ratio(got, aspect) < tolerance) return `width/height ${got.toFixed(2)}, the ${noun} is ${aspect.toFixed(2)}`;
   return null;
 }

@@ -914,4 +914,57 @@ describe("fail-safe mode (ascending print order + travel hop)", () => {
     // Without fail-safe those travels run as sliced (they clear every patch).
     expect(prepareLadderGcode(src, real, { failSafe: false }).inserted).toBeLessThan(r.inserted);
   });
+
+  it("v1.5.2 frame settings (classic walls, random seams): no tiny frame loops at the lattice nodes in a real Orca slice", () => {
+    // Frame extrusion runs between two travels (F >= 20000), per layer, inside the L_frame label.
+    const frameRuns = (g: string) => {
+      const runs: { layer: number; len: number }[] = [];
+      let inFrame = false;
+      let layer = 0;
+      let x = 0;
+      let y = 0;
+      let cur: { layer: number; len: number } | null = null;
+      for (const line of g.split("\n")) {
+        if (line.startsWith(";LAYER_CHANGE")) layer++;
+        const lab = /^; printing object (\S+)/.exec(line);
+        if (lab) inFrame = lab[1] === "L_frame";
+        if (line.startsWith("; stop printing object")) inFrame = false;
+        const m = /^G1 ([^;]*)/.exec(line);
+        if (!m) continue;
+        const v = (k: string) => {
+          const t = new RegExp(`${k}(-?[\\d.]+)`).exec(m[1]);
+          return t ? Number(t[1]) : null;
+        };
+        const nx = v("X") ?? x;
+        const ny = v("Y") ?? y;
+        const e = v("E");
+        const moves = v("X") !== null || v("Y") !== null;
+        if (inFrame && moves && e !== null && e > 0) {
+          cur ??= { layer, len: 0 };
+          cur.len += Math.hypot(nx - x, ny - y);
+        } else if (moves && cur && (v("F") ?? 0) >= 20000) {
+          runs.push(cur);
+          cur = null;
+        }
+        x = nx;
+        y = ny;
+      }
+      if (cur) runs.push(cur);
+      return runs;
+    };
+    // v1.5.1 (Arachne): a ~0.1 mm loop at each of the 7×7 inner nodes on layer 2, each with its own
+    // retract, prime, lift and descent: a blob and a pulled-up spike on every node of the real print.
+    const old = frameRuns(fixtureText("ladder-small-v151-orca-labels.gcode"));
+    expect(old.filter((r) => r.layer === 2 && r.len < 2).length).toBeGreaterThanOrEqual(45);
+    const src = fixtureText("ladder-small-v152-orca-exclude.gcode");
+    const runs = frameRuns(src);
+    expect(runs.filter((r) => r.layer === 2).length).toBeGreaterThan(50);
+    expect(runs.filter((r) => r.len < 2)).toEqual([]);
+    // The slice still prepares (fail-safe) and checks out.
+    const real = validateLayout(JSON.parse(fixtureText("ladder-small-v151-layout.json")));
+    const r = prepareLadderGcode(src, real, { failSafe: true });
+    expect(r.format).toBe("exclude_object");
+    assertSafe(r.gcode, real, Math.round(r.lift * 1000));
+    expect(r.gcode.split("\n").filter((l) => !l.includes(LADDER_TAG)).join("\n")).toBe(src);
+  });
 });
