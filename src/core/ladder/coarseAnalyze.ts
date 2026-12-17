@@ -324,8 +324,8 @@ export function analyzeCoarse(input: CoarseAnalyzeInput, encodePng?: (img: RgbaI
   }
   // Nothing printed seen at all: every patch failed (far too high) or the photo/corners are wrong.
   if (contrast < 0.08) {
-    c = { delta: offsets[0], status: "uncertain", twoSided: false, confidence: 0, residual: 0 };
-    notes.push("no printed patch was found in the photo (no contrast between the cells and the gaps): check the photo and the corners; if nothing stuck at all, the nozzle is more than " + Math.abs(offsets[0]).toFixed(2) + " mm too high");
+    c = { delta: 0, status: "uncertain", twoSided: false, confidence: 0, residual: 0 };
+    notes.push("no printed patch was found in the photo (no contrast between the cells and the gaps): check the photo and the corners; if nothing stuck at all, the nozzle is more than " + Math.abs(all[0]).toFixed(2) + " mm too high");
   }
   const cornerMissing = patches.filter((p) => p.rank < 4 && p.state === "missing");
   let confidence = c.confidence;
@@ -359,8 +359,9 @@ export function analyzeCoarse(input: CoarseAnalyzeInput, encodePng?: (img: RgbaI
   const result: CoarseAnalysis = {
     bestOffset: best,
     status,
-    direction: c.direction,
-    confidence: status === "uncertain" ? Math.min(confidence, c.confidence) : confidence,
+    // Forced uncertain (outline, fiducial, weak fit): no direction and no confidence to mislead a caller.
+    direction: status === "uncertain" ? undefined : c.direction,
+    confidence: status === "uncertain" ? 0 : confidence,
     nozzle,
     action: { correction, positionEndstopDelta: round3(-correction) || 0, atLeast, text },
     patches,
