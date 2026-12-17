@@ -825,3 +825,52 @@ describe("prepare_ladder_gcode on real OrcaSlicer output", () => {
     });
   }
 });
+
+describe("fail-safe mode (ascending print order + travel hop)", () => {
+  const ascending = [...layout.patches].sort((a, b) => a.offset - b.offset).map((p) => p.name);
+
+  it("patches in ascending offset order: every travel between patches runs hop mm above the highest offset", () => {
+    const r = prepareLadderGcode(fakeGcode(layout, "exclude", { names: ascending }), layout, { failSafe: true });
+    expect(r.failSafe).toBe(true);
+    expect(r.hop).toBe(1);
+    expect(r.lift).toBeCloseTo(0.08 + 1, 6);
+    expect(r.printOrder).toEqual(ascending);
+    expect(verifyLadderOffsets(r.gcode)).toBe(0);
+    // Every travel outside the patch being printed (after the first patch, outside a wipe) is at the lift.
+    let cur = 0;
+    let seen = false;
+    let inside = false;
+    let inWipe = false;
+    let n = 0;
+    const cls = new LineClassifier();
+    for (const line of r.gcode.split("\n")) {
+      const m = line.includes(LADDER_TAG) ? /Z_ADJUST=(\S+)/.exec(line) : null;
+      if (m) cur += Math.round(Number(m[1]) * 1000);
+      if (/^EXCLUDE_OBJECT_START/.test(line)) inside = true;
+      if (/^EXCLUDE_OBJECT_END/.test(line)) inside = false;
+      if (/WIPE_START/.test(line)) inWipe = true;
+      if (/WIPE_END/.test(line)) inWipe = false;
+      const k = cls.classify(line);
+      if (k === "extrude" && inside) seen = true;
+      if (k === "travel" && seen && !inside && !inWipe) {
+        expect(cur).toBe(1080);
+        n++;
+      }
+    }
+    expect(n).toBeGreaterThan(5);
+    // Without fail-safe, the same file keeps the old lift (largest offset).
+    expect(prepareLadderGcode(fakeGcode(layout, "exclude", { names: ascending }), layout).lift).toBeCloseTo(0.08, 6);
+  });
+
+  it("refuses Orca's default (travel-optimised) order and says how to fix it", () => {
+    const real = validateLayout(JSON.parse(fixtureText("ladder-small-v13-layout.json")));
+    expect(() => prepareLadderGcode(fixtureText("ladder-small-v13-orca-labels.gcode"), real, { failSafe: true })).toThrow(/As object list/);
+    expect(() => prepareLadderGcode(fixtureText("ladder-small-v13-orca-labels.gcode"), real)).not.toThrow();
+  });
+
+  it("a custom hop is respected and bounded", () => {
+    const g = fakeGcode(layout, "comment", { names: ascending });
+    expect(prepareLadderGcode(g, layout, { failSafe: true, hop: 0.4 }).lift).toBeCloseTo(0.48, 6);
+    expect(() => prepareLadderGcode(g, layout, { failSafe: true, hop: 5 })).toThrow(/hop/);
+  });
+});

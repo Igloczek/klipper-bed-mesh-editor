@@ -5,7 +5,8 @@
  * one watertight mesh. The archive is a stored (uncompressed) ZIP, so there
  * are no dependencies.
  */
-import type { LadderFrame, LadderLayout, Rect } from "./layout";
+import { coarsePatchRects, type CoarseLayout } from "./coarse";
+import type { LadderFrame, LadderLayout, LadderPatch, Rect } from "./layout";
 
 const CRC_TABLE = (() => {
   const t = new Uint32Array(256);
@@ -130,7 +131,7 @@ const inside = (rs: Rect[], x: number, y: number) => rs.some((r) => x > r.x0 && 
  * so every edge is shared by exactly two triangles (layer1 ⊆ layer2 and the
  * holes never touch at a corner, so no edge is shared by four).
  */
-export function frameMeshData(frame: LadderFrame, layerHeight: number) {
+export function frameMeshData(frame: Pick<LadderFrame, "layer1" | "layer2">, layerHeight: number) {
   const xs = [...new Set(frame.layer2.flatMap((r) => [r.x0, r.x1]).concat(frame.layer1.flatMap((r) => [r.x0, r.x1])))].sort((a, b) => a - b);
   const ys = [...new Set(frame.layer2.flatMap((r) => [r.y0, r.y1]).concat(frame.layer1.flatMap((r) => [r.y0, r.y1])))].sort((a, b) => a - b);
   const zs = [0, layerHeight, 2 * layerHeight];
@@ -188,24 +189,51 @@ function frameMesh(frame: LadderFrame, layerHeight: number, cx: number, cy: numb
 
 const xmlEsc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
 
+/**
+ * Object order of the 3MF (= OrcaSlicer's object list): ascending offset, so
+ * with Others > Intra-layer order = "As object list" the patches most likely
+ * to stick print first and the ones most likely to fail last (the fail-safe
+ * order `prepareLadderGcode` checks). The frame, printed at offset 0, takes
+ * its place among them (before the first positive patch). Within one offset:
+ * zones in a serpentine, patches in a serpentine inside each zone, to keep
+ * the travel short. The Latin squares (positions) are unchanged: this is
+ * only the order of printing.
+ */
+export function ladderObjectOrder(layout: LadderLayout): (LadderPatch | "frame")[] {
+  const { zonesX } = layout.params;
+  const n = layout.params.offsets.length;
+  const key = (p: LadderPatch) => {
+    const zx = p.zy % 2 === 0 ? p.zx : zonesX - 1 - p.zx;
+    const j = p.i % 2 === 0 ? p.j : n - 1 - p.j;
+    return ((p.zy * zonesX + zx) * n + p.i) * n + j;
+  };
+  const sorted = [...layout.patches].sort((a, b) => a.offset - b.offset || key(a) - key(b));
+  const out: (LadderPatch | "frame")[] = [...sorted];
+  if (layout.frame) {
+    const at = sorted.findIndex((p) => p.offset > 0);
+    out.splice(at < 0 ? sorted.length : at, 0, "frame");
+  }
+  return out;
+}
+
 export function ladderModelXml(layout: LadderLayout): string {
   const h = layout.params.layerHeight;
   const objects: string[] = [];
   const items: string[] = [];
-  layout.patches.forEach((s, i) => {
+  ladderObjectOrder(layout).forEach((s, i) => {
     const id = i + 1;
+    if (s === "frame") {
+      const cx = (layout.sheet.x0 + layout.sheet.x1) / 2;
+      const cy = (layout.sheet.y0 + layout.sheet.y1) / 2;
+      objects.push(`<object id="${id}" name="${xmlEsc(layout.frame!.name)}" type="model">${frameMesh(layout.frame!, h, cx, cy)}</object>`);
+      items.push(`<item objectid="${id}" transform="1 0 0 0 1 0 0 0 1 ${fmt(cx)} ${fmt(cy)} 0" printable="1"/>`);
+      return;
+    }
     const cx = (s.rect.x0 + s.rect.x1) / 2;
     const cy = (s.rect.y0 + s.rect.y1) / 2;
     objects.push(`<object id="${id}" name="${xmlEsc(s.name)}" type="model">${boxMesh(s.rect, h, cx, cy)}</object>`);
     items.push(`<item objectid="${id}" transform="1 0 0 0 1 0 0 0 1 ${fmt(cx)} ${fmt(cy)} 0" printable="1"/>`);
   });
-  if (layout.frame) {
-    const id = layout.patches.length + 1;
-    const cx = (layout.sheet.x0 + layout.sheet.x1) / 2;
-    const cy = (layout.sheet.y0 + layout.sheet.y1) / 2;
-    objects.push(`<object id="${id}" name="${xmlEsc(layout.frame.name)}" type="model">${frameMesh(layout.frame, h, cx, cy)}</object>`);
-    items.push(`<item objectid="${id}" transform="1 0 0 0 1 0 0 0 1 ${fmt(cx)} ${fmt(cy)} 0" printable="1"/>`);
-  }
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">',
@@ -275,16 +303,99 @@ export function ladderModelSettingsXml(layout: LadderLayout): string {
     Object.entries(settings)
       .map(([k, v]) => `<metadata key="${k}" value="${xmlEsc(v)}"/>`)
       .join("");
-  const objs = [
-    ...layout.patches.map((p) => ({ name: p.name, meta: meta(LADDER_PATCH_SETTINGS) })),
-    ...(layout.frame ? [{ name: layout.frame.name, meta: meta(frameSettings(layout)) }] : []),
-  ];
+  const objs = ladderObjectOrder(layout).map((p) =>
+    p === "frame" ? { name: layout.frame!.name, meta: meta(frameSettings(layout)) } : { name: p.name, meta: meta(LADDER_PATCH_SETTINGS) },
+  );
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
     "<config>",
     ...objs.map((o, i) => `<object id="${i + 1}"><metadata key="name" value="${xmlEsc(o.name)}"/>${o.meta}</object>`),
     "</config>",
   ].join("\n");
+}
+
+/**
+ * Coarse test patches: the ladder's patch settings, plus no brim (brim ears
+ * print at offset 0 between the patches: on a nozzle that is far too high
+ * they are what peels and gets dragged).
+ */
+export const COARSE_PATCH_SETTINGS: Record<string, string> = {
+  ...LADDER_PATCH_SETTINGS,
+  brim_type: "no_brim",
+};
+
+function settingsXml(objs: { name: string; settings: Record<string, string> }[]) {
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    "<config>",
+    ...objs.map(
+      (o, i) =>
+        `<object id="${i + 1}"><metadata key="name" value="${xmlEsc(o.name)}"/>${Object.entries(o.settings)
+          .map(([k, v]) => `<metadata key="${k}" value="${xmlEsc(v)}"/>`)
+          .join("")}</object>`,
+    ),
+    "</config>",
+  ].join("\n");
+}
+
+function package3mf(modelXml: string, layoutName: string, layoutJson: string, settings: string): Uint8Array {
+  const enc = new TextEncoder();
+  const contentTypes =
+    '<?xml version="1.0" encoding="UTF-8"?>\n<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+    '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+    '<Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>' +
+    '<Default Extension="json" ContentType="application/json"/><Default Extension="config" ContentType="text/xml"/></Types>';
+  const rels =
+    '<?xml version="1.0" encoding="UTF-8"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+    '<Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>';
+  return zipStore([
+    { name: "[Content_Types].xml", data: enc.encode(contentTypes) },
+    { name: "_rels/.rels", data: enc.encode(rels) },
+    { name: "3D/3dmodel.model", data: enc.encode(modelXml) },
+    { name: `Metadata/${layoutName}`, data: enc.encode(layoutJson) },
+    { name: "Metadata/model_settings.config", data: enc.encode(settings) },
+  ]);
+}
+
+/** The coarse test: one object per patch, in print order (ascending offset), each one layer high. */
+export function coarseModelXml(layout: CoarseLayout): string {
+  const h = layout.params.layerHeight;
+  const objects: string[] = [];
+  const items: string[] = [];
+  layout.patches.forEach((p, i) => {
+    const id = i + 1;
+    const cx = (p.rect.x0 + p.rect.x1) / 2;
+    const cy = (p.rect.y0 + p.rect.y1) / 2;
+    const rects = coarsePatchRects(layout, p);
+    let mesh: string;
+    if (rects.length === 1) mesh = boxMesh(p.rect, h, cx, cy);
+    else {
+      const { verts, tris } = frameMeshData({ layer1: rects, layer2: [] }, h);
+      mesh = `<mesh><vertices>${verts.map(([x, y, z]) => `<vertex x="${fmt(x - cx)}" y="${fmt(y - cy)}" z="${fmt(z)}"/>`).join("")}</vertices><triangles>${tris
+        .map(([a, b, c]) => `<triangle v1="${a}" v2="${b}" v3="${c}"/>`)
+        .join("")}</triangles></mesh>`;
+    }
+    objects.push(`<object id="${id}" name="${xmlEsc(p.name)}" type="model">${mesh}</object>`);
+    items.push(`<item objectid="${id}" transform="1 0 0 0 1 0 0 0 1 ${fmt(cx)} ${fmt(cy)} 0" printable="1"/>`);
+  });
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">',
+    '<metadata name="Application">klipper-bed-mesh</metadata>',
+    `<metadata name="Title">Coarse Z test, ${layout.patches.length} patches ${layout.params.offsets[0]}..${layout.params.offsets[layout.params.offsets.length - 1]} mm</metadata>`,
+    `<resources>${objects.join("")}</resources>`,
+    `<build>${items.join("")}</build>`,
+    "</model>",
+  ].join("\n");
+}
+
+export function coarse3mf(layout: CoarseLayout): Uint8Array {
+  return package3mf(
+    coarseModelXml(layout),
+    "coarse_layout.json",
+    JSON.stringify(layout),
+    settingsXml(layout.patches.map((p) => ({ name: p.name, settings: COARSE_PATCH_SETTINGS }))),
+  );
 }
 
 export function ladder3mf(layout: LadderLayout): Uint8Array {

@@ -46,7 +46,7 @@ const names = tools.map((t) => t.name).sort();
 console.log("tools:", names.join(", "));
 assert(names.includes("correct_mesh") && names.includes("get_history"), "core tools listed");
 assert(!names.includes("apply_mesh"), "printer tools hidden without MOONRAKER_URL");
-for (const n of ["generate_ladder_test", "prepare_ladder_gcode", "analyze_ladder"]) assert(names.includes(n), `${n} listed`);
+for (const n of ["generate_coarse_test", "analyze_coarse_test", "generate_ladder_test", "prepare_ladder_gcode", "analyze_ladder"]) assert(names.includes(n), `${n} listed`);
 
 const meshText = readFileSync(join(root, "tests/fixtures/mesh-test7.cfg"), "utf8");
 const t0 = performance.now();
@@ -99,7 +99,7 @@ const small = validateLayout(JSON.parse(readFileSync(smallLayoutPath, "utf8")));
 const gcodeIn = join(work, "small.gcode");
 writeFileSync(gcodeIn, readFileSync(join(root, "tests/fixtures/ladder-small-v13-orca-exclude.gcode")));
 t = performance.now();
-const prep = (await client.callTool({ name: "prepare_ladder_gcode", arguments: { gcode_path: gcodeIn, layout: smallLayoutPath } })) as Res;
+const prep = (await client.callTool({ name: "prepare_ladder_gcode", arguments: { gcode_path: gcodeIn, layout: smallLayoutPath, fail_safe: false } })) as Res;
 assert(!prep.isError, `prepare_ladder_gcode failed: ${textOf(prep)}`);
 const prepared = readFileSync(join(work, "small.ladder.gcode"), "utf8");
 const applied = prepared.split("\n").filter((l) => l.includes(LADDER_TAG) && / offset /.test(l));

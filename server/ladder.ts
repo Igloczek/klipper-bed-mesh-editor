@@ -13,9 +13,12 @@ import { basename, dirname, extname, join, resolve } from "node:path";
 import { parseMeshText, validateCorners } from "@/core/correct";
 import { decodeImage, encodeImagePng } from "@/core/image";
 import { analyzeLadder, type LadderAnalysis } from "@/core/ladder/analyze";
-import { prepareLadderGcode, type PrepareResult } from "@/core/ladder/gcode";
+import { prepareLadderGcode, type OffsetLayout, type PrepareOptions, type PrepareResult } from "@/core/ladder/gcode";
+import { generateCoarseLayout, isCoarseLayout, validateCoarseLayout, type CoarseLayout, type CoarseParams } from "@/core/ladder/coarse";
+import { analyzeCoarse, type CoarseAnalysis } from "@/core/ladder/coarseAnalyze";
+import type { PhotoMode } from "@/core/types";
 import { defaultZones, generateLayout, validateLayout, type LadderLayout, type LadderParams } from "@/core/ladder/layout";
-import { ladder3mf, unzipStore } from "@/core/ladder/threemf";
+import { coarse3mf, ladder3mf, unzipStore } from "@/core/ladder/threemf";
 import type { SheetCorners } from "@/core/geometry";
 import type { LadderRecord, Session } from "@/core/history";
 import { loadSession, sanitizeSessionName, saveSession, writeSessionFile } from "./historyStore";
@@ -75,6 +78,89 @@ export async function loadLayout(value: unknown): Promise<LadderLayout> {
   return validateLayout(value);
 }
 
+/** A ladder OR coarse-test layout (object, JSON string, .layout.json/.coarse.json path or .3mf path). Always re-validated. */
+export async function loadOffsetLayout(value: unknown): Promise<OffsetLayout> {
+  if (typeof value === "string") {
+    const s = value.trim();
+    if (s.startsWith("{")) {
+      const v = JSON.parse(s);
+      return isCoarseLayout(v) ? validateCoarseLayout(v) : validateLayout(v);
+    }
+    if (!existsSync(s)) throw new Error(`Layout file not found: ${s}`);
+    const bytes = new Uint8Array(await readFile(s));
+    if (extname(s).toLowerCase() === ".3mf") {
+      const files = unzipStore(bytes);
+      const coarse = files.get("Metadata/coarse_layout.json");
+      if (coarse) return validateCoarseLayout(JSON.parse(new TextDecoder().decode(coarse)));
+      return loadLayout(s);
+    }
+    const v = JSON.parse(new TextDecoder().decode(bytes));
+    return isCoarseLayout(v) ? validateCoarseLayout(v) : validateLayout(v);
+  }
+  return isCoarseLayout(value) ? validateCoarseLayout(value) : validateLayout(value);
+}
+
+export async function loadCoarseLayout(value: unknown): Promise<CoarseLayout> {
+  const l = await loadOffsetLayout(value);
+  if (l.kind !== "klipper-bed-mesh-coarse") throw new Error("This is a ladder layout, not a coarse test layout (use analyze_ladder)");
+  return l;
+}
+
+export interface CoarseGenerateResult {
+  layout: CoarseLayout;
+  threemf: Uint8Array;
+  threemfPath?: string;
+  layoutPath?: string;
+}
+
+/** Build the coarse Z test 3MF + layout; with `outDir` (or `write`) also save both files. */
+export async function generateCoarse(
+  params: Partial<CoarseParams> & Pick<CoarseParams, "bedX" | "bedY">,
+  opts: { outDir?: string; write?: boolean } = {},
+): Promise<CoarseGenerateResult> {
+  const layout = generateCoarseLayout(params);
+  const threemf = coarse3mf(layout);
+  if (!opts.outDir && !opts.write) return { layout, threemf };
+  const dir = resolve(opts.outDir ?? join(workDir(), `coarse-${stamp()}`));
+  await mkdir(dir, { recursive: true });
+  const threemfPath = join(dir, "bed-coarse-z.3mf");
+  const layoutPath = join(dir, "bed-coarse-z.layout.json");
+  await writeFile(threemfPath, threemf);
+  await writeFile(layoutPath, JSON.stringify(layout, null, 1));
+  return { layout, threemf, threemfPath, layoutPath };
+}
+
+export interface CoarseRequest {
+  image: Uint8Array;
+  layout: unknown;
+  mode: PhotoMode;
+  meshText?: string;
+  corners?: SheetCorners;
+  rotation?: number;
+  flip?: boolean;
+}
+
+export interface CoarseResponse {
+  result: CoarseAnalysis;
+  layout: CoarseLayout;
+  annotatedPath: string;
+}
+
+export async function runCoarseAnalysis(req: CoarseRequest): Promise<CoarseResponse> {
+  const layout = await loadCoarseLayout(req.layout);
+  const img = decodeImage(req.image);
+  if (req.corners) validateCorners(req.corners, img);
+  const result = analyzeCoarse(
+    { image: img, layout, mode: req.mode, corners: req.corners, rotation: req.rotation, flip: req.flip, mesh: req.meshText ? parseMeshText(req.meshText) : undefined },
+    encodeImagePng,
+  );
+  const tmp = workDir();
+  await mkdir(tmp, { recursive: true });
+  const annotatedPath = join(tmp, `coarse-annotated-${stamp()}.png`);
+  await writeFile(annotatedPath, result.annotatedPng!);
+  return { result, layout, annotatedPath };
+}
+
 export function defaultPreparedPath(gcodePath: string) {
   const ext = extname(gcodePath) || ".gcode";
   return join(dirname(gcodePath), `${basename(gcodePath, ext)}.ladder${ext}`);
@@ -95,13 +181,13 @@ async function sameFile(a: string, b: string): Promise<boolean> {
 }
 
 /** Read the slicer's G-code, inject the offsets, write a NEW file. On any error nothing is written. */
-export async function prepareLadderFile(gcodePath: string, layoutInput: unknown, outPath?: string): Promise<PrepareFileResult> {
+export async function prepareLadderFile(gcodePath: string, layoutInput: unknown, outPath?: string, opts: PrepareOptions = {}): Promise<PrepareFileResult> {
   const src = resolve(gcodePath);
   const out = resolve(outPath ?? defaultPreparedPath(src));
   if (out === src || (await sameFile(src, out))) throw new Error("out_path must differ from gcode_path (the slicer's file is never overwritten)");
-  const layout = await loadLayout(layoutInput);
+  const layout = await loadOffsetLayout(layoutInput);
   const gcode = await readFile(src, "utf8");
-  const r = prepareLadderGcode(gcode, layout);
+  const r = prepareLadderGcode(gcode, layout, opts);
   await mkdir(dirname(out), { recursive: true });
   const tmp = `${out}.tmp-${process.pid}`;
   await writeFile(tmp, r.gcode);
@@ -196,6 +282,7 @@ export function describeLadder(res: LadderResponse) {
     deltas: r.deltas,
     summary: r.summary,
     suggestion: r.suggestion,
+    globalShift: r.globalShift,
     mmPerUnit: r.mmPerUnit,
     corners: r.corners,
     cornersSource: r.cornersSource,
@@ -216,7 +303,7 @@ export function describeLadder(res: LadderResponse) {
       gx: z.gx,
       gy: z.gy,
       gradientFitted: z.gradientFitted,
-      patches: z.patches.map((s) => ({ i: s.i, j: s.j, offset: s.offset, score: s.score })),
+      patches: z.patches.map((s) => ({ i: s.i, j: s.j, offset: s.offset, score: s.score, ...(s.missing ? { missing: true } : {}) })),
     })),
   };
 }

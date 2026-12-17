@@ -9,12 +9,14 @@ import { sessionMmPerUnit } from "@/core/history";
 import { encodeImagePng } from "@/core/image";
 import { LADDER_TAG, verifyLadderOffsets } from "@/core/ladder/gcode";
 import { validateLayout } from "@/core/ladder/layout";
+import { validateCoarseLayout } from "@/core/ladder/coarse";
 import { serializeMesh } from "@/utils/meshParser";
 import { createMcpServer } from "../server/mcp";
 import { loadSession } from "../server/historyStore";
 import { handleApi } from "../server/web";
 import { fakePrinterCfg, FIXTURES, fixtureBytes, fixtureText } from "./helpers/fixtures";
 import { renderLadderPhoto } from "./helpers/ladderSynth";
+import { renderCoarsePhoto } from "./helpers/coarseSynth";
 import { startMockMoonraker } from "./helpers/mockMoonraker";
 
 const block = fixtureText("mesh-test7.cfg");
@@ -75,7 +77,7 @@ describe("MCP ladder tools", () => {
   it("are registered without MOONRAKER_URL (they never touch the printer)", async () => {
     const c = await connect({});
     const names = (await c.listTools()).tools.map((t) => t.name).sort();
-    expect(names).toEqual(["analyze_ladder", "correct_mesh", "generate_ladder_test", "get_history", "prepare_ladder_gcode"]);
+    expect(names).toEqual(["analyze_coarse_test", "analyze_ladder", "correct_mesh", "generate_coarse_test", "generate_ladder_test", "get_history", "prepare_ladder_gcode"]);
   });
 
   it("generate_ladder_test writes a 3MF and a layout", async () => {
@@ -98,7 +100,12 @@ describe("MCP ladder tools", () => {
     const original = fixtureText("ladder-small-noframe-orca-exclude.gcode");
     writeFileSync(input, original);
     // Layout accepted as a path.
-    const r = await call(c, "prepare_ladder_gcode", { gcode_path: input, layout: smallLayoutPath });
+    // Real slices in Orca's default (travel-optimised) order: refused in fail-safe mode (the default), fine without it.
+    const refused = await call(c, "prepare_ladder_gcode", { gcode_path: input, layout: smallLayoutPath });
+    expect(refused.isError).toBe(true);
+    expect(textOf(refused)).toMatch(/As object list/);
+    expect(existsSync(join(work, "orca.ladder.gcode"))).toBe(false);
+    const r = await call(c, "prepare_ladder_gcode", { gcode_path: input, layout: smallLayoutPath, fail_safe: false });
     expect(r.isError).toBeFalsy();
     const summary = jsonAfter(textOf(r), "JSON:");
     expect(summary.objects.length).toBe(36);
@@ -110,7 +117,7 @@ describe("MCP ladder tools", () => {
     // The framed (default) ladder: the frame is reported and printed at 0.
     const framedIn = join(work, "framed.gcode");
     writeFileSync(framedIn, fixtureText("ladder-small-orca-exclude.gcode"));
-    const fr = await call(c, "prepare_ladder_gcode", { gcode_path: framedIn, layout: join(FIXTURES, "ladder-small-layout.json") });
+    const fr = await call(c, "prepare_ladder_gcode", { gcode_path: framedIn, layout: join(FIXTURES, "ladder-small-layout.json"), fail_safe: false });
     expect(fr.isError).toBeFalsy();
     expect(jsonAfter(textOf(fr), "JSON:").frameSegments).toBe(2);
     expect(textOf(fr)).toMatch(/plus the binding frame L_frame \(2 labelled segments, printed at offset 0/);
@@ -261,5 +268,40 @@ describe("web API ladder endpoints", () => {
     expect(ab.mesh).toContain("[bed_mesh auto]");
     expect(ab.zones.length).toBe(4);
     expect(atob(ab.annotatedPng.slice(0, 8)).charCodeAt(1)).toBe(0x50);
+  });
+});
+
+describe("MCP coarse Z test tools", () => {
+  it("generate -> prepare (3MF accepted as the layout) -> analyse a backlit photo", async () => {
+    const c = await connect({});
+    const g = await call(c, "generate_coarse_test", { bed_x: 245, bed_y: 245, out_dir: join(work, "coarse") });
+    expect(g.isError).toBeFalsy();
+    const layout = validateCoarseLayout(jsonAfter(textOf(g), "Layout JSON:"));
+    expect(layout.patches.length).toBe(11);
+    const threemf = join(work, "coarse", "bed-coarse-z.3mf");
+    expect(existsSync(threemf)).toBe(true);
+    // A minimal one-layer slice in print order (comment labels), prepared through the tool.
+    const lines = ["START_PRINT", "M83", ";LAYER_CHANGE", "G1 Z0.4 F720"];
+    layout.patches.forEach((p, i) => {
+      lines.push(`; printing object ${p.name} id:${i} copy 0`, `G1 X${p.rect.x0 + 1} Y${p.rect.y0 + 1} F9000`, `G1 X${p.rect.x1 - 1} Y${p.rect.y0 + 1} E.5`, `; stop printing object ${p.name} id:${i} copy 0`);
+    });
+    lines.push("END_PRINT", "");
+    const gc = join(work, "coarse.gcode");
+    writeFileSync(gc, lines.join("\n"));
+    const pr = await call(c, "prepare_ladder_gcode", { gcode_path: gc, layout: threemf, fail_safe: false });
+    expect(pr.isError).toBeFalsy();
+    expect(textOf(pr)).toMatch(/Fail-safe: travels between objects at \+1\.2 mm/); // always on for the coarse test
+    expect(verifyLadderOffsets(readFileSync(join(work, "coarse.ladder.gcode"), "utf8"))).toBe(0);
+    const png = encodeImagePng(renderCoarsePhoto(layout, -0.12));
+    const a = await call(c, "analyze_coarse_test", { image_base64: Buffer.from(png).toString("base64"), layout: threemf, mode: "backlit", mesh_text: block });
+    expect(a.isError).toBeFalsy();
+    const r = jsonAfter(textOf(a), "Full JSON:");
+    expect(Math.abs(r.bestOffset + 0.12)).toBeLessThanOrEqual(0.015);
+    expect(r.action.positionEndstopDelta).toBeGreaterThan(0);
+    expect(textOf(a)).toMatch(/position_endstop/);
+    expect(parseMeshText(r.mesh).points[0][0]).toBeCloseTo(parseMeshText(block).points[0][0] + r.action.correction, 5);
+    // A ladder layout is refused by the coarse analysis.
+    const wrong = await call(c, "analyze_coarse_test", { image_base64: Buffer.from(png).toString("base64"), layout: smallLayoutPath, mode: "backlit" });
+    expect(wrong.isError).toBe(true);
   });
 });

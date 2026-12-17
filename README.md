@@ -8,7 +8,7 @@ A local app for tuning a Klipper bed mesh by hand when the probe can't be truste
 
 It runs as a **local web UI** and as an **MCP server**, so an AI agent can run the same loop. Everything stays on your machine. Nothing is hosted.
 
-**New in 1.1: the ladder test.** One print measures the Z error of every bed zone in millimetres, so a full tuning takes at most three prints (see [Ladder test](#ladder-test-three-print-workflow)). **1.2** adds a binding frame (on by default) so the ladder peels off in one piece.
+**New in 1.1: the ladder test.** One print measures the Z error of every bed zone in millimetres, so a full tuning takes at most three prints (see [Ladder test](#ladder-test-three-print-workflow)). **1.2** adds a binding frame (on by default) so the ladder peels off in one piece. **1.4** makes the test prints fail-safe and adds a quick **coarse Z test** for when the global Z is off (see [Staged calibration](#staged-calibration-coarse--ladder--verify)).
 
 ## What the classifier looks for
 
@@ -64,6 +64,50 @@ Open the app and click **Photo fix** (or *Analyse a Test Print Photo*), then:
 5. Edit any delta, then **Copy** or download the corrected mesh, or open it in the grid editor.
 
 The existing grid editor, image overlay, Backlight mode and STL generator are all still there.
+
+## Staged calibration (coarse → ladder → verify)
+
+At most three prints. Each one finishes, at least partly, and gives a reference point even when the printer's global Z is badly off.
+
+| Print | Test | Time (245 mm bed, Vyper profile) | Use it when | Result |
+|---|---|---|---|---|
+| 1 | **Coarse Z test** (`generate_coarse_test`) | ~3 min | The global Z may be off: print head re-mounted or re-tightened, nozzle changed, a print that did not stick. Skip it when the last ladder or sheet was fine. | The global Z error (−0.30…+0.20 mm by default) and what to change: `position_endstop` or a uniform mesh shift |
+| 2 | **Ladder** (`generate_ladder_test`) | ~43 min | The global Z is within about ±0.05 mm. | Z error per bed zone → corrected mesh |
+| 3 | **Verify**: a uniform sheet (Photo fix) or a second ladder | 10–43 min | After applying the ladder's mesh. | The remaining small errors |
+
+Why: on 2026-12-17 a v1.3 ladder was printed right after the print head had been re-tightened. The nozzle sat more than 0.06 mm too high, so the high-offset patches did not stick, peeled, and were dragged around until the print turned to spaghetti and had to be cancelled at 49%. That print gave no data at all.
+
+### Coarse Z test
+
+- **Layout:** 11 independent patches of 18 mm, 5 mm apart (no frame), in the bed centre where the mesh error is smallest. Each is printed at one offset: −0.30, −0.25, … +0.20 mm, relative to the current Z (`offsets` changes them). The range is asymmetric on purpose: a nozzle that is too low still prints something that sticks, but one that is too high is what destroys prints.
+- **Print order:** from the lowest offset (most squish, most likely to stick) to the highest. A late failure can't destroy earlier data. The four corner patches are the four lowest offsets, so the outline the photo is registered on survives a nozzle that is too high. The front-left patch (the lowest) is missing its inner corner, which is the orientation fiducial.
+- **0.4 mm layer:** −0.30 mm below a 0.2 mm first layer would put the nozzle into the bed. The coarse test is one 0.4 mm layer instead, so the lowest patch is commanded at 0.10 mm. Slice it with *First layer height* = 0.4 for that project only. The offset that looks right is the same at any layer height: it's where the gap equals the layer the slicer planned.
+- **Slicing (OrcaSlicer, project-only settings, revert afterwards, never save presets):** First layer height 0.4, *Others → Special mode → Intra-layer order* = **As object list**. The 3MF lists the patches in print order and turns brims off. On the Vyper profile the slice takes **2 min 47 s** and 1.8 g. The travel hop adds a few seconds.
+- **`prepare_ladder_gcode`** is always fail-safe for the coarse test. It refuses a slice in another order or at another first-layer height.
+- **Photo:** either peel the patches and lay them on a bright screen (Backlight mode) in their printed arrangement, front row at the bottom (corners are found automatically, and a photo rotated 180° or mirrored is corrected by the fiducial), or take a photo or camera snapshot of the bed and pass the corners of the block (the outer corners of the four corner patches).
+- **`analyze_coarse_test`** reads each patch in its whole cell, so a patch laid down a few mm off still counts:
+  - **missing:** less than 30% of the patch is left;
+  - **partial:** less than 75% is left;
+  - **gaps:** the background shows through;
+  - **ridges:** thicker plastic.
+
+  Missing and partial patches are read as *too high*. The offset where the monotone fit crosses zero is the global correction, with a confidence. It returns the action:
+  - `[stepper_z] position_endstop` by −correction (raising `position_endstop` lowers the nozzle);
+  - or the mesh shifted by +correction (pass `mesh_text`; apply with `apply_mesh`);
+  - or `SET_GCODE_OFFSET Z_ADJUST` for a quick check.
+
+  Under ±0.025 mm: no change, go on with the ladder. If even the lowest patch is too high, the result is `out_of_range` with a lower bound: apply it and repeat the coarse test.
+- **When automatic corners are refused:** auto corners need the four corner patches (the four lowest offsets) and the fiducial. If one is missing, the outline does not match the block, or the photo is rotated 90° without `rotation`, the result is *uncertain* with no action: pass the block's corners instead. A missing or torn patch counts as too high only above every patch that reads right or too close. Below one, the nozzle was too *close*: nothing came out, or the patch welded to the bed and tore. Such patches are left out, so a too-close nozzle is never read as too high.
+- **If the nozzle may already be too low:** the −0.30 patch is commanded 0.10 mm above the bed, so a nozzle that is already more than 0.10 mm too low scrapes the bed on that first patch. Shift the range up in that case, e.g. `offsets: [-0.1, -0.05, …, 0.3]`; it allows offsets up to ±0.30.
+
+### Fail-safe ladder (1.4)
+
+- **Print order:** the 3MF lists the ladder's objects in ascending offset (all −0.06 patches, then −0.02, the frame at 0, then +0.02, then +0.06; zones in a serpentine within each offset). With *Intra-layer order = As object list* the patches most likely to stick print first. The Latin squares, and with them the de-confounding of tilt and offset, are unchanged: only the order of printing changed, not where each offset sits. The order is global, not just per zone, which is stronger: every low patch on the bed is done before any high one starts.
+- **Travel hop:** `prepare_ladder_gcode` with `fail_safe` (on by default) runs every travel between objects 1 mm (`hop`) above the highest offset, so a patch that peeled and curled up isn't caught and dragged. The Vyper profile's own z-hop is 0. Travels are lifted, not routed around printed patches: a patch curled up by more than the hop can still be hit (`hop` goes up to 3 mm). Travels inside one object (the frame) keep the slicer's own moves. It refuses a slice that isn't in ascending order. A 3MF from v1.3 or older lists the objects in another order, so generate it again. `fail_safe: false` restores the v1.3 behaviour.
+- **Web UI:** the browser ladder page still prepares G-code without the fail-safe hop or order check, and has no coarse test. Use the MCP tools for the staged workflow.
+- **Print time:** Orca estimates 41 min 32 s (v1.3: 40 min 42 s). The hop adds about 616 mm of Z travel in ~580 short moves, roughly 1.5–2.5 min depending on `max_z_velocity`, so about 43–44 min in total.
+- **Missing patches:** a patch that is gone (peeled, never stuck) shows the bare screen. It is read as *too high* only when no other patch of the same offset in that zone could be read (a patch read directly is better evidence than one that was lost), and no higher patch in the zone reads right or too close. A very thin too-close patch is see-through and looks missing, and on the real photo #12 two do; those must not count as too high. If the fiducial patch is missing, automatic corners cannot orient the sheet, so every zone is uncertain: pass the corners, which are then trusted as given. Zones that can be read still give a correction (tested with 40% of the patches missing).
+- **Global shift:** if at least two zones are readable and at least 60% of them lie beyond the ladder on the same side, the analysis returns `globalShift` ("too high everywhere by at least 0.06 mm", plus the `position_endstop` change) and **no** local mesh: deltas are 0 and the mesh is unchanged. A mesh clamped at the ladder's end would be distorted. Fix the global Z (coarse test), then print the ladder again.
 
 ## Ladder test (three-print workflow)
 
@@ -158,8 +202,10 @@ Claude Desktop, Cursor, or any client with a JSON config:
 | `correct_mesh(mesh_text, image_path \| image_base64, mode, corners?, rotation?, flip?, session?, max_delta?, mm_per_unit?)` | Corrected `[bed_mesh]` block, delta grid, per-cell class and confidence, and the path of an annotated PNG (also attached as an image) |
 | `get_history(session)` | Stored iterations (and ladder analyses) of a session |
 | `generate_ladder_test(bed_x, bed_y, zones_x?, zones_y?, offsets?, patch_size?, layer_height?, gap?, margin?, frame?, band?, strip?, rib?, out_dir?)` | Writes the ladder 3MF (one named object per patch, plus the binding frame `L_frame` unless `frame: false`) and its layout JSON |
-| `prepare_ladder_gcode(gcode_path, layout, out_path?)` | Writes a **new** G-code file with per-patch `SET_GCODE_OFFSET Z_ADJUST=… MOVE=1` lines. Fails and writes nothing when labels are missing, an object is unknown, the layout does not match, the offsets would not return to 0, or any \|offset\| > 0.20 mm. Does not upload or start anything |
-| `analyze_ladder(image_path \| image_base64, layout, mesh_text, corners?, max_delta?, session?)` | Per-zone error (plane fit, confidence, out-of-range direction), mesh delta grid, corrected mesh and annotated PNG; clamp ±0.15 mm by default (max 0.20) |
+| `generate_coarse_test(bed_x, bed_y, offsets?, layer_height?, patch_size?, gap?, out_dir?)` | Writes the coarse Z test 3MF (one object per offset, in print order) and its layout JSON |
+| `analyze_coarse_test(image_path \| image_base64, layout, mode, mesh_text?, corners?, rotation?, flip?)` | Global Z correction (best offset, status, confidence), the `position_endstop` change, the shifted mesh, per-patch state and an annotated PNG |
+| `prepare_ladder_gcode(gcode_path, layout, out_path?, fail_safe?, hop?)` | Writes a **new** G-code file with per-patch `SET_GCODE_OFFSET Z_ADJUST=… MOVE=1` lines, for the ladder or the coarse test. `fail_safe` (default true, always on for the coarse test): travel hop (default 1 mm) above the highest offset, and ascending print order required. Fails and writes nothing when labels are missing, an object is unknown, the layout does not match, the order is wrong in fail-safe mode, the offsets would not return to 0, or any \|offset\| exceeds 0.20 mm (0.30 for the coarse test). Does not upload or start anything |
+| `analyze_ladder(image_path \| image_base64, layout, mesh_text, corners?, max_delta?, session?)` | Per-zone error (plane fit, confidence, out-of-range direction), mesh delta grid, corrected mesh and annotated PNG; clamp ±0.15 mm by default (max 0.20). Missing patches are read as too high; a global shift is reported instead of a local mesh |
 | `printer_status` * | Read-only Klipper state, print state and loaded mesh profile |
 | `get_mesh(profile?)` * | Read-only: the `[bed_mesh]` block from `printer.cfg` via the Moonraker file API |
 | `capture_bed` * | Only when idle. Runs `G28`, `G90`, `G1 Z150 F600`, `G1 X-3 Y135 F6000`, `M400`, then saves a webcam snapshot |

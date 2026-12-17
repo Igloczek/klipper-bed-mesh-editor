@@ -42,9 +42,38 @@
  * and a second line-by-line pass over the output (sharing only the line classifier) re-checks every extrusion, other
  * command and travel before the result is returned.
  */
+import { COARSE_MAX_OFFSET, parseCoarseName, type CoarseLayout } from "./coarse";
 import { FRAME_NAME, LADDER_MAX_OFFSET, LADDER_MIN_CLEARANCE, parsePatchName, type LadderLayout } from "./layout";
 
 export const LADDER_TAG = "; klipper-bed-mesh ladder";
+
+/** A layout whose objects get per-object Z offsets: the fine ladder or the coarse Z test. */
+export type OffsetLayout = LadderLayout | CoarseLayout;
+
+/** Default extra travel height (mm above the highest offset) in fail-safe mode. */
+export const FAIL_SAFE_HOP = 1;
+/** Largest travel hop accepted, mm. */
+export const MAX_HOP = 3;
+
+export interface PrepareOptions {
+  /**
+   * Fail-safe mode (always on for the coarse test): every travel between
+   * objects runs `hop` mm above the highest offset (so a patch that peeled and
+   * curled up is not caught and dragged), and the patches must be printed in
+   * ascending order of offset (OrcaSlicer: Others > Intra-layer order = "As
+   * object list"; the generated 3MF lists the objects in that order), so the
+   * patches most likely to stick come first and a late failure cannot destroy
+   * earlier data.
+   */
+  failSafe?: boolean;
+  /** Extra travel height in fail-safe mode, mm (default FAIL_SAFE_HOP). */
+  hop?: number;
+}
+
+/** Largest |offset| a layout may use. */
+function maxOffsetOf(layout: OffsetLayout) {
+  return layout.kind === "klipper-bed-mesh-coarse" ? COARSE_MAX_OFFSET : LADDER_MAX_OFFSET;
+}
 
 export type LabelFormat = "exclude_object" | "comment";
 
@@ -71,6 +100,12 @@ export interface PrepareResult {
   resetBeforeEndGcode: boolean;
   /** Labelled segments of the binding frame (L_frame) found, printed at offset 0 (0: the layout has no frame). */
   frameSegments: number;
+  /** Fail-safe mode: travel hop and ascending print order checked. */
+  failSafe: boolean;
+  /** Extra travel height above the highest offset, mm (0 unless fail-safe). */
+  hop: number;
+  /** Patch names in the order they are first printed. */
+  printOrder: string[];
 }
 
 const EXCL_START = /^\s*EXCLUDE_OBJECT_START\s+NAME=(?:"([^"]*)"|'([^']*)'|(\S+))/i;
@@ -246,7 +281,12 @@ function findSegments(lines: string[]): { format: LabelFormat; segments: Segment
  * an object is unknown, the layout does not match the G-code, an offset is out
  * of range, or the offsets would not return to exactly 0.
  */
-export function prepareLadderGcode(gcode: string, layout: LadderLayout): PrepareResult {
+export function prepareLadderGcode(gcode: string, layout: OffsetLayout, opts: PrepareOptions = {}): PrepareResult {
+  const coarse = layout.kind === "klipper-bed-mesh-coarse";
+  const failSafe = coarse || !!opts.failSafe;
+  const hopMm = failSafe ? (opts.hop ?? FAIL_SAFE_HOP) : 0;
+  if (!(hopMm >= 0 && hopMm <= MAX_HOP)) throw new Error(`hop must be in [0, ${MAX_HOP}] mm (got ${opts.hop})`);
+  const maxOffset = maxOffsetOf(layout);
   if (gcode.includes(LADDER_TAG)) throw new Error("This G-code already has ladder offsets injected; use the slicer's original output");
   const eol = gcode.includes("\r\n") ? "\r\n" : "\n";
   const lines = gcode.split("\n").map((l) => (l.endsWith("\r") ? l.slice(0, -1) : l));
@@ -257,7 +297,7 @@ export function prepareLadderGcode(gcode: string, layout: LadderLayout): Prepare
     );
   }
 
-  const byName = new Map(layout.patches.map((s) => [s.name.toUpperCase(), s]));
+  const byName = new Map<string, { name: string; offset: number }>(layout.patches.map((s) => [s.name.toUpperCase(), s]));
   // The binding frame is printed at offset 0, like a brim: its own label, never a patch.
   const frameKey = layout.frame ? FRAME_NAME.toUpperCase() : null;
   const isFrame = (n: string) => frameKey !== null && normalizeLabel(n) === frameKey;
@@ -274,14 +314,26 @@ export function prepareLadderGcode(gcode: string, layout: LadderLayout): Prepare
       `Layout does not match the G-code: ${missing.length} patch(es) were not printed (${missing.slice(0, 10).join(", ")}${missing.length > 10 ? ", …" : ""}). Slice the unmodified ladder 3MF.`,
     );
   }
-  for (const s of layout.patches) {
-    const decoded = parsePatchName(s.name);
-    if (!decoded || decoded.zx !== s.zx || decoded.zy !== s.zy || decoded.i !== s.i || decoded.j !== s.j || um(decoded.offset) !== um(s.offset)) {
-      throw new Error(`Layout patch "${s.name}" does not match its zone/position/offset`);
+  if (layout.kind === "klipper-bed-mesh-coarse") {
+    for (const s of layout.patches) {
+      const decoded = parseCoarseName(s.name);
+      if (!decoded || decoded.rank !== s.rank || um(decoded.offset) !== um(s.offset)) throw new Error(`Layout patch "${s.name}" does not match its rank/offset`);
     }
-    if (Math.abs(s.offset) > LADDER_MAX_OFFSET + 1e-9) throw new Error(`Patch ${s.name}: |offset| ${s.offset} exceeds ${LADDER_MAX_OFFSET} mm`);
+  } else {
+    for (const s of layout.patches) {
+      const decoded = parsePatchName(s.name);
+      if (!decoded || decoded.zx !== s.zx || decoded.zy !== s.zy || decoded.i !== s.i || decoded.j !== s.j || um(decoded.offset) !== um(s.offset)) {
+        throw new Error(`Layout patch "${s.name}" does not match its zone/position/offset`);
+      }
+    }
   }
-  const lift = Math.max(0, ...layout.patches.map((p) => um(p.offset)));
+  for (const s of layout.patches) {
+    if (Math.abs(s.offset) > maxOffset + 1e-9) throw new Error(`Patch ${s.name}: |offset| ${s.offset} exceeds ${maxOffset} mm`);
+  }
+  /** Highest offset (≥ 0): what the nozzle must clear over the patches. */
+  const offsetLift = Math.max(0, ...layout.patches.map((p) => um(p.offset)));
+  /** Travel height: the highest offset, plus the fail-safe hop. */
+  const lift = offsetLift + um(hopMm);
   const minOffset = Math.min(...layout.patches.map((p) => um(p.offset)));
 
   // Classify every line; segment occurrence per line (-1 outside any label).
@@ -335,6 +387,38 @@ export function prepareLadderGcode(gcode: string, layout: LadderLayout): Prepare
     if (OFFSET_CMD.test(lines[i]) || (kinds[i] === "other" && /^\s*G92\b/i.test(lines[i]))) {
       throw new Error(
         `Line ${i + 1}: "${lines[i].trim()}" changes the G-code offset or position during the ladder; remove it from the slicer's G-code (custom/end G-code) and slice again`,
+      );
+    }
+  }
+  // Fail-safe: patches printed in ascending order of offset (the frame, at 0, in its place among them).
+  const printOrder: string[] = [];
+  {
+    const seen = new Set<string>();
+    let prevOff = -Infinity;
+    let prevName = "";
+    for (const seg of segments) {
+      const key = normalizeLabel(seg.name);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const off = isFrame(seg.name) ? 0 : um(byName.get(key)!.offset);
+      if (!isFrame(seg.name)) printOrder.push(byName.get(key)!.name);
+      if (failSafe && off < prevOff) {
+        throw new Error(
+          `Fail-safe order: ${seg.name} (offset ${fmtUm(off)} mm) is printed after ${prevName} (offset ${fmtUm(prevOff)} mm). The patches must print from the lowest offset to the highest: in OrcaSlicer set Others > Special mode > Intra-layer order (print_order) to "As object list" for this project (the generated 3MF lists the objects in that order), slice again${coarse ? "" : ", or pass fail_safe: false"}. A 3MF from v1.3 or older lists the objects in another order: generate it again first.`,
+        );
+      }
+      prevOff = off;
+      prevName = seg.name;
+    }
+  }
+  // Coarse test: one layer, sliced at the layout's layer height (its offsets assume it).
+  if (coarse) {
+    const zs = new Set<number>();
+    for (let i = 0; i < lines.length; i++) if (kinds[i] === "extrude" && segOf[i] >= 0 && zNom[i] === zNom[i]) zs.add(um(zNom[i]));
+    if (zs.size > 1) throw new Error(`The coarse test must be one layer, but its patches print at ${zs.size} heights; slice with First layer height = ${layout.params.layerHeight} mm (Quality > Layer height)`);
+    if (firstLayerZ === null || Math.abs(um(firstLayerZ) - um(layout.params.layerHeight)) > 10) {
+      throw new Error(
+        `The coarse test was generated for a ${layout.params.layerHeight} mm first layer, but the G-code prints it at ${firstLayerZ ?? "?"} mm: set First layer height (initial_layer_print_height) to ${layout.params.layerHeight} for this project, slice again (and revert it afterwards)`,
       );
     }
   }
@@ -448,7 +532,7 @@ export function prepareLadderGcode(gcode: string, layout: LadderLayout): Prepare
    * needs no lift.
    */
   const clearsAll = (i: number, at: number) =>
-    !Number.isNaN(zNom[i]) && um(zNom[i]) + at >= patchTopBefore[i] + clearMarginUm(lift) && um(zNom[i]) + at >= otherTopBefore[i];
+    !Number.isNaN(zNom[i]) && um(zNom[i]) + at >= patchTopBefore[i] + clearMarginUm(offsetLift) && um(zNom[i]) + at >= otherTopBefore[i];
   let prev: Constraint = { i: -1, value: 0, seg: -1 };
   let patchSeen = false;
   /** Height of the last thing printed (nothing yet: -Infinity). */
@@ -556,7 +640,7 @@ export function prepareLadderGcode(gcode: string, layout: LadderLayout): Prepare
   // Header: what was done, and what to do after a cancelled print.
   const head = inserts.get(0) ?? [];
   head.unshift(
-    `${LADDER_TAG}: per-patch SET_GCODE_OFFSET Z_ADJUST lines (relative, sum 0). If this print is cancelled, the adjustment in effect stays active: run SET_GCODE_OFFSET Z=<your usual offset> (normally 0) or FIRMWARE_RESTART before the next print. ${endReset >= 0 ? "The adjustment is back to 0 (no move) before the end G-code." : "The end G-code runs at the lift and the final reset is the last line (" + (endCmdFound ? "an absolute Z move below the highest patch's Z + the lift follows the last patch" : "no command follows the last patch") + "): if your end G-code/PRINT_END sets an absolute SET_GCODE_OFFSET Z=, run SET_GCODE_OFFSET Z=<your usual offset> after the print."}`,
+    `${LADDER_TAG}: per-patch SET_GCODE_OFFSET Z_ADJUST lines (relative, sum 0)${failSafe ? `; fail-safe: travels between objects ${fmtUm(lift)} mm above the base (${fmtUm(um(hopMm))} mm over the highest offset), patches in ascending offset order` : ""}. If this print is cancelled, the adjustment in effect stays active: run SET_GCODE_OFFSET Z=<your usual offset> (normally 0) or FIRMWARE_RESTART before the next print. ${endReset >= 0 ? "The adjustment is back to 0 (no move) before the end G-code." : "The end G-code runs at the lift and the final reset is the last line (" + (endCmdFound ? "an absolute Z move below the highest patch's Z + the lift follows the last patch" : "no command follows the last patch") + "): if your end G-code/PRINT_END sets an absolute SET_GCODE_OFFSET Z=, run SET_GCODE_OFFSET Z=<your usual offset> after the print."}`,
   );
   inserts.set(0, head);
 
@@ -574,7 +658,7 @@ export function prepareLadderGcode(gcode: string, layout: LadderLayout): Prepare
     .filter((l) => !l.includes(LADDER_TAG))
     .join(eol);
   if (stripped !== gcode) throw new Error("Internal check failed: injection changed lines other than its own");
-  checkSimulation(result, layout, format, lift);
+  checkSimulation(result, layout, format, lift, offsetLift);
 
   const objects = layout.patches.map((s) => ({ name: s.name, offset: s.offset, segments: counts.get(s.name.toUpperCase()) ?? 0 }));
   return {
@@ -587,6 +671,9 @@ export function prepareLadderGcode(gcode: string, layout: LadderLayout): Prepare
     firstLayerZ,
     resetBeforeEndGcode: endReset >= 0,
     frameSegments: frameKey ? (counts.get(frameKey) ?? 0) : 0,
+    failSafe,
+    hop: hopMm,
+    printOrder,
   };
 }
 
@@ -613,11 +700,11 @@ function movesXY(line: string) {
   return /^\s*G0*[0-3](?![0-9])/i.test(code) && /[XYIJR]\s*[-+.\d]/i.test(code.replace(/^\s*G0*[0-3]/i, ""));
 }
 
-export function checkSimulation(gcode: string, layout: LadderLayout, format: LabelFormat, liftUm: number) {
+export function checkSimulation(gcode: string, layout: OffsetLayout, format: LabelFormat, liftUm: number, offsetLiftUm = liftUm) {
   const byName = new Map(layout.patches.map((s) => [s.name.toUpperCase(), um(s.offset)]));
   const frameKey = layout.frame ? FRAME_NAME.toUpperCase() : null;
-  const maxUm = um(LADDER_MAX_OFFSET);
-  if (liftUm > maxUm || liftUm < 0) throw new Error("lift exceeds the limit");
+  const maxUm = um(maxOffsetOf(layout));
+  if (offsetLiftUm > maxUm || offsetLiftUm < 0 || liftUm < offsetLiftUm || liftUm > offsetLiftUm + um(MAX_HOP)) throw new Error("lift exceeds the limit");
   const cls = new LineClassifier();
   let cur = 0;
   let inside: { value: number; occ: number } | null = null;
@@ -640,7 +727,7 @@ export function checkSimulation(gcode: string, layout: LadderLayout, format: Lab
   let curAtLabel = 0;
   /** Lowest nominal Z of the current line's move (see `zNom` in the planner). */
   let zLow: number | null = null;
-  const clears = () => zLow !== null && um(zLow) + cur >= patchTopUm + clearMarginUm(liftUm) && um(zLow) + cur >= otherTopUm;
+  const clears = () => zLow !== null && um(zLow) + cur >= patchTopUm + clearMarginUm(offsetLiftUm) && um(zLow) + cur >= otherTopUm;
   let n = 0;
   const fail = (msg: string, l: string) => {
     throw new Error(`Internal check failed: ${msg}: ${l}`);
@@ -661,7 +748,7 @@ export function checkSimulation(gcode: string, layout: LadderLayout, format: Lab
         fail("nozzle lowered in place below what was just printed (no travel away first)", l);
       }
       cur += d;
-      if (Math.abs(cur) > maxUm) throw new Error(`Cumulative Z_ADJUST would reach ${fmtUm(cur)} mm (limit ±${LADDER_MAX_OFFSET})`);
+      if (cur < -maxUm || cur > Math.max(maxUm, liftUm)) throw new Error(`Cumulative Z_ADJUST would reach ${fmtUm(cur)} mm (limit -${fmtUm(maxUm)}..+${fmtUm(Math.max(maxUm, liftUm))})`);
       continue;
     }
     const start = format === "exclude_object" ? EXCL_START.exec(l) : CMT_START.exec(l);
