@@ -185,8 +185,6 @@ describe("analyze_ladder on a synthetic backlit photo", () => {
   const defaultLayout = layout;
   // Smooth field plus a clear within-zone gradient in Y (0.0004 mm/mm = 0.024 mm across a zone).
   const field = (x: number, y: number) => 0.02 * Math.sin(x / 45) + 0.0004 * (y - 122) + 0.005;
-  const gradX = (x: number) => (0.02 * Math.cos(x / 45)) / 45;
-  const gradY = 0.0004;
   const step = 0.04;
   const LO = layout.params.offsets[0];
   const HI = layout.params.offsets[layout.params.offsets.length - 1];
@@ -201,14 +199,9 @@ describe("analyze_ladder on a synthetic backlit photo", () => {
       maxErr = Math.max(maxErr, Math.abs(field(zr.cx, zr.cy) - z.delta));
     }
     expect(maxErr).toBeLessThanOrEqual(step / 2);
-    // The within-zone gradient is recovered: on average close, and the Y slope has the right sign overall.
-    const gErr = r.zones.map((z) => {
-      const zr = layout.zones.find((q) => q.zx === z.zx && q.zy === z.zy)!;
-      return (Math.abs(z.gx - gradX(zr.cx)) + Math.abs(z.gy - gradY)) / 2;
-    });
-    expect(gErr.reduce((a, b) => a + b, 0) / gErr.length).toBeLessThan(0.00025);
-    expect(r.zones.filter((z) => z.gy > 0).length).toBeGreaterThanOrEqual(Math.ceil(0.75 * r.zones.length));
-    expect(r.zones.reduce((a, z) => a + z.gy, 0) / r.zones.length).toBeGreaterThan(0.0002);
+    // v1.5.4 texture reading: one value per zone (per-offset medians carry no position); the
+    // within-zone slope comes only from blending neighbouring zones (zonesToMesh).
+    expect(r.zones.every((z) => !z.gradientFitted && z.gx === 0 && z.gy === 0)).toBe(true);
     // Mesh deltas follow the field (sign and size) at the mesh points.
     const truth = (r: number, c: number) => field((c / 15) * 244.95, (r / 15) * 244.95);
     expect(r.deltas[0][0]).toBeCloseTo(truth(0, 0), 1);
@@ -339,22 +332,26 @@ describe("analyze_ladder on a synthetic backlit photo", () => {
         cases.push(w);
       }
     for (const m of [5, 8]) cases.push({ frontLeft: { x: 260 + m * ppm, y: 1400 }, frontRight: { x: 1560 + m * ppm, y: 1380 }, backRight: { x: 1500 + m * ppm, y: 110 }, backLeft: { x: 300 + m * ppm, y: 90 } });
-    for (const w of cases) {
+    cases.forEach((w, k) => {
       const r = analyzeLadder({ image: img, layout, mesh, corners: w, annotate: false });
       expect(r.globalShift).toBeNull();
+      // The whole sheet 8 mm off (the last case: 40% of a patch) may misread by up to 0.03, never the sign.
+      const tol = k === cases.length - 1 ? 0.03 : step / 2;
       for (const z of r.zones) {
         if (z.status === "uncertain") continue;
         const zr = layout.zones.find((q) => q.zx === z.zx && q.zy === z.zy)!;
-        expect(Math.abs(field(zr.cx, zr.cy) - z.delta)).toBeLessThanOrEqual(step / 2);
+        const truth = field(zr.cx, zr.cy);
+        expect(Math.abs(truth - z.delta)).toBeLessThanOrEqual(tol);
+        if (Math.abs(truth) > 0.01 && Math.abs(z.delta) > 0.005) expect(Math.sign(z.delta)).toBe(Math.sign(truth));
       }
-    }
+    });
   });
 
   it("blurred, faint ribs with the corners 3 mm off are not taken for absent ribs (no fallback, no global shift)", () => {
     const sharp = renderLadderPhoto(layout, field);
     const W = sharp.width;
     const H = sharp.height;
-    const r0 = 3;
+    const r0 = 5;
     const tmp = new Float32Array(W * H * 3);
     for (let y = 0; y < H; y++)
       for (let x = 0; x < W; x++)
@@ -371,7 +368,7 @@ describe("analyze_ladder on a synthetic backlit photo", () => {
           let s = 0;
           let n = 0;
           for (let d = -r0; d <= r0; d++) if (y + d >= 0 && y + d < H) (s += tmp[((y + d) * W + x) * 3 + k]), n++;
-          img.data[(y * W + x) * 4 + k] = 128 + (s / n - 128) * 0.6;
+          img.data[(y * W + x) * 4 + k] = 128 + (s / n - 128) * 0.4;
         }
     const ppm = 1250 / (layout.sheet.x1 - layout.sheet.x0);
     for (const m of [2, 3, 4]) {
@@ -563,11 +560,22 @@ describe("analyze_ladder on a synthetic backlit photo", () => {
   });
 
   it("lower side: a nozzle too high everywhere", () => {
-    const img = renderLadderPhoto(layout, () => -0.15);
+    const img = renderLadderPhoto(layout, () => -0.1);
     const r = analyzeLadder({ image: img, layout, mesh, annotate: false });
-    expect(r.zones.every((z) => (z.direction ?? z.edge) === "lower" && z.delta <= LO + step / 4)).toBe(true);
+    // Unmerged lines saturate: a zone may be uncertain, never the other way.
+    expect(r.zones.filter((z) => z.status !== "uncertain").length).toBeGreaterThanOrEqual(5);
+    expect(r.zones.every((z) => z.status === "uncertain" || ((z.direction ?? z.edge) === "lower" && z.delta <= LO + step / 4))).toBe(true);
     expect(r.globalShift).toMatchObject({ direction: "lower", atLeast: LO });
     expect(r.deltas.flat().every((v) => v === 0)).toBe(true);
+  });
+
+  it("far too high everywhere (every patch equally gapped, none missing): uncertain, never a direction", () => {
+    // Every offset shows unmerged lines about equally: the smoothest is noise (v1.5.4 texture reading).
+    const img = renderLadderPhoto(layout, () => -0.15);
+    const r = analyzeLadder({ image: img, layout, mesh, annotate: false });
+    expect(r.zones.every((z) => z.status === "uncertain" || (z.direction ?? z.edge) === "lower")).toBe(true);
+    expect(r.globalShift?.direction).not.toBe("raise");
+    expect(r.deltas.flat().every((v) => v <= 0)).toBe(true);
   });
 
   it("clamps mesh deltas to max_delta and rejects a cap above 0.20", () => {
@@ -605,7 +613,7 @@ describe("analyze_ladder: non-square bed and unreadable zones (council review)",
     const z = r.zones.find((q) => q.zx === 2 && q.zy === 1)!;
     expect(z.status).toBe("uncertain");
     expect(z.delta).toBe(0);
-    expect(r.suggestion).toMatch(/could not be read|no clear defect at any offset/);
+    expect(r.suggestion).toMatch(/could not be read|look the same at every offset/);
     // The others still read about -0.05.
     const others = r.zones.filter((q) => q !== z);
     expect(others.every((q) => Math.abs(q.delta + 0.05) <= 0.04)).toBe(true);
@@ -626,7 +634,8 @@ describe("analyze_ladder: fail-safe (missing patches, global shift)", () => {
     expect(share).toBeLessThan(0.5);
     const r = analyzeLadder({ image: renderLadderPhoto(layout, field, { missing }), layout, mesh, annotate: false });
     expect(r.summary.missingPatches).toBe(layout.patches.filter(missing).length);
-    expect(r.zones.flatMap((z) => z.patches).filter((p) => p.missing).every((p) => p.score > 0)).toBe(true); // read as too high (or left out)
+    // Missing patches above a zone's answer read as too high (or are left out when a sibling was read).
+    for (const z of r.zones) if (z.status !== "uncertain") for (const p of z.patches.filter((q) => q.missing && q.offset > z.delta + 0.01)) expect(p.score).toBeGreaterThan(0);
     expect(r.globalShift).toBeNull();
     const readable = r.zones.filter((z) => z.status === "ok");
     expect(readable.length).toBeGreaterThanOrEqual(5);
@@ -656,9 +665,10 @@ describe("analyze_ladder: fail-safe (missing patches, global shift)", () => {
     for (const z of left) {
       expect(z.status).not.toBe("uncertain");
       expect(z.delta).toBeGreaterThan(0); // too close -> raise, never "too high"
-      expect(z.patches.filter((p) => p.missing).every((p) => p.ignored)).toBe(true);
+      // The see-through low patches are "not right" on the too-close side, never read as too high.
+      expect(z.patches.filter((p) => p.missing).every((p) => p.score < 0)).toBe(true);
     }
-    expect(r.suggestion).toMatch(/left out/);
+    expect(r.suggestion).toMatch(/count as "not right"/);
   });
 
   it("global shift needs only two readable zones (far off, most zones unreadable)", () => {

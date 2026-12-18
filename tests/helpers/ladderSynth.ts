@@ -1,9 +1,11 @@
 /**
  * Synthetic backlit photo of a printed ladder sheet (zones of touching patches,
  * with the binding frame when the layout has one: band and ribs two layers
- * thick, so darker against the screen), using the v1.0 feature
- * model: where the nozzle was too HIGH the layer has gaps (bright specks of
- * the screen shining through), where it was too CLOSE it has dark wavy ridges.
+ * thick, so darker against the screen). v1.5.4 texture model (from the real
+ * v1.5.3 print): the right patch is the smoothest. Too HIGH = extrusion lines
+ * that did not merge (bright gaps between them); too CLOSE = a thin film that
+ * leaks light too (brighter overall, mottled: the trap that inverted the
+ * v1.0 brightness scorer) with dark wavy ridges.
  *
  * `closeness(x, y)` is the true Z error field in mm: how much too close the
  * nozzle is at bed point (x, y), i.e. the mesh delta that would fix it. A
@@ -89,14 +91,23 @@ export function renderLadderPhoto(layout: LadderLayout, closeness: (x: number, y
           let f = 1;
           let leak = 0;
           if (err > 0) {
-            // Gaps: 0.3 mm cells that let the screen through.
-            const prob = Math.min(1, err / 0.1) * 0.08;
-            if (hash(Math.floor(p.x / 0.3), Math.floor(p.y / 0.3), seed + 7) < prob) leak = 0.85;
+            // Too high: the extrusion lines (along X, 0.45 mm pitch) come out narrower (the same volume
+            // over a taller gap) and do not merge: the screen shows between them, a gap fraction
+            // err / (0.2 + err) of the pitch, varying ±30% from one 2.5 mm stretch of line to the next.
+            const line = Math.floor(p.y / 0.45);
+            const along = p.y / 0.45 - line;
+            const g = Math.max(0, err / (0.2 + err) - 0.07) * (0.7 + 0.6 * hash(line, Math.floor(p.x / 2.5), seed + 7));
+            if (along < g) leak = 0.6;
           } else if (err < 0) {
-            // Ridges: dark wavy bands across the patch.
-            const amp = Math.min(1, -err / 0.1) * 0.6;
+            // Too close: a thin, over-squished film. It is translucent (brighter overall: the light leak
+            // that a brightness scorer misreads as gaps), mottled by the bed texture showing through,
+            // and ploughed into dark wavy ridges.
+            const e = Math.min(2.5, -err / 0.1);
+            leak = 0.15 * e;
+            const mott = hash(Math.floor(p.x / 0.35), Math.floor(p.y / 0.35), seed + 11);
+            if (mott > 0.85) leak += 0.15 * e;
             const wave = Math.sin((2 * Math.PI * p.y) / 1.6 + 0.8 * Math.sin((2 * Math.PI * p.x) / 9));
-            f = 1 - amp * Math.max(0, wave);
+            f = 1 - 0.3 * e * Math.max(0, wave);
           }
           col = sheet.map((v, i) => v * f * (1 - leak) + screen[i] * leak);
         }

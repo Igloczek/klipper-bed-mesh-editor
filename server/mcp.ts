@@ -414,14 +414,14 @@ export function createMcpServer(
       title: "Analyse a ladder test photo and correct the mesh",
       description: [
         "Step 3 of the ladder workflow. Photo of the peeled ladder sheet held BACKLIT against a white screen (Backlight mode). Finds the sheet, uses the fiducial for rotation/mirroring,",
-        "scores every patch (> 0 too high: gaps/light leaks; < 0 too close: ridges/ploughing; ~0 smooth) and fits, per zone, a plane e0 + gx·dx + gy·dy such that every patch's score is one monotone function of (offset − plane):",
-        "e0 is where it crosses 0, (gx, gy) the in-zone gradient (falls back to a flat zone when there is too little contrast).",
+        "reads every patch's extrusion-line texture (v1.5.4): the right offset is the SMOOTHEST one; too high shows unmerged lines with the screen between them, too close a thin over-squished film (it leaks light too: brightness alone is NOT a sign of too high) with ridges. Per zone the per-offset median texture is fitted with one minimum (V-refined between offsets): that offset is the zone's delta; offsets whose patches are all missing count as rougher than anything read; the smoothest patches must be solid plastic.",
+        "One value per zone (no in-zone gradient; neighbouring zones are blended). A zone where every offset is about equally rough (a rise under ~1.4×) is uncertain: the nozzle may be far off, run the coarse test.",
         "Sign convention: if a patch printed at offset o looks right, the nozzle there is too close by o, so the mesh delta is +o (positive raises the nozzle).",
-        "Zones with no crossing inside the ladder are reported 'out_of_range' with a direction (and get the ladder's limit); a wider ladder is then suggested. Zones that cannot be read (too little contrast) are 'uncertain' and get no correction.",
+        "Zones whose smoothest offset is the ladder's end, with a clear step down to it, are reported 'out_of_range' with a direction (and get the ladder's limit); a wider ladder is then suggested. Zones that cannot be read (too little contrast) are 'uncertain' and get no correction.",
         `The zone planes are blended continuously onto the mesh points, clamped to ±max_delta (default ${LADDER_DEFAULT_MAX_DELTA}, max ${LADDER_MAX_DELTA_CAP}) and rounded to 0.005 mm.`,
         "Returns the corrected mesh, the delta grid, per-zone delta/confidence/status and an annotated PNG (also attached). The mesh must be the one that was loaded when the ladder was printed.",
         "To apply: apply_mesh(mesh_text, max_delta) — ladder corrections can exceed apply_mesh's default 0.10 limit.",
-        "Fail-safe reading: a patch that is missing or detached (peeled off, never stuck) is read as too high when no other patch of its offset in the zone could be read; zones that can be read still give a correction.",
+        "Fail-safe reading: a patch that is missing, detached or see-through counts as 'not right' at its offset (too high or too close, the texture of the other offsets decides which) when no other patch of its offset in the zone could be read; zones that can be read still give a correction.",
         "Global shift: when most readable zones lie beyond the ladder on the same side, the printer's global Z is off: globalShift is returned (at least how much, and the position_endstop change), with NO local correction (deltas 0, mesh unchanged); fix the global Z (coarse test) and print the ladder again.",
       ].join(" "),
       inputSchema: {

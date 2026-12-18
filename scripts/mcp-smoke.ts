@@ -106,7 +106,7 @@ const prepared = readFileSync(join(work, "small.ladder.gcode"), "utf8");
 const applied = prepared.split("\n").filter((l) => l.includes(LADDER_TAG) && / offset /.test(l));
 for (const p of small.patches) {
   const line = applied.find((l) => l.includes(` ${p.name} offset`));
-  assert(line && Math.abs(Number(/ offset (\S+)$/.exec(line)![1]) - p.offset) < 1e-9, `${p.name} got its offset`);
+  assert(line && Math.abs(Number(/ offset (-?[\d.]+)/.exec(line)![1]) - p.offset) < 1e-9, `${p.name} got its offset`);
 }
 assert(verifyLadderOffsets(prepared) === 0, "cumulative Z_ADJUST returns to 0");
 console.log(`prepare_ladder_gcode: ${Math.round(performance.now() - t)} ms, ${applied.length} patches`);

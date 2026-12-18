@@ -1,20 +1,24 @@
 /**
  * Ladder photo analysis (pure): backlit photo of a printed ladder sheet ->
- * per-zone Z error (a plane per zone) -> corrected mesh.
+ * per-zone Z error -> corrected mesh.
  *
  * Sign convention (unit-tested): a patch printed with Z offset `o` (positive
  * raises the nozzle) that looks perfect means the nozzle there is too close by
  * `o`, so the mesh delta there is `+o` (a positive mesh delta also raises the
  * nozzle). Patch scores are signed the other way round from the uniform-sheet
- * classifier: > 0 = too HIGH (gaps, light leaks), < 0 = too CLOSE (ridges,
- * ploughing).
+ * classifier: > 0 = too HIGH, < 0 = too CLOSE.
  *
- * Model per zone: the local Z error is a plane e(x, y) = e0 + gx·dx + gy·dy
- * (dx, dy = mm from the zone centre) and a patch's score is a monotone
- * function of (offset − e(x, y)). The gradient (gx, gy) is the one under which
- * the 25 patch scores are best explained by a single non-decreasing curve
- * (isotonic least squares, mildly regularised toward 0); e0 is where that
- * curve crosses zero. Too little contrast -> gradient 0 (zone mean).
+ * Reading (v1.5.4, textureZone): the right offset is the SMOOTHEST one. Each
+ * patch's extrusion-line texture (windowTexture) rises on both sides of it: too
+ * high = unmerged lines with the screen between them, too close = a thin,
+ * over-squished film with ridges. Brightness is not used for the decision: a
+ * thin too-close patch leaks light like a gapped one (the v1.5.3 print: the
+ * brightness scorer said "too HIGH, position_endstop +0.06" for a nozzle that
+ * was too close). Per zone: per-offset medians of log texture, one-minimum
+ * fit, V refinement, no in-zone gradient (zones are blended by zonesToMesh).
+ * The old gap/ridge features are kept per patch as diagnostics and for the
+ * uniform-sheet mm/unit calibration (ladderMmPerUnit). zoneCrossing/fitZone
+ * (the v1.0 signed-score model) remain for their unit tests only.
  */
 import type { BedMesh } from "@/types/mesh";
 import { serializeMesh } from "@/utils/meshParser";
@@ -45,8 +49,17 @@ export interface PatchScore {
   /** Row (0 = front) and column (0 = left) in the zone. */
   i: number;
   j: number;
-  /** > 0 too high (gaps), < 0 too close (ridges). */
+  /**
+   * Signed reading relative to the zone's answer: > 0 too high (above the smoothest offset), < 0 too
+   * close (below it); the size is how much rougher than the zone's smoothest level the patch is
+   * (log texture / log LADDER_FULL_RISE). 0 = as smooth as the best patch.
+   */
   score: number;
+  /** Extrusion-line texture, % of the photo's plastic brightness level (v1.5.4: the reading). */
+  texture?: number;
+  /** Window brightness between the plastic (0) and the screen (1) level: a see-through film reads high. */
+  level?: number;
+  /** v1.0 brightness features, diagnostics only (a thin over-squished patch leaks light too). */
   gap: number;
   ridge: number;
   /** The patch is gone (peeled off or never stuck): read as too high (score MISSING_SCORE). */
@@ -659,6 +672,7 @@ export function patchScores(rect: RgbaImage, layout: LadderLayout, shift: ShiftF
   // of the window medians: most patches are present) and the screen level (the
   // brightest pixels); a window mostly brighter than halfway is empty.
   const missing = missingWindows(L, S, windows);
+  const stats = windowStats(L, S, windows);
   windows.forEach((wdw, idx) => {
     if (missing[idx]) return; // an empty window must not set the background or the median of the others
     for (let y = wdw.y0; y < wdw.y1; y++) mask.fill(1, y * S + wdw.x0, y * S + wdw.x1);
@@ -721,15 +735,27 @@ export function patchScores(rect: RgbaImage, layout: LadderLayout, shift: ShiftF
     // A few stray bright pixels (dust, glare) are not a gap.
     const gap = Math.max(0, f.speck - 0.3) / 3;
     const ridge = Math.max(0, f.mid - base - RIDGE_TEXTURE_MARGIN) / 0.8;
-    return { name: s.name, offset: s.offset, i: s.i, j: s.j, score: round3(gap - ridge), gap: round3(gap), ridge: round3(ridge) };
+    const texture = windowTexture(L, S, windows[idx], pxPerMm, stats.plastic > 0 ? stats.plastic : stats.medians[idx]);
+    const level = stats.lit ? (stats.medians[idx] - stats.plastic) / Math.max(1, stats.screen - stats.plastic) : 0;
+    return {
+      name: s.name,
+      offset: s.offset,
+      i: s.i,
+      j: s.j,
+      score: 0, // set by the zone reading (textureZone)
+      ...(texture === null ? {} : { texture: round3(texture) }),
+      level: round3(level),
+      gap: round3(gap),
+      ridge: round3(ridge),
+    };
   });
 }
 
 /** A window is empty when more than this share of its pixels is closer to the screen than to the plastic. */
 const MISSING_SHARE = 0.6;
 
-/** Windows that show (mostly) bare screen: the patch is missing. */
-export function missingWindows(L: Float32Array, S: number, windows: { x0: number; x1: number; y0: number; y1: number }[]): boolean[] {
+/** Window medians, the plastic level (25th percentile of the medians) and the screen level (brightest pixels). */
+function windowStats(L: Float32Array, S: number, windows: { x0: number; x1: number; y0: number; y1: number }[]) {
   const medians: number[] = [];
   const all: number[] = [];
   for (const w of windows) {
@@ -739,13 +765,19 @@ export function missingWindows(L: Float32Array, S: number, windows: { x0: number
     medians.push(v.length ? v[v.length >> 1] : 0);
     for (let i = 0; i < v.length; i += 3) all.push(v[i]);
   }
-  if (!all.length) return windows.map(() => false);
+  if (!all.length) return { medians, plastic: 0, screen: 0, lit: false };
   all.sort((a, b) => a - b);
   const sortedMed = [...medians].sort((a, b) => a - b);
   const plastic = sortedMed[Math.floor(sortedMed.length * 0.25)];
   const screen = all[Math.min(all.length - 1, Math.floor(all.length * 0.995))];
   // No clearly brighter screen in view: nothing is missing.
-  if (!(screen > plastic * 1.15 + 8)) return windows.map(() => false);
+  return { medians, plastic, screen, lit: screen > plastic * 1.15 + 8 };
+}
+
+/** Windows that show (mostly) bare screen: the patch is missing. */
+export function missingWindows(L: Float32Array, S: number, windows: { x0: number; x1: number; y0: number; y1: number }[]): boolean[] {
+  const { plastic, screen, lit } = windowStats(L, S, windows);
+  if (!lit) return windows.map(() => false);
   const half = (plastic + screen) / 2;
   return windows.map((w) => {
     let n = 0;
@@ -758,6 +790,60 @@ export function missingWindows(L: Float32Array, S: number, windows: { x0: number
     return n > 0 && bright / n > MISSING_SHARE;
   });
 }
+
+/**
+ * Extrusion-line texture of a window: band-pass (TEXTURE_FINE_MM … TEXTURE_COARSE_MM) RMS of brightness
+ * profiles taken across and along the rows of the rectified image (the ladder's patches are printed with
+ * their lines along X, i.e. along the rows), each averaged over TEXTURE_STRIP_MM, as % of `level` (the
+ * photo's plastic brightness: a mostly see-through gappy patch must not look smooth by being bright). Both failure modes are rough: too high = lines that did not merge (the screen shows between
+ * them), too close = squish ridges/grooves and a thin film that shows the bed's texture; the right patch
+ * is the smoothest (the coarse test's principle, coarseAnalyze.ts). Brightness alone is not used: a thin
+ * over-squished patch leaks as much light as a gapped one (v1.5.3 print, photo B).
+ */
+export function windowTexture(L: Float32Array, S: number, w: { x0: number; x1: number; y0: number; y1: number }, pxPerMm: number, level: number): number | null {
+  const lp = Math.max(0, Math.round(TEXTURE_FINE_MM * pxPerMm));
+  const hp = Math.max(1, Math.round(TEXTURE_COARSE_MM * pxPerMm));
+  const sw = Math.max(2, Math.round(TEXTURE_STRIP_MM * pxPerMm));
+  const W = w.x1 - w.x0;
+  const H = w.y1 - w.y0;
+  if (Math.min(W, H) < Math.max(4 * hp, sw) || !(level > 0)) return null;
+  // Band-pass energy of 1-D profiles: `across` = along the image's columns (profiles across lines along X).
+  const energy = (across: boolean) => {
+    const len = across ? H : W;
+    const prof = new Float64Array(len);
+    const pre = new Float64Array(len + 1);
+    const avg = (i: number, r: number) => {
+      const a = Math.max(0, i - r);
+      const b = Math.min(len - 1, i + r);
+      return (pre[b + 1] - pre[a]) / (b - a + 1);
+    };
+    let e = 0;
+    let k = 0;
+    for (let s0 = 0; s0 + sw <= (across ? W : H); s0 += sw) {
+      for (let i = 0; i < len; i++) {
+        let t = 0;
+        for (let j = s0; j < s0 + sw; j++) t += across ? L[(w.y0 + i) * S + w.x0 + j] : L[(w.y0 + j) * S + w.x0 + i];
+        prof[i] = t / sw;
+        pre[i + 1] = pre[i] + prof[i];
+      }
+      let s2 = 0;
+      for (let i = 0; i < len; i++) s2 += (avg(i, lp) - avg(i, hp)) ** 2;
+      e += s2 / len;
+      k++;
+    }
+    return k ? e / k : 0;
+  };
+  // Across + along: the lines dominate on v1.3+ patches (lines along X); older layouts printed them at
+  // other angles, and the bed texture seen through a thin film is isotropic.
+  return (100 * Math.sqrt(energy(true) + energy(false))) / level;
+}
+
+/** Texture band: finer than this is pixel noise (mm, moving-average radius). */
+const TEXTURE_FINE_MM = 0.08;
+/** Texture band: coarser than this is lighting/thickness drift (mm, moving-average radius). */
+const TEXTURE_COARSE_MM = 0.6;
+/** Each across-lines profile is averaged over this much line (mm). */
+const TEXTURE_STRIP_MM = 3;
 
 // ---------------------------------------------------------------- zero crossing
 
@@ -1056,6 +1142,192 @@ export function fitZone(samples: ZoneSample[], step: number, maxGradient: number
 
 // ---------------------------------------------------------------- mesh
 
+// ---------------------------------------------------------------- texture reading (v1.5.4)
+
+/** A zone's texture must rise by this factor across the ladder for full confidence. */
+export const LADDER_FULL_RISE = 2;
+/**
+ * Below this confidence (a rise of LADDER_FULL_RISE^0.5 ≈ 1.41×) a texture zone is uncertain: when every
+ * patch is about equally rough (the nozzle far off: unmerged lines or a ploughed film everywhere), the
+ * smoothest one is noise and must not give a direction.
+ */
+export const LADDER_TEXTURE_MIN_CONFIDENCE = 0.5;
+/** Offsets whose fitted texture lies within this factor of the smoothest are read as equally smooth. */
+const LADDER_MIN_RISE = 1.15;
+/** ... and within this many standard errors of a level (pooled within-offset scatter of the log texture). */
+const RISE_SEPARATION = 2;
+/**
+ * The smoothest patches must be solid plastic: a see-through film (the nozzle far too close, little came
+ * out) or a patch of thin unmerged lines (far too high) can look smooth too, and reading it as right
+ * would send the nozzle further the wrong way. Window level: 0 = plastic, 1 = screen.
+ */
+export const LADDER_MAX_SMOOTH_LEVEL = 0.25;
+
+export interface TextureSample {
+  offset: number;
+  /** null: the patch is missing (bare screen). */
+  texture: number | null;
+  level?: number;
+}
+
+export interface TextureZoneFit extends ZoneFit {
+  /** Offset of the smoothest read level (null: too few offsets read). */
+  smoothest: number | null;
+  /** Every offset is as smooth as the best one: no defect seen anywhere. */
+  flat: boolean;
+  /** Log-texture of the fitted minimum (the zone's "right" level). */
+  floor: number;
+  refusal?: string;
+}
+
+/** Unimodal (non-increasing then non-decreasing) least-squares fit. */
+function unimodal(v: number[]): number[] {
+  let bestSse = Infinity;
+  let best: number[] = [];
+  for (let m = 0; m < v.length; m++) {
+    const left = isotonic(v.slice(0, m + 1).map((x) => -x)).map((x) => -x);
+    const right = isotonic(v.slice(m));
+    const f = [...left.slice(0, m), Math.min(left[m], right[0]), ...right.slice(1)];
+    const sse = f.reduce((a, x, i) => a + (x - v[i]) ** 2, 0);
+    if (sse < bestSse - 1e-12) {
+      bestSse = sse;
+      best = f;
+    }
+  }
+  return best;
+}
+
+/**
+ * One zone from its patches' extrusion-line texture: the offset whose patches are the smoothest is the
+ * right one there (mesh delta = that offset). Per-offset medians of log texture, unimodal fit, parabola
+ * refinement; a minimum at the ladder's end is out of range only when the last step down is significant,
+ * otherwise it is in range with `edge` set. An offset whose patches are all missing counts as rougher
+ * than anything read (not right, either way: too high ones did not stick, too close ones are see-through
+ * or torn); a missing patch with a sibling read at its offset is left out.
+ * No in-zone gradient (gx = gy = 0): neighbouring zones are blended by zonesToMesh.
+ */
+export function textureZone(samples: TextureSample[], offsets: number[], step: number): TextureZoneFit {
+  const none: TextureZoneFit = { delta: 0, status: "uncertain", twoSided: false, confidence: 0, residual: 0, gx: 0, gy: 0, gradientFitted: false, smoothest: null, flat: false, floor: 0 };
+  const byO = new Map<number, number[]>();
+  const levels = new Map<number, number[]>();
+  for (const s of samples) {
+    if (s.texture === null || !(s.texture > 0)) continue;
+    byO.set(s.offset, [...(byO.get(s.offset) ?? []), Math.log(Math.max(1e-3, s.texture))]);
+    levels.set(s.offset, [...(levels.get(s.offset) ?? []), s.level ?? 0]);
+  }
+  const med = (v: number[]) => {
+    const t = [...v].sort((a, b) => a - b);
+    return t.length % 2 ? t[t.length >> 1] : (t[t.length / 2 - 1] + t[t.length / 2]) / 2;
+  };
+  const read = [...byO.keys()].sort((a, b) => a - b).map((o) => ({ o, v: med(byO.get(o)!) }));
+  const missingAt = new Set(samples.filter((s) => s.texture === null).map((s) => s.offset));
+  const lost = offsets.filter((o) => missingAt.has(o) && !byO.has(o));
+  if (read.length < 2 || read.length + lost.length < 3) return none;
+  let wss = 0;
+  let nn = 0;
+  for (const p of read) for (const v of byO.get(p.o)!) {
+    wss += (v - p.v) ** 2;
+    nn++;
+  }
+  const pooled = nn > read.length ? Math.sqrt(wss / (nn - read.length)) : 0;
+  const thr = Math.max(Math.log(LADDER_MIN_RISE), (RISE_SEPARATION * pooled) / Math.sqrt(nn / read.length));
+  const f0 = unimodal(read.map((p) => p.v));
+  const smoothest = read[f0.indexOf(Math.min(...f0))].o;
+  const maxV = Math.max(...read.map((p) => p.v));
+  // An offset whose patches are all gone is not the right one, whichever way it is off (too high: did not
+  // stick; too close: a see-through film, or welded and torn): rougher than anything read.
+  const extra = lost.map((o) => ({ o, v: maxV + Math.log(1.5) }));
+  const pts = [...read, ...extra].sort((a, b) => a.o - b.o);
+  const n = pts.length;
+  const f = unimodal(pts.map((p) => p.v));
+  const lo = Math.min(...f);
+  const inMin = f.map((v, i) => (v <= lo + thr ? i : -1)).filter((i) => i >= 0);
+  const r0 = inMin[0];
+  const r1 = inMin[inMin.length - 1];
+  let rss = 0;
+  pts.forEach((p, i) => {
+    for (const v of byO.get(p.o) ?? []) rss += (v - f[i]) ** 2;
+  });
+  const residual = round3(Math.sqrt(rss / Math.max(1, nn)));
+  if (r0 === 0 && r1 === n - 1) return { ...none, smoothest, flat: true, floor: lo, residual };
+  // Where the roughness is least. Bracketed (the band of equally smooth offsets ends inside the ladder
+  // on both sides): a V (roughness grows about linearly with |offset − truth| on both sides) fitted by
+  // least squares to the per-offset texture over the whole ladder, its vertex kept within half a step
+  // of the band. A band that reaches the ladder's end: its middle (only one arm of the V is seen, and
+  // extrapolating it over-corrects; under-correcting is the safe side).
+  const counts = pts.map((p) => Math.max(1, byO.get(p.o)?.length ?? 1));
+  const T = pts.map((p) => Math.exp(p.v));
+  // The end offset alone smoother than everything else: the V's vertex is searched within half a step
+  // inside that end; only a vertex at the end itself (within step/8) is out of range.
+  const endLow = r0 === 0 && r1 === 0;
+  const endHigh = r0 === n - 1 && r1 === n - 1;
+  const vFit = (r0 > 0 && r1 < n - 1) || endLow || endHigh;
+  const lo0 = endHigh ? pts[n - 1].o - step / 2 : Math.max(pts[0].o, pts[r0].o - (r0 > 0 ? step / 2 : 0));
+  const hi0 = endLow ? pts[0].o + step / 2 : Math.min(pts[n - 1].o, pts[r1].o + (r1 < n - 1 ? step / 2 : 0));
+  let delta = endLow ? pts[0].o : endHigh ? pts[n - 1].o : (pts[r0].o + pts[r1].o) / 2;
+  let bestSse = Infinity;
+  for (let k = 0; vFit && k <= 80; k++) {
+    const d = lo0 + ((hi0 - lo0) * k) / 80;
+    let sw = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
+    pts.forEach((p, i) => {
+      const x = Math.abs(p.o - d);
+      sw += counts[i];
+      sx += counts[i] * x;
+      sy += counts[i] * T[i];
+      sxx += counts[i] * x * x;
+      sxy += counts[i] * x * T[i];
+    });
+    const den = sw * sxx - sx * sx;
+    if (den <= 1e-12) continue;
+    const slope = (sw * sxy - sx * sy) / den;
+    if (!(slope > 0)) continue;
+    const icpt = (sy - slope * sx) / sw;
+    const sse = pts.reduce((acc, p, i) => acc + counts[i] * (T[i] - icpt - slope * Math.abs(p.o - d)) ** 2, 0);
+    if (sse < bestSse - 1e-12) {
+      bestSse = sse;
+      delta = d;
+    }
+  }
+  const m = r0;
+  const full = Math.log(LADDER_FULL_RISE);
+  const riseL = f[0] - lo;
+  const riseR = f[n - 1] - lo;
+  let status: ZoneStatus = "ok";
+  let direction: "raise" | "lower" | undefined;
+  let edge: "raise" | "lower" | undefined;
+  let confidence: number;
+  if (r0 === 0) {
+    confidence = Math.min(1, riseR / full);
+    if (r1 === 0 && delta <= pts[0].o + step / 8) {
+      status = "out_of_range";
+      direction = "lower";
+      delta = pts[0].o;
+    } else edge = "lower";
+  } else if (r1 === n - 1) {
+    confidence = Math.min(1, riseL / full);
+    if (r0 === n - 1 && delta >= pts[n - 1].o - step / 8) {
+      status = "out_of_range";
+      direction = "raise";
+      delta = pts[n - 1].o;
+    } else edge = "raise";
+  } else {
+    // Both sides rise by more than the noise band (the band ends inside the ladder); the larger rise says
+    // how clearly the ladder brackets the answer.
+    confidence = Math.min(1, Math.max(riseL, riseR) / full);
+  }
+  confidence = round2(confidence);
+  const fit: TextureZoneFit = { delta, status, direction, edge, twoSided: r0 > 0 && r1 < n - 1, confidence, residual, gx: 0, gy: 0, gradientFitted: false, smoothest, flat: false, floor: lo };
+  // The answer's patches must be solid plastic, not a see-through film or sparse unmerged lines.
+  {
+    const lv = levels.get(pts[m].o) ?? [];
+    const l = lv.length ? med(lv) : 1;
+    if (l > LADDER_MAX_SMOOTH_LEVEL)
+      return { ...fit, delta: 0, status: "uncertain", direction: undefined, edge: undefined, confidence: 0, refusal: `the smoothest patches (${pts[m].o}) are see-through (level ${round2(l)}, at most ${LADDER_MAX_SMOOTH_LEVEL}): a thin film or sparse lines look smooth too` };
+  }
+  if (confidence < LADDER_TEXTURE_MIN_CONFIDENCE) return { ...fit, status: "uncertain", direction: undefined, edge: undefined };
+  return fit;
+}
+
 function axisInterp(centers: number[], v: number): [number, number, number] {
   if (v <= centers[0]) return [0, 0, 0];
   const n = centers.length;
@@ -1273,29 +1545,20 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
     !fiducialPatchMissing;
   const { offsets } = layout.params;
   const offsetStep = (offsets[offsets.length - 1] - offsets[0]) / (offsets.length - 1);
-  const gMax = maxZoneGradient(layout);
-  const zonesFrom = (scores: ReturnType<typeof patchScores>): ZoneResult[] => layout.zones.map((zone) => {
+  const flatZoneSet = new Set<number>();
+  const refusals = new Map<number, string>();
+  const zonesFrom = (scores: ReturnType<typeof patchScores>, record = false): ZoneResult[] => layout.zones.map((zone, k) => {
     const idx = layout.patches.map((p, i) => (p.zx === zone.zx && p.zy === zone.zy ? i : -1)).filter((i) => i >= 0);
-    // A missing patch says only "did not stick" (too high, or lost for another reason): it counts as too
-    // high only when no other patch of the same offset in this zone could be read, since a sibling read
-    // directly is better evidence (a randomly lost low patch must not drag the zone down). Nor when a
-    // patch at a higher offset reads right or too close: then the nozzle was too CLOSE there (a thin,
-    // translucent patch that looks like bare screen, or one that welded to the bed and tore).
-    const read = idx.filter((i) => !scores[i].missing);
-    const readAt = new Set(read.map((i) => layout.patches[i].offset));
-    const notTooHigh = read.filter((i) => scores[i].score < LADDER_DEADBAND).map((i) => layout.patches[i].offset);
-    const highestRight = notTooHigh.length ? Math.max(...notTooHigh) : -Infinity;
-    const used = idx.filter((i) => !scores[i].missing || (!readAt.has(layout.patches[i].offset) && layout.patches[i].offset > highestRight));
-    const samples = used.map((i) => {
-      const p = layout.patches[i];
-      return {
-        offset: p.offset,
-        dx: (p.cell.x0 + p.cell.x1) / 2 - zone.cx,
-        dy: (p.cell.y0 + p.cell.y1) / 2 - zone.cy,
-        score: scores[i].score,
-      };
-    });
-    const fit0 = fitZone(samples, offsetStep, gMax);
+    // The offset whose patches are the smoothest is the right one (textureZone). A missing patch says
+    // only "not right": did not stick (too high), or a thin see-through / torn film (too close); it
+    // counts only where no sibling at its offset was read.
+    const fit0 = textureZone(
+      idx.map((i) => ({ offset: layout.patches[i].offset, texture: scores[i].missing ? null : (scores[i].texture ?? null), level: scores[i].level })),
+      offsets,
+      offsetStep,
+    );
+    if (record && fit0.flat) flatZoneSet.add(k);
+    if (record && fit0.refusal) refusals.set(k, fit0.refusal);
     // With the frame, scores from windows that may sit on the ribs are not trusted; nor any score
     // when manual corners disagree with the fiducial (rotated/mirrored: the lattice is symmetric).
     // Exception: the ribs are absent (nothing to sit on) and the fiducial is clearly where the
@@ -1306,26 +1569,44 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
       (layout.frame && !reg.info.applied && !noRibsFallback) || orientationRefused || (noRibsFallback && fit0.status === "out_of_range")
         ? { ...fit0, status: "uncertain" as const, confidence: 0, edge: undefined, direction: undefined }
         : noRibsFallback
-          ? { ...fit0, confidence: round2(fit0.confidence * NO_RIBS_CONFIDENCE) }
+          ? { ...fit0, confidence: round2(fit0.confidence * NO_RIBS_CONFIDENCE), ...(fit0.confidence * NO_RIBS_CONFIDENCE < LADDER_MIN_CONFIDENCE ? { status: "uncertain" as const, edge: undefined, direction: undefined } : {}) }
           : fit0;
+    const readAt = new Set(idx.filter((i) => !scores[i].missing).map((i) => layout.patches[i].offset));
+    const smoothest = fit0.smoothest;
+    // Per-patch signed reading, relative to the zone's answer (or its smoothest offset when uncertain).
+    const ref = fit.status === "uncertain" ? smoothest : fit.delta;
+    const full = Math.log(LADDER_FULL_RISE);
+    const patches = idx.map((i) => {
+      const s = scores[i];
+      const o = layout.patches[i].offset;
+      if (s.missing) {
+        // Counted as "not right" when no sibling at its offset was read; shown on its side of the answer.
+        const side = ref === null || o >= ref ? 1 : -1;
+        return readAt.has(o) ? { ...s, score: side * MISSING_SCORE, ignored: true } : { ...s, score: side * MISSING_SCORE };
+      }
+      if (ref === null || s.texture === undefined) return { ...s, score: 0 };
+      const rough = Math.max(0, Math.log(Math.max(1e-3, s.texture)) - fit0.floor) / full;
+      const side = Math.abs(o - ref) < offsetStep / 4 ? 0 : Math.sign(o - ref);
+      return { ...s, score: round3(side * Math.min(MISSING_SCORE, rough)) };
+    });
     return {
       zx: zone.zx,
       zy: zone.zy,
       // An unreadable zone gets no correction (not the ladder's midpoint, which
       // is non-zero on an asymmetric ladder).
       delta: fit.status === "uncertain" ? 0 : round3(fit.delta),
-      gx: fit.status === "uncertain" ? 0 : round6(fit.gx),
-      gy: fit.status === "uncertain" ? 0 : round6(fit.gy),
-      gradientFitted: fit.gradientFitted,
+      gx: 0,
+      gy: 0,
+      gradientFitted: false,
       status: fit.status,
       direction: fit.direction,
       edge: fit.edge,
       confidence: fit.confidence,
       residual: fit.residual,
-      patches: idx.map((i) => (scores[i].missing && !used.includes(i) ? { ...scores[i], ignored: true } : scores[i])),
+      patches,
     };
   });
-  let zones = zonesFrom(scores);
+  let zones = zonesFrom(scores, true);
   let unstable = 0;
   const unstableZones = new Set<number>();
   if (noRibsFallback) {
@@ -1425,8 +1706,10 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
     suggestion =
       (suggestion ? suggestion + " " : "") +
       `${missingPatches} of ${layout.patches.length} patches look missing, detached or see-through; ` +
-      (ignoredPatches < missingPatches ? `${missingPatches - ignoredPatches} are read as too high (the nozzle was too far from the bed for them to stick)` : "none is read as too high") +
-      (ignoredPatches ? `, ${ignoredPatches} are left out (a patch at the same offset was read, or a higher patch in the zone reads right or too close: there the nozzle was too close, not too high)` : "") +
+      (ignoredPatches < missingPatches
+        ? `${missingPatches - ignoredPatches} count as "not right" at their offset (no other patch of that offset in the zone was read; too high ones did not stick, too close ones are see-through or torn)`
+        : "none is used") +
+      (ignoredPatches ? `, ${ignoredPatches} are left out (a patch at the same offset in the zone was read)` : "") +
       ".";
   }
   if (globalShift) {
@@ -1442,22 +1725,11 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
   // within the ladder's resolution, which is not the same as an unreadable photo. Not when the whole
   // reading was refused above, nor for zones dropped as unstable.
   const refusedAll = (!!layout.frame && !reg.info.applied && !noRibsFallback) || orientationRefused;
-  const flatZones = refusedAll
-    ? 0
-    : zones.filter((z, k) => {
-        if (z.status !== "uncertain" || unstableZones.has(k)) return false;
-        const zp = layout.patches.filter((p) => p.zx === z.zx && p.zy === z.zy);
-        const by = new Map<number, number[]>();
-        z.patches.forEach((ps, i) => {
-          if (!ps.missing) by.set(zp[i].offset, [...(by.get(zp[i].offset) ?? []), ps.score]);
-        });
-        const med = (v: number[]) => [...v].sort((a, b) => a - b)[v.length >> 1];
-        return by.size === offsets.length && [...by.values()].every((v) => Math.abs(med(v)) < LADDER_DEADBAND);
-      }).length;
+  const flatZones = refusedAll ? 0 : zones.filter((z, k) => z.status === "uncertain" && !unstableZones.has(k) && flatZoneSet.has(k)).length;
   if (flatZones && !globalShift) {
     suggestion =
       (suggestion ? suggestion + " " : "") +
-      `${flatZones} zone(s) show no clear defect at any offset (${offsets[0]}…${offsets[offsets.length - 1]}): either the error there is within the ladder's resolution, or the photo shows too little texture; they get no correction.`;
+      `${flatZones} zone(s) look the same at every offset (${offsets[0]}…${offsets[offsets.length - 1]}): either all are right (the error there is within the ladder's resolution), or all equally wrong (the nozzle far off on one side: run the coarse Z test), or the photo shows too little texture; they get no correction.`;
   }
   if (unread - flatZones && !globalShift) {
     suggestion =
@@ -1557,9 +1829,12 @@ export function ladderMmPerUnit(layout: LadderLayout, zones: ZoneResult[]): numb
       const p = layout.patches.find((q) => q.name === s.name)!;
       const local = z.delta + z.gx * ((p.cell.x0 + p.cell.x1) / 2 - zone.cx) + z.gy * ((p.cell.y0 + p.cell.y1) / 2 - zone.cy);
       const err = s.offset - local; // > 0: nozzle too high
-      if (Math.abs(s.score) < 0.3 || Math.abs(err) < 0.01 || Math.sign(err) !== Math.sign(s.score)) continue;
-      num += err * s.score;
-      den += s.score * s.score;
+      // The uniform-sheet unit is the v1.0 brightness score (gap − ridge), not the texture reading;
+      // only patches where it agrees in sign with the texture answer count.
+      const u = s.missing ? 0 : s.gap - s.ridge;
+      if (Math.abs(u) < 0.3 || Math.abs(err) < 0.01 || Math.sign(err) !== Math.sign(u)) continue;
+      num += err * u;
+      den += u * u;
       n++;
     }
   }
@@ -1592,4 +1867,3 @@ export function formatZoneGrid(layout: LadderLayout, zones: ZoneResult[]): strin
 const round2 = (v: number) => Math.round(v * 100) / 100;
 const round3 = (v: number) => Math.round(v * 1000) / 1000;
 const round4 = (v: number) => Math.round(v * 10000) / 10000;
-const round6 = (v: number) => Math.round(v * 1e6) / 1e6;

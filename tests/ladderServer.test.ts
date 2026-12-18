@@ -152,7 +152,10 @@ describe("MCP ladder tools", () => {
     expect(r.isError).toBeFalsy();
     const t = textOf(r);
     expect(t).toContain("[bed_mesh auto]");
-    expect(t).toMatch(/4\/4 zones OK/);
+    // v1.5.4 texture reading: the field (+0.02…+0.035) sits near the +0.04 end, so some zones may read
+    // out of range (at +0.04): every zone is read, none uncertain, no global shift.
+    expect(t).toMatch(/\d\/4 zones OK, \d out of range, 0 uncertain/);
+    expect(t).not.toMatch(/GLOBAL SHIFT/);
     expect(r.content.some((x) => x.type === "image")).toBe(true);
     const s = await loadSession("ladder-mcp");
     expect(s?.ladders?.length).toBe(1);
