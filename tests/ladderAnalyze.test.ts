@@ -825,4 +825,91 @@ describe("v1.5.4 council: the texture reading must not invert", () => {
       expect(Math.abs(r.globalShift.atLeast)).toBeLessThanOrEqual(Math.abs(truth) + 1e-9);
     }
   });
+
+  describe("round 2", () => {
+    const squareCorners = (side: number) => {
+      const b = 60 + side;
+      return { width: b + 60, height: b + 60, corners: { frontLeft: { x: 60, y: b }, frontRight: { x: b, y: b }, backRight: { x: b, y: 60 }, backLeft: { x: 60, y: 60 } } };
+    };
+
+    it("a one-sided ladder's edge reading never moves the nozzle the wrong way (−0.10/−0.03/−0.025, truth +0.03)", () => {
+      const low = generateLayout({ bedX: 245, bedY: 245, offsets: [-0.1, -0.03, -0.025] });
+      const r = analyzeLadder({ image: renderLadderPhoto(low, () => 0.03), layout: low, mesh, annotate: false });
+      expect(r.zones.every((z) => z.delta >= 0)).toBe(true);
+      expect(r.summary.maxLower).toBe(0);
+    });
+
+    it("both positive offsets missing in one zone (truth +0.02): that zone is not read", () => {
+      for (const truth of [0.02, 0.04]) {
+        const img = renderLadderPhoto(layout, () => truth, { missing: (p) => p.zx === 1 && p.zy === 1 && p.offset > 0 });
+        const r = analyzeLadder({ image: img, layout, mesh, annotate: false });
+        const z = r.zones.find((q) => q.zx === 1 && q.zy === 1)!;
+        expect(z.status, `truth ${truth}`).toBe("uncertain");
+        expect(r.deltas.flat().every((v) => v >= 0)).toBe(true);
+      }
+    });
+
+    it("unresolved extrusion lines (2.2 px/mm, one pixel per line pitch) are refused, not read", () => {
+      for (const truth of [-0.03, 0.03]) {
+        const r = analyzeLadder({ image: renderLadderPhoto(layout, () => truth, { supersample: 2, ...squareCorners(523) }), layout, mesh, annotate: false });
+        expect(r.zones.every((z) => z.status === "uncertain")).toBe(true);
+        expect(r.globalShift).toBeNull();
+        expect(r.suggestion).toMatch(/px per mm on the sheet/);
+      }
+    });
+
+    it("at the 2-pixels-per-pitch point (4.45 px/mm), area-sampled pixels still read the right sign", () => {
+      for (const truth of [-0.03, 0.03]) {
+        const r = analyzeLadder({ image: renderLadderPhoto(layout, () => truth, { supersample: 2, ...squareCorners(1045) }), layout, mesh, annotate: false });
+        const read = r.zones.filter((z) => z.status !== "uncertain");
+        expect(read.length, `truth ${truth}`).toBeGreaterThanOrEqual(5);
+        for (const z of read) expect(Math.sign(z.delta), `truth ${truth}`).toBe(Math.sign(truth));
+      }
+    });
+
+    it("no global shift when readable zones contradict it (two columns −0.05, one +0.12)", () => {
+      const r = analyzeLadder({ image: renderLadderPhoto(layout, (x) => (x < layout.zones[1].rect.x1 ? -0.05 : 0.12)), layout, mesh, annotate: false });
+      expect(r.globalShift).toBeNull();
+      expect(detectGlobalShift([
+        { status: "out_of_range", direction: "lower", delta: -0.06, beyond: -0.04 },
+        { status: "out_of_range", direction: "lower", delta: -0.06, beyond: -0.04 },
+        { status: "ok", delta: 0.03 },
+      ] as unknown as Parameters<typeof detectGlobalShift>[0])).toBeNull();
+    });
+
+    it("uneven spacing: the global bound uses the end's own spacing (−0.10/−0.01/0/0.01, truth −0.07)", () => {
+      const uneven = generateLayout({ bedX: 245, bedY: 245, offsets: [-0.1, -0.01, 0, 0.01] });
+      const r = analyzeLadder({ image: renderLadderPhoto(uneven, () => -0.07), layout: uneven, mesh, annotate: false });
+      if (r.globalShift) {
+        expect(r.globalShift.direction).toBe("lower");
+        expect(r.globalShift.atLeast).toBeGreaterThanOrEqual(-0.07);
+      }
+    });
+
+    it("a weak too-high response (asymmetric texture) does not pull a slightly-high zone to a raise", () => {
+      let seed = 77;
+      const rnd = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff), seed / 0x7fffffff);
+      const gauss = () => Math.sqrt(-2 * Math.log(rnd() + 1e-12)) * Math.cos(2 * Math.PI * rnd());
+      // Log-texture slope per mm: too close 15, too high 5 or 3 (real v1.5.1 zone 2,0: ~14 vs ~5.6).
+      for (const [hi, truth, limit] of [[5, -0.02, 0.05], [5, -0.03, 0.05], [3, -0.03, 0.1]] as const) {
+        let wrong = 0;
+        const N = 1000;
+        for (let k = 0; k < N; k++) {
+          const s = OFF.flatMap((o) => [0, 1, 2, 3].map(() => ({ offset: o, texture: Math.exp(15 * Math.max(0, truth - o) + hi * Math.max(0, o - truth) + 0.12 * gauss()), level: 0, bright: 1 })));
+          const f = textureZone(s, OFF, step);
+          if (f.status !== "uncertain" && f.delta > 0.005) wrong++;
+        }
+        // The symmetric V alone: 9% / 1% / 24% (and 93% at truth −0.01, which stays ambiguous: half a step).
+        expect(wrong / N, `high slope ${hi}, truth ${truth}`).toBeLessThan(limit);
+      }
+      const img = renderLadderPhoto(layout, () => -0.03, { highGain: 0.3 });
+      const r = analyzeLadder({ image: img, layout, mesh, annotate: false });
+      expect(r.zones.every((z) => z.delta <= 0.005)).toBe(true);
+    });
+
+    it("one patch per offset (a torn zone): the scatter cannot be estimated, so the zone is not read", () => {
+      const s = OFF.map((offset, i) => ({ offset, texture: [3, 1, 1.5, 2.5][i], level: 0, bright: 1 }));
+      expect(textureZone(s, OFF, step).status).toBe("uncertain");
+    });
+  });
 });

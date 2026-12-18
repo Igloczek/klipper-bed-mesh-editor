@@ -30,6 +30,10 @@ export interface SynthOptions {
    * or undefined for the normal model. A worst case for the texture reading: as smooth as the right patch.
    */
   film?: (patch: LadderLayout["patches"][number]) => number | undefined;
+  /** Scale of the too-high gap fraction (1 = default; < 1: too-high patches roughen less than too-close ones). */
+  highGain?: number;
+  /** Average k×k sub-samples per pixel (a camera integrates over the pixel; 1 = point sampling). */
+  supersample?: number;
 }
 
 function hash(a: number, b: number, seed: number) {
@@ -71,10 +75,26 @@ export function renderLadderPhoto(layout: LadderLayout, closeness: (x: number, y
   const screen = [246, 247, 250];
   const sheet = [205, 186, 150];
   const border = 30;
+  const k = Math.max(1, Math.round(opts.supersample ?? 1));
   for (let y = 0; y < H; y++) {
     for (let x = 0; x < W; x++) {
       const o = (y * W + x) * 4;
       const n = (hash(x, y, seed) - 0.5) * 6;
+      const sum = [0, 0, 0];
+      for (let sy = 0; sy < k; sy++)
+        for (let sx = 0; sx < k; sx++) {
+          const c3 = colorAt(x + (k > 1 ? (sx + 0.5) / k - 0.5 : 0), y + (k > 1 ? (sy + 0.5) / k - 0.5 : 0));
+          for (let i = 0; i < 3; i++) sum[i] += c3[i] / (k * k);
+        }
+      img.data[o] = Math.max(0, Math.min(255, sum[0] + n));
+      img.data[o + 1] = Math.max(0, Math.min(255, sum[1] + n));
+      img.data[o + 2] = Math.max(0, Math.min(255, sum[2] + n));
+      img.data[o + 3] = 255;
+    }
+  }
+  return img;
+
+  function colorAt(x: number, y: number): number[] {
       let col: number[];
       if (x < border || y < border || x >= W - border || y >= H - border) col = [28, 28, 30];
       else {
@@ -103,7 +123,7 @@ export function renderLadderPhoto(layout: LadderLayout, closeness: (x: number, y
             // err / (0.2 + err) of the pitch, varying ±30% from one 2.5 mm stretch of line to the next.
             const line = Math.floor(p.y / 0.45);
             const along = p.y / 0.45 - line;
-            const g = Math.max(0, err / (0.2 + err) - 0.07) * (0.7 + 0.6 * hash(line, Math.floor(p.x / 2.5), seed + 7));
+            const g = (opts.highGain ?? 1) * Math.max(0, err / (0.2 + err) - 0.07) * (0.7 + 0.6 * hash(line, Math.floor(p.x / 2.5), seed + 7));
             if (along < g) leak = 0.6;
           } else if (err < 0) {
             // Too close: a thin, over-squished film. It is translucent (brighter overall: the light leak
@@ -119,11 +139,6 @@ export function renderLadderPhoto(layout: LadderLayout, closeness: (x: number, y
           col = sheet.map((v, i) => v * f * (1 - leak) + screen[i] * leak);
         }
       }
-      img.data[o] = Math.max(0, Math.min(255, col[0] + n));
-      img.data[o + 1] = Math.max(0, Math.min(255, col[1] + n));
-      img.data[o + 2] = Math.max(0, Math.min(255, col[2] + n));
-      img.data[o + 3] = 255;
-    }
+      return col;
   }
-  return img;
 }

@@ -89,6 +89,8 @@ export interface GlobalShift {
 
 /** Share of the readable zones that must lie beyond the ladder on one side to call it a global shift. */
 export const GLOBAL_SHIFT_SHARE = 0.6;
+/** A readable zone this far (mm) on the other side of 0 vetoes a global shift. */
+export const GLOBAL_SHIFT_CONTRA = 0.01;
 
 export interface ZoneResult {
   zx: number;
@@ -1167,6 +1169,13 @@ const LADDER_MIN_RISE = 1.15;
 const RISE_SEPARATION = 2;
 /** The rise across the read offsets must be this many standard errors of a per-offset median (council). */
 export const TEXTURE_SEPARATION = 3;
+/** Least degrees of freedom (read patches − read offsets) for the scatter estimate. */
+const TEXTURE_MIN_DOF = 3;
+/**
+ * Least source-photo resolution on the sheet, px/mm (the shortest outline side). Synthetic photos with
+ * area-sampled pixels read right down to 3.4 px/mm and invert at 2.2 (one pixel per 0.45 mm line pitch).
+ */
+export const LADDER_MIN_PX_PER_MM = 4;
 /**
  * The smoothest patches must be solid plastic: a see-through film (the nozzle far too close, little came
  * out) or a patch of thin unmerged lines (far too high) can look smooth too, and reading it as right
@@ -1176,8 +1185,9 @@ export const LADDER_MAX_SMOOTH_LEVEL = 0.25;
 /**
  * The same without a bright screen in view (window level unknown): the answer's patches may be at most
  * this much brighter than the photo's plastic level (window median / 25th percentile of the window
- * medians). Real backlit photos: every answer offset ≤ 1.09 (v1.4 no-ribs print, front zones); a
- * see-through film 1.3+.
+ * medians). Real backlit photos: every answer offset ≤ 1.09 (v1.4 no-ribs print, front zones). A backstop
+ * only: the real leaky −0.06 films of the v1.5.3 print measure 1.01–1.13, mostly under it; what keeps them
+ * from being read as right is that they are ROUGH (ridges), not that they are bright.
  */
 export const LADDER_MAX_SMOOTH_BRIGHT = 1.1;
 
@@ -1286,8 +1296,12 @@ export function textureZone(samples: TextureSample[], offsets: number[], step: n
   const endLow = r0 === 0 && r1 === 0;
   const endHigh = r0 === n - 1 && r1 === n - 1;
   const vFit = (r0 > 0 && r1 < n - 1) || endLow || endHigh;
-  const lo0 = endHigh ? pts[n - 1].o - step / 2 : Math.max(pts[0].o, pts[r0].o - (r0 > 0 ? step / 2 : 0));
-  const hi0 = endLow ? pts[0].o + step / 2 : Math.min(pts[n - 1].o, pts[r1].o + (r1 < n - 1 ? step / 2 : 0));
+  // Spacing next to each end and each band edge (offsets need not be evenly spaced; `step` is the mean).
+  const gap = (i: number) => pts[i + 1].o - pts[i].o;
+  const stepLo = gap(0);
+  const stepHi = gap(n - 2);
+  const lo0 = endHigh ? pts[n - 1].o - stepHi / 2 : Math.max(pts[0].o, pts[r0].o - (r0 > 0 ? gap(r0 - 1) / 2 : 0));
+  const hi0 = endLow ? pts[0].o + stepLo / 2 : Math.min(pts[n - 1].o, pts[r1].o + (r1 < n - 1 ? gap(r1) / 2 : 0));
   let delta = endLow ? pts[0].o : endHigh ? pts[n - 1].o : (pts[r0].o + pts[r1].o) / 2;
   let bestSse = Infinity;
   for (let k = 0; vFit && k <= 80; k++) {
@@ -1312,6 +1326,22 @@ export function textureZone(samples: TextureSample[], offsets: number[], step: n
       delta = d;
     }
   }
+  // Never past the smoothest read offset toward the side whose texture rises more slowly per mm: the V is
+  // symmetric, so a shallow arm (too-high patches can roughen much less than too-close ones: real v1.5.1
+  // zone 2,0 rises ~2.5–5× faster on the too-close side) pulls its vertex that way (council round 2: truth
+  // −0.01 read +0.014 in 93% of zones at slopes 15/5 per mm). The band middle at a ladder end is the same.
+  {
+    // (Clamping to the far edge of the equally smooth read offsets instead let 29–60% of truth −0.02/−0.03
+    // zones read a raise at slopes 15/3; the single smoothest median keeps that at 1–11%.)
+    const rawMin = read.reduce((a, p) => (p.v < a.v ? p : a));
+    const slopeL = r0 > 0 ? (f[0] - lo) / (pts[r0].o - pts[0].o) : 0;
+    const slopeR = r1 < n - 1 ? (f[n - 1] - lo) / (pts[n - 1].o - pts[r1].o) : 0;
+    // A quarter step of slack: snapping exactly onto a discrete offset moved well-read synthetic zones and
+    // near-ties by up to half a step; the wrong-sign rates above are the same with it.
+    const slack = step / 4;
+    if (delta > rawMin.o + slack && slopeR < slopeL) delta = rawMin.o + slack;
+    else if (delta < rawMin.o - slack && slopeL < slopeR) delta = rawMin.o - slack;
+  }
   const full = Math.log(LADDER_FULL_RISE);
   const riseL = f[0] - lo;
   const riseR = f[n - 1] - lo;
@@ -1322,22 +1352,31 @@ export function textureZone(samples: TextureSample[], offsets: number[], step: n
   let confidence: number;
   if (r0 === 0) {
     confidence = Math.min(1, riseR / full);
-    if (r1 === 0 && delta <= pts[0].o + step / 8) {
+    if (r1 === 0 && delta <= pts[0].o + stepLo / 8) {
       status = "out_of_range";
       direction = "lower";
       // The truth lies below the end; correct by the end only toward the side it says (an all-positive
-      // ladder read "lower" must not raise the nozzle), and claim no more than end + step/2.
-      beyond = pts[0].o + step / 2;
+      // ladder read "lower" must not raise the nozzle), and claim no more than end + half the end spacing.
+      beyond = pts[0].o + stepLo / 2;
       delta = Math.min(0, pts[0].o);
-    } else edge = "lower";
+    } else {
+      edge = "lower";
+      // The band reaches the low end: the truth is at or below it. On a ladder that lies above 0 there
+      // (one-sided), its middle would raise a nozzle that may need lowering: no correction instead.
+      delta = Math.min(0, delta);
+    }
   } else if (r1 === n - 1) {
     confidence = Math.min(1, riseL / full);
-    if (r0 === n - 1 && delta >= pts[n - 1].o - step / 8) {
+    if (r0 === n - 1 && delta >= pts[n - 1].o - stepHi / 8) {
       status = "out_of_range";
       direction = "raise";
-      beyond = pts[n - 1].o - step / 2;
+      beyond = pts[n - 1].o - stepHi / 2;
       delta = Math.max(0, pts[n - 1].o);
-    } else edge = "raise";
+    } else {
+      edge = "raise";
+      // Council round 2: offsets [−0.10, −0.03, −0.025], truth +0.03 read −0.027 at confidence 1.
+      delta = Math.max(0, delta);
+    }
   } else {
     // Both sides rise by more than the noise band (the band ends inside the ladder); the larger rise says
     // how clearly the ladder brackets the answer.
@@ -1362,6 +1401,9 @@ export function textureZone(samples: TextureSample[], offsets: number[], step: n
       const mean = v.reduce((x, y) => x + y, 0) / v.length;
       for (const x of v) ss += (x - mean) ** 2;
     }
+    // Too few patches to see the scatter (e.g. one per offset in a torn zone): no reading (σ would be 0 and
+    // any noise a "rise").
+    if (nn - read.length < TEXTURE_MIN_DOF) confidence = 0;
     const sigma = nn > read.length ? Math.sqrt(ss / (nn - read.length)) : 0;
     const se = (1.2533 * sigma) / Math.sqrt(nn / read.length);
     const at = status === "out_of_range" ? (direction === "lower" ? pts[0].o : pts[n - 1].o) : delta;
@@ -1373,6 +1415,12 @@ export function textureZone(samples: TextureSample[], offsets: number[], step: n
     confidence = sep >= TEXTURE_SEPARATION ? Math.min(confidence, measured, sep / (2 * TEXTURE_SEPARATION)) : 0;
     const near = Math.min(...read.filter((_, i) => fr[i] <= frLo + thr).map((p) => Math.abs(p.o - at)));
     if (near > step + 1e-9) confidence = 0;
+    // The read patches get smoother toward an end of what was read, and the offsets past it are all
+    // missing: the valley's far arm is only imputed, so where the answer lies is not measured (council
+    // round 2: the default ladder with both positive offsets gone in one zone read −0.025 at 0.88, truth +0.02).
+    const smoothSet = read.map((_, i) => i).filter((i) => fr[i] <= frLo + thr);
+    if ((smoothSet.includes(read.length - 1) && lost.some((o) => o > read[read.length - 1].o)) || (smoothSet.includes(0) && lost.some((o) => o < read[0].o)))
+      confidence = 0;
   }
   confidence = round2(confidence);
   const fit: TextureZoneFit = { delta, status, direction, edge, beyond, twoSided: r0 > 0 && r1 < n - 1, confidence, residual, gx: 0, gy: 0, gradientFitted: false, smoothest, flat: false, floor: lo };
@@ -1602,7 +1650,17 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
   const fiducialFound = orientation.agreesWithCorners;
   if (cornersSource === "manual" && fiducialPatchMissing) orientation = { ...orientation, agreesWithCorners: true };
   const autoOrientationWeak = cornersSource === "auto" && !orientation.agreesWithCorners;
-  const orientationRefused = !orientation.agreesWithCorners;
+  // The texture reading needs the extrusion lines (0.45 mm pitch) resolved in the SOURCE photo: at about one
+  // pixel per pitch they alias into a smooth-looking patch and a too-high zone read as too close at full
+  // confidence (council: 2.2 px/mm, truth −0.02 → +0.02 everywhere). Real photos so far: 4.6–5.3 px/mm.
+  const sourcePxPerMm = (() => {
+    const d = (a: { x: number; y: number }, b: { x: number; y: number }) => Math.hypot(a.x - b.x, a.y - b.y);
+    const w = layout.sheet.x1 - layout.sheet.x0;
+    const h = layout.sheet.y1 - layout.sheet.y0;
+    return Math.min(d(corners.frontLeft, corners.frontRight) / w, d(corners.backLeft, corners.backRight) / w, d(corners.frontLeft, corners.backLeft) / h, d(corners.frontRight, corners.backRight) / h);
+  })();
+  const resolutionRefused = sourcePxPerMm < LADDER_MIN_PX_PER_MM;
+  const orientationRefused = !orientation.agreesWithCorners || resolutionRefused;
   // Absent ribs (not displaced ones): the fiducial itself must be found by the check, and its patch must
   // be there: a "notch" in a patch classed missing can be a torn patch elsewhere on a sheet read rotated
   // (council v1.5.3: a synthetic damaged sheet gave +0.02 at confidence 0.6 where the truth was -0.03).
@@ -1749,6 +1807,10 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
     suggestion =
       (suggestion ? suggestion + " " : "") +
       `The fiducial (the notch in the front-left zone) was not clearly found (score ${orientation.score}, margin ${orientation.margin}; missing patches can look like it), so the sheet's orientation is unknown and every zone is reported uncertain: pass the sheet's corners (front-left = the bed's front-left).`;
+  } else if (resolutionRefused) {
+    suggestion =
+      (suggestion ? suggestion + " " : "") +
+      `The photo has only ${round2(sourcePxPerMm)} px per mm on the sheet (at least ${LADDER_MIN_PX_PER_MM} needed): the extrusion lines (0.45 mm apart) are not resolved, so their texture cannot be read and every zone is reported uncertain. Photograph the sheet closer or at a higher resolution (the sheet should span at least ${Math.ceil(LADDER_MIN_PX_PER_MM * (layout.sheet.x1 - layout.sheet.x0))} px).`;
   } else if (orientationRefused) {
     suggestion =
       (suggestion ? suggestion + " " : "") +
@@ -1861,6 +1923,11 @@ export function detectGlobalShift(zones: ZoneResult[]): GlobalShift | null {
   for (const dir of ["lower", "raise"] as const) {
     const beyond = readable.filter((z) => z.status === "out_of_range" && z.direction === dir);
     if (beyond.length >= GLOBAL_SHIFT_SHARE * readable.length) {
+      // A readable zone that says the other way (beyond the other end, or more than 0.01 mm on the other
+      // side of 0) is not "the same everywhere": a global move would make it worse (council round 2: two
+      // columns −0.05, one +0.12 → "too high everywhere, position_endstop +0.04", the +0.12 column then +0.16).
+      const against = readable.some((z) => (z.status === "out_of_range" && z.direction !== dir) || (dir === "lower" ? z.delta > GLOBAL_SHIFT_CONTRA : z.delta < -GLOBAL_SHIFT_CONTRA));
+      if (against) return null;
       // The true value lies beyond the ladder's end on that side, at least half a step past the end's
       // neighbour (`beyond`); the smallest of those over the zones.
       const bounds = beyond.map((z) => z.beyond ?? z.delta);
