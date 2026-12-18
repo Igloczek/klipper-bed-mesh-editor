@@ -24,7 +24,7 @@ import { describeLadder, generateCoarse, generateLadder, prepareLadderFile, runC
 import { COARSE_MAX_OFFSET, DEFAULT_COARSE } from "@/core/ladder/coarse";
 import { COARSE_MIN_LINE_ANISOTROPY, COARSE_MIN_PX_PER_MM } from "@/core/ladder/coarseAnalyze";
 import { COARSE_FAIL_SAFE_HOP, FAIL_SAFE_HOP, MAX_HEAT_SOAK, MAX_HOP, RAMP_MM, SHORT_TRAVEL_MM, STANDBY_TEMP } from "@/core/ladder/gcode";
-import { formatZoneGrid, LADDER_DEFAULT_MAX_DELTA, LADDER_MAX_DELTA_CAP } from "@/core/ladder/analyze";
+import { formatZoneGrid, LADDER_DEFAULT_MAX_DELTA, LADDER_LIMITS, LADDER_MAX_DELTA_CAP, LADDER_MAX_STEP_PER_PRINT } from "@/core/ladder/analyze";
 import { LADDER_PROJECT_SETTINGS } from "@/core/ladder/threemf";
 import { DEFAULT_LADDER, LADDER_MAX_OFFSET, LADDER_MIN_CLEARANCE } from "@/core/ladder/layout";
 import { APPLY_MAX_STEP, APPLY_MAX_STEP_CAP } from "./moonraker";
@@ -171,7 +171,7 @@ export function createMcpServer(
         bed_y: z.number().positive().describe("Bed size Y in mm."),
         zones_x: z.number().int().min(2).max(12).optional().describe("Default: fitted to the bed (~80 mm zones; 3 on a 245 mm bed, 4×2 on 300×200). More zones = more, smaller patches = a much longer print (first-layer infill on short lines is acceleration-bound)."),
         zones_y: z.number().int().min(2).max(12).optional().describe("Default: fitted to the bed, like zones_x."),
-        offsets: z.array(z.number()).min(2).max(9).optional().describe(`Z offsets in mm. Default ${JSON.stringify(DEFAULT_LADDER.offsets)}. With the frame (default) the highest offset must be <= layer_height - 0.1 (+0.10 at 0.2 mm), so its second layer clears every patch; use frame: false for higher offsets.`),
+        offsets: z.array(z.number()).min(3).max(9).optional().describe(`Z offsets in mm. Default ${JSON.stringify(DEFAULT_LADDER.offsets)}. At least 3 values, adjacent ones at most 0.05 apart (the reading cannot place the answer inside a wider gap). With the frame (default) the highest offset must be <= layer_height - 0.1 (+0.10 at 0.2 mm), so its second layer clears every patch; use frame: false for higher offsets.`),
         layer_height: z.number().positive().optional().describe(`Strip thickness = first layer height, mm. Default ${DEFAULT_LADDER.layerHeight}.`),
         patch_size: z.number().min(0).optional().describe("Patch side, mm. Default 0 = as large as fits (18.5 mm on a 245 mm bed with 3×3 zones of 4×4, the frame (6.5 mm band) and the default 5 mm margin; 19.58 mm without the frame)."),
         gap: z.number().min(0).max(3).optional().describe(`Gap between zones, mm. Default ${DEFAULT_LADDER.gap}: zones touch, so the ladder is one solid sheet (recommended; separate pieces must be reassembled exactly for the photo). Must be 0 with the frame.`),
@@ -414,15 +414,16 @@ export function createMcpServer(
       title: "Analyse a ladder test photo and correct the mesh",
       description: [
         "Step 3 of the ladder workflow. Photo of the peeled ladder sheet held BACKLIT against a white screen (Backlight mode). Finds the sheet, uses the fiducial for rotation/mirroring,",
-        "scores every patch (> 0 too high: gaps/light leaks; < 0 too close: ridges/ploughing; ~0 smooth) and fits, per zone, a plane e0 + gx·dx + gy·dy such that every patch's score is one monotone function of (offset − plane):",
-        "e0 is where it crosses 0, (gx, gy) the in-zone gradient (falls back to a flat zone when there is too little contrast).",
+        "reads every patch's extrusion-line texture (v1.5.4): the right offset is the SMOOTHEST one; too high shows unmerged lines with the screen between them, too close a thin over-squished film (it leaks light too: brightness alone is NOT a sign of too high) with ridges. Per zone the per-offset median texture is fitted with one minimum (V-refined between offsets): that offset is the zone's delta; offsets whose patches are all missing count as rougher than anything read, but the read patches alone must show the rise; every offset read as right must be solid plastic (not see-through, not brighter than the plastic); a zone whose texture is not one valley is not read. A global shift needs every zone readable, beyond the same end, no patch missing, every offset's patches agreeing within 3× in texture and every end patch smoother than the neighbouring offset; its 'at least' is that neighbouring read offset (default ladder: 0.02). When every readable zone is beyond the same end but no global shift is given, the mesh is left unchanged and the coarse Z test is suggested. The photo needs at least 4 px per mm on the sheet (the sheet spanning ~1000 px; more is better), else nothing is read.",
+        "One value per zone (no in-zone gradient; neighbouring zones are blended). A zone where every offset is about equally rough (a rise under ~1.4×) is uncertain: the nozzle may be far off, run the coarse test.",
         "Sign convention: if a patch printed at offset o looks right, the nozzle there is too close by o, so the mesh delta is +o (positive raises the nozzle).",
-        "Zones with no crossing inside the ladder are reported 'out_of_range' with a direction (and get the ladder's limit); a wider ladder is then suggested. Zones that cannot be read (too little contrast) are 'uncertain' and get no correction.",
-        `The zone planes are blended continuously onto the mesh points, clamped to ±max_delta (default ${LADDER_DEFAULT_MAX_DELTA}, max ${LADDER_MAX_DELTA_CAP}) and rounded to 0.005 mm.`,
+        "Zones whose smoothest offset is the ladder's end, with a clear step down to it, are reported 'out_of_range' with a direction (and get the ladder's limit); a wider ladder is then suggested. Zones that cannot be read (too little contrast) are 'uncertain' and get no correction.",
+        `The zone planes are blended continuously onto the mesh points (a point never takes a neighbouring zone's sign; an uncertain zone's points get 0), capped at ±${LADDER_MAX_STEP_PER_PRINT} mm per print (and ±max_delta, default ${LADDER_DEFAULT_MAX_DELTA}, max ${LADDER_MAX_DELTA_CAP}) and rounded to 0.005 mm: a zone that needs more is reported as capped; apply, print another ladder and analyse again.`,
+        LADDER_LIMITS,
         "Returns the corrected mesh, the delta grid, per-zone delta/confidence/status and an annotated PNG (also attached). The mesh must be the one that was loaded when the ladder was printed.",
-        "To apply: apply_mesh(mesh_text, max_delta) — ladder corrections can exceed apply_mesh's default 0.10 limit.",
-        "Fail-safe reading: a patch that is missing or detached (peeled off, never stuck) is read as too high when no other patch of its offset in the zone could be read; zones that can be read still give a correction.",
-        "Global shift: when most readable zones lie beyond the ladder on the same side, the printer's global Z is off: globalShift is returned (at least how much, and the position_endstop change), with NO local correction (deltas 0, mesh unchanged); fix the global Z (coarse test) and print the ladder again.",
+        `To apply: apply_mesh(mesh_text) — every point moves by at most ${LADDER_MAX_STEP_PER_PRINT} mm per print. When the mesh is unchanged (global shift, partial reading, nothing read) there is nothing to apply.`,
+        "Fail-safe reading: a patch that is missing, detached or see-through counts as 'not right' at its offset (too high or too close, the texture of the other offsets decides which) when no other patch of its offset in the zone could be read; zones that can be read still give a correction.",
+        "Global shift: when every readable zone lies beyond the ladder on the same side, the printer's global Z is off: globalShift is returned as a diagnosis (direction, and the nearest offset that read rougher), with NO local correction (deltas 0, mesh unchanged) and NO position_endstop value: measure the global Z with the coarse test, then print the ladder again. A zone whose smoothest offsets reach the ladder's LOW end is never lowered (a see-through film is smooth too): it is uncertain.",
       ].join(" "),
       inputSchema: {
         image_path: z.string().optional().describe("Path to a JPEG/PNG photo."),
@@ -435,7 +436,7 @@ export function createMcpServer(
           .object({ frontLeft: point, frontRight: point, backRight: point, backLeft: point })
           .optional()
           .describe("Manual sheet corners in image pixels, named by bed position. Skips auto-detection; they are still checked against the fiducial, and if it is not clearly where they put it (rotated, mirrored or shifted corners) every zone is reported uncertain."),
-        max_delta: z.number().positive().max(LADDER_MAX_DELTA_CAP).optional().describe(`Clamp, mm (default ${LADDER_DEFAULT_MAX_DELTA}).`),
+        max_delta: z.number().positive().max(LADDER_MAX_DELTA_CAP).optional().describe(`Clamp, mm (default ${LADDER_DEFAULT_MAX_DELTA}); every point moves by at most ${LADDER_MAX_STEP_PER_PRINT} mm per print whatever this is, so only a smaller value changes anything.`),
         session: z.string().optional().describe("History session name; also stores the ladder's mm-per-unit calibration, which correct_mesh uses for later BACKLIT photos in this session."),
       },
     },
@@ -455,7 +456,7 @@ export function createMcpServer(
         const s = d.summary;
         const head = [
           `Corrected mesh [bed_mesh ${d.meshName}] — ${s.ok}/${s.zones} zones OK, ${s.outOfRange} out of range, ${s.uncertain} uncertain.`,
-          `Max raise +${s.maxRaise.toFixed(3)} mm, max lower ${s.maxLower.toFixed(3)} mm (clamp ±${d.options.maxDelta}).`,
+          `Max raise +${s.maxRaise.toFixed(3)} mm, max lower ${s.maxLower.toFixed(3)} mm (capped at ±${Math.min(d.options.maxDelta, LADDER_MAX_STEP_PER_PRINT)} per print).`,
           `Corners (${d.cornersSource}): ${JSON.stringify(d.corners)}; fiducial score ${d.orientation.score}, margin ${d.orientation.margin}${d.orientation.agreesWithCorners ? "" : " — WARNING: the fiducial is not where these corners put it (rotated, mirrored or shifted?)"}.`,
           d.registration
             ? d.registration.applied
@@ -463,7 +464,7 @@ export function createMcpServer(
               : `WARNING: frame lattice not found (${d.registration.note}).`
             : "",
           d.cornersSource === "auto" && d.orientation.margin < 0.05 ? "WARNING: orientation is ambiguous (fiducial not clearly visible); check the annotated image or pass corners." : "",
-          d.globalShift ? `GLOBAL SHIFT: nozzle too ${d.globalShift.direction === "lower" ? "high" : "close"} everywhere by at least ${Math.abs(d.globalShift.atLeast).toFixed(3)} mm (position_endstop ${d.globalShift.positionEndstopDelta >= 0 ? "+" : ""}${d.globalShift.positionEndstopDelta.toFixed(3)} mm); no local correction returned.` : "",
+          d.globalShift ? `GLOBAL SHIFT: nozzle too ${d.globalShift.direction === "lower" ? "high" : "close"} everywhere by at least ${Math.abs(d.globalShift.atLeast).toFixed(3)} mm ; no local correction and no position_endstop value: measure it with the coarse Z test.` : "",
           d.suggestion ? `Suggestion: ${d.suggestion}` : "",
           d.mmPerUnit ? `Measured mm per uniform-sheet badness unit: ${d.mmPerUnit}${d.session ? " (stored in the session for correct_mesh)" : ""}.` : "",
           `Annotated image: ${d.annotatedImagePath}`,
@@ -475,7 +476,10 @@ export function createMcpServer(
           "Mesh delta grid (mm):",
           formatDeltaGrid(d.deltas),
           "",
-          `Corrected mesh (apply with apply_mesh(mesh_text, max_delta: ${Math.max(Math.abs(s.maxRaise), Math.abs(s.maxLower)) > APPLY_MAX_STEP ? Math.min(APPLY_MAX_STEP_CAP, Math.ceil(Math.max(Math.abs(s.maxRaise), Math.abs(s.maxLower)) * 100) / 100) : APPLY_MAX_STEP})):`,
+          // Council round 12: an unchanged mesh was still offered for apply_mesh (an upload and a firmware restart for nothing).
+          d.deltas.flat().some((v) => v !== 0)
+            ? `Corrected mesh (apply with apply_mesh(mesh_text, max_delta: ${Math.max(Math.abs(s.maxRaise), Math.abs(s.maxLower)) > APPLY_MAX_STEP ? Math.min(APPLY_MAX_STEP_CAP, Math.ceil(Math.max(Math.abs(s.maxRaise), Math.abs(s.maxLower)) * 100) / 100) : APPLY_MAX_STEP})):`
+            : "Mesh unchanged (no correction from this ladder): do NOT apply it; see the suggestion above.",
           d.mesh,
           "",
           "Full JSON:",

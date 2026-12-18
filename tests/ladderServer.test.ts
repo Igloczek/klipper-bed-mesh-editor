@@ -92,6 +92,9 @@ describe("MCP ladder tools", () => {
     expect(existsSync(join(work, "gen", "bed-ladder-3x3.layout.json"))).toBe(true);
     const bad = await call(c, "generate_ladder_test", { bed_x: 245, bed_y: 245, offsets: [0, 0.3] });
     expect(bad.isError).toBe(true);
+    // Two offsets can never be read (v1.5.4): refused for new ladders.
+    const two = await call(c, "generate_ladder_test", { bed_x: 245, bed_y: 245, offsets: [0, 0.04] });
+    expect(two.isError).toBe(true);
   });
 
   it("prepare_ladder_gcode on a real Orca slice writes a new file and leaves the input alone", async () => {
@@ -141,6 +144,20 @@ describe("MCP ladder tools", () => {
     expect(existsSync(join(work, "plain.ladder.gcode"))).toBe(false);
   });
 
+  it("analyze_ladder with an unchanged mesh (global shift) does not offer apply_mesh (council round 12)", async () => {
+    const c = await connect({});
+    const r = await call(c, "analyze_ladder", {
+      image_base64: Buffer.from(encodeImagePng(renderLadderPhoto(smallLayout, () => 0.18))).toString("base64"),
+      layout: JSON.stringify(smallLayout),
+      mesh_text: block,
+    });
+    expect(r.isError).toBeFalsy();
+    const t = textOf(r);
+    expect(t).not.toMatch(/apply with apply_mesh/);
+    expect(t).not.toMatch(/Apply this correction/);
+    expect(t).toMatch(/Mesh unchanged .*do NOT apply/);
+  });
+
   it("analyze_ladder returns a corrected mesh, stores the session and calibrates correct_mesh", async () => {
     const c = await connect({});
     const r = await call(c, "analyze_ladder", {
@@ -152,7 +169,10 @@ describe("MCP ladder tools", () => {
     expect(r.isError).toBeFalsy();
     const t = textOf(r);
     expect(t).toContain("[bed_mesh auto]");
-    expect(t).toMatch(/4\/4 zones OK/);
+    // v1.5.4 texture reading: the field (+0.02…+0.035) sits near the +0.04 end, so some zones may read
+    // out of range (at +0.04): every zone is read, none uncertain, no global shift.
+    expect(t).toMatch(/\d\/4 zones OK, \d out of range, 0 uncertain/);
+    expect(t).not.toMatch(/GLOBAL SHIFT/);
     expect(r.content.some((x) => x.type === "image")).toBe(true);
     const s = await loadSession("ladder-mcp");
     expect(s?.ladders?.length).toBe(1);
@@ -235,6 +255,16 @@ describe("web API ladder endpoints", () => {
     });
     expect(badFrame.status).toBe(400);
     expect((await badFrame.json()).error).toMatch(/frame must be true or false/);
+    const twoOffsets = await post("/api/ladder/generate", JSON.stringify({ bedX: 80, bedY: 80, zonesX: 2, zonesY: 2, offsets: [0, 0.04], frame: false }), {
+      "content-type": "application/json",
+    });
+    expect(twoOffsets.status).toBe(400);
+    expect((await twoOffsets.json()).error).toMatch(/at least 3/);
+    const wideGap = await post("/api/ladder/generate", JSON.stringify({ bedX: 80, bedY: 80, zonesX: 2, zonesY: 2, offsets: [-0.1, -0.04, 0.08, 0.1], frame: false }), {
+      "content-type": "application/json",
+    });
+    expect(wideGap.status).toBe(400);
+    expect((await wideGap.json()).error).toMatch(/at most 0.05 mm apart/);
 
     const pf = new FormData();
     pf.append("gcode", new Blob([fixtureText("ladder-small-noframe-orca-labels.gcode")]), "x.gcode");

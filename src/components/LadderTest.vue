@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Textarea } from "@/components/ui/textarea";
 import { Check, Copy, Download, FileCode, Layers, Loader2, ScanSearch, Upload, X } from "lucide-vue-next";
-import { DEFAULT_LADDER, defaultZones } from "@/core/ladder/layout";
+import { DEFAULT_LADDER, defaultZones, offsetsProblem } from "@/core/ladder/layout";
 import { extractMeshBlock, parseMesh } from "@/utils/meshParser";
 import {
   ladderAnalyze,
@@ -94,7 +94,7 @@ const offsets = computed(() =>
     .filter(Boolean)
     .map(Number),
 );
-const offsetsValid = computed(() => offsets.value.length >= 2 && offsets.value.every((v) => Number.isFinite(v) && Math.abs(v) <= 0.2));
+const offsetsValid = computed(() => offsets.value.every((v) => Number.isFinite(v) && Math.abs(v) <= 0.2) && offsetsProblem(offsets.value) === null);
 
 function download(data: BlobPart, name: string, type: string) {
   const a = document.createElement("a");
@@ -174,7 +174,8 @@ function downloadPrepared() {
 const meshText = ref(props.initialMesh);
 const session = ref(readStore(SESSION_KEY) ?? "");
 watch(session, (v) => writeStore(SESSION_KEY, v));
-const maxDelta = ref(0.15);
+// Every point moves by at most 0.02 mm per print anyway (LADDER_MAX_STEP_PER_PRINT); a smaller clamp is allowed.
+const maxDelta = ref(0.02);
 const photo = ref<File | null>(null);
 const photoInput = ref<HTMLInputElement | null>(null);
 const analysis = ref<LadderAnalyzeResponse | null>(null);
@@ -364,8 +365,8 @@ const inputCls =
               <p v-if="!parsedMesh" class="text-[11px] text-red-400">Paste a `#*# [bed_mesh …]` block.</p>
               <div class="grid grid-cols-2 gap-2">
                 <label class="space-y-1 text-[11px] text-muted-foreground">
-                  Clamp ± (mm)
-                  <input v-model.number="maxDelta" type="number" min="0.01" max="0.2" step="0.01" :class="inputCls" />
+                  Clamp ± (mm, at most 0.02 per print)
+                  <input v-model.number="maxDelta" type="number" min="0.005" max="0.02" step="0.005" :class="inputCls" />
                 </label>
                 <label class="space-y-1 text-[11px] text-muted-foreground">
                   Session
@@ -449,10 +450,11 @@ const inputCls =
                 </div>
               </div>
               <Textarea :model-value="analysis.mesh" readonly class="min-h-64 max-h-[32rem] font-mono text-[11px]" />
-              <p class="text-[11px] text-muted-foreground">
-                Next: apply it, print the uniform test sheet and fine-tune with Photo fix; corrections above 0.10 mm need a larger
-                <code class="font-mono">max_delta</code> in <code class="font-mono">apply_mesh</code>.
+              <p v-if="analysis.deltas.flat().some((v) => v !== 0)" class="text-[11px] text-muted-foreground">
+                Next: apply it (every point moves by at most 0.02 mm per print), then print another ladder or the uniform test
+                sheet and fine-tune with Photo fix.
               </p>
+              <p v-else class="text-[11px] text-amber-500">The mesh is unchanged: there is nothing to apply (see the suggestion above).</p>
             </div>
           </div>
         </CardContent>
