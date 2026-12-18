@@ -192,6 +192,15 @@ describe("analyze_ladder on a synthetic backlit photo", () => {
   const step = 0.04;
   const LO = layout.params.offsets[0];
   const HI = layout.params.offsets[layout.params.offsets.length - 1];
+  // v1.5.4 council round 10: no lowering from a one-sided reading. A zone whose smoothest offsets reach the
+  // ladder's low end (this field's −0.05 zones) is uncertain with delta 0 (a see-through film is smooth too):
+  // left out of the precision checks, never read the wrong way.
+  const truthOf = (z: { zx: number; zy: number }, l = defaultLayout) => {
+    const zr = l.zones.find((q) => q.zx === z.zx && q.zy === z.zy)!;
+    return field(zr.cx, zr.cy);
+  };
+  const lowSkip = (z: { status: string; delta: number; zx: number; zy: number }, l = defaultLayout) => z.status === "uncertain" && z.delta === 0 && truthOf(z, l) < 0;
+  const unexpectedUncertain = (r: { zones: { status: string; delta: number; zx: number; zy: number }[] }, l = defaultLayout) => r.zones.filter((z) => z.status === "uncertain" && !lowSkip(z, l)).length;
 
   function check(corners?: SynthOptions["corners"], layout = defaultLayout) {
     const img = renderLadderPhoto(layout, field, { corners });
@@ -199,17 +208,19 @@ describe("analyze_ladder on a synthetic backlit photo", () => {
     expect(r.cornersSource).toBe("auto");
     let maxErr = 0;
     for (const z of r.zones) {
+      if (lowSkip(z, layout)) continue;
       const zr = layout.zones.find((q) => q.zx === z.zx && q.zy === z.zy)!;
       maxErr = Math.max(maxErr, Math.abs(field(zr.cx, zr.cy) - z.delta));
     }
     expect(maxErr).toBeLessThanOrEqual(step / 2);
+    expect(r.zones.filter((z) => z.status !== "uncertain").length).toBeGreaterThanOrEqual(r.zones.length / 2);
     // v1.5.4 texture reading: one value per zone (per-offset medians carry no position); the
     // within-zone slope comes only from blending neighbouring zones (zonesToMesh).
     expect(r.zones.every((z) => !z.gradientFitted && z.gx === 0 && z.gy === 0)).toBe(true);
     // Mesh deltas follow the field (sign and size) at the mesh points.
     const truth = (r: number, c: number) => field((c / 15) * 244.95, (r / 15) * 244.95);
-    expect(r.deltas[0][0]).toBeCloseTo(truth(0, 0), 1);
-    expect(Math.sign(r.deltas[8][4])).toBe(Math.sign(truth(8, 4)));
+    if (r.deltas[0][0] !== 0 || truth(0, 0) >= 0) expect(r.deltas[0][0]).toBeCloseTo(truth(0, 0), 1);
+    if (r.deltas[8][4] !== 0 || truth(8, 4) >= 0) expect(Math.sign(r.deltas[8][4])).toBe(Math.sign(truth(8, 4)));
     return r;
   }
 
@@ -250,9 +261,10 @@ describe("analyze_ladder on a synthetic backlit photo", () => {
       expect(r.cornersSource).toBe("manual");
       expect(r.registration?.applied).toBe(true);
       expect(r.registration!.maxShiftMm).toBeGreaterThan(1.5);
-      expect(r.summary.uncertain).toBe(0);
+      expect(unexpectedUncertain(r)).toBe(0);
       let maxErr = 0;
       for (const z of r.zones) {
+        if (lowSkip(z)) continue;
         const zr = layout.zones.find((q) => q.zx === z.zx && q.zy === z.zy)!;
         maxErr = Math.max(maxErr, Math.abs(field(zr.cx, zr.cy) - z.delta));
       }
@@ -441,7 +453,7 @@ describe("analyze_ladder on a synthetic backlit photo", () => {
     }
     const keystone = { frontLeft: { x: 200, y: 1400 }, frontRight: { x: 1620, y: 1400 }, backRight: { x: 1460, y: 110 }, backLeft: { x: 360, y: 110 } };
     const k = analyzeLadder({ image: renderLadderPhoto(layout, field, { corners: keystone }), layout, mesh, annotate: false });
-    expect(k.summary.uncertain).toBe(0);
+    expect(unexpectedUncertain(k)).toBe(0);
   });
 
   it("manual corners rotated or mirrored (the lattice is symmetric): the fiducial disagrees, every zone uncertain", () => {
@@ -486,7 +498,7 @@ describe("analyze_ladder on a synthetic backlit photo", () => {
     const corners = { frontLeft: { x: 260 + d, y: 1400 }, frontRight: { x: 1560, y: 1380 }, backRight: { x: 1500, y: 110 + d }, backLeft: { x: 300 + d, y: 90 + d } };
     const r = analyzeLadder({ image: img, layout: wide, mesh, corners, annotate: false });
     expect(r.registration?.applied).toBe(true);
-    expect(r.summary.uncertain).toBe(0);
+    expect(unexpectedUncertain(r, wide)).toBe(0);
   });
 
   it("wide ribs at the narrowest band they allow: a whole-cell corner error is refused, no edge advice", () => {
@@ -510,7 +522,7 @@ describe("analyze_ladder on a synthetic backlit photo", () => {
     const ok = analyzeLadder({ image: img, layout: wide, mesh, corners: { frontLeft: { x: 260, y: 1400 }, frontRight: { x: 1560, y: 1380 }, backRight: { x: 1500, y: 110 }, backLeft: { x: 300, y: 90 } }, annotate: false });
     expect(ok.registration?.applied).toBe(true);
     expect(ok.orientation.agreesWithCorners).toBe(true);
-    expect(ok.summary.uncertain).toBe(0);
+    expect(unexpectedUncertain(ok, wide)).toBe(0);
   });
 
   it("without the frame (v1.1 geometry) the field is recovered too", () => {
@@ -519,6 +531,7 @@ describe("analyze_ladder on a synthetic backlit photo", () => {
     expect(r.cornersSource).toBe("auto");
     let maxErr = 0;
     for (const z of r.zones) {
+      if (lowSkip(z, plain)) continue;
       const zr = plain.zones.find((q) => q.zx === z.zx && q.zy === z.zy)!;
       maxErr = Math.max(maxErr, Math.abs(field(zr.cx, zr.cy) - z.delta));
     }
@@ -556,7 +569,8 @@ describe("analyze_ladder on a synthetic backlit photo", () => {
     // the two sides' texture slopes (v1.5.4 round 5: the midpoint HI − step/2 assumed equal slopes).
     expect(r.globalShift).toMatchObject({ direction: "raise" });
     expect(r.globalShift!.atLeast).toBeCloseTo(HI - step, 6);
-    expect(r.globalShift!.positionEndstopDelta).toBeCloseTo(-(HI - step), 6);
+    expect(r.globalShift).not.toHaveProperty("positionEndstopDelta"); // a diagnosis, nothing to apply (round 10)
+    expect(r.suggestion).toMatch(/no position_endstop value/);
     expect(r.suggestion).toMatch(/^GLOBAL SHIFT/);
     expect(r.summary.maxRaise).toBe(0);
   });
@@ -577,23 +591,15 @@ describe("analyze_ladder on a synthetic backlit photo", () => {
     expect(r.suggestion).toMatch(/wider ladder/);
   });
 
-  it("lower side: a nozzle too high everywhere", () => {
+  it("lower side: a nozzle too high everywhere is not lowered from the ladder's low end (coarse Z test)", () => {
+    // Round 10: smoothest at the low end with nothing rougher below is also what a see-through film looks like.
     const img = renderLadderPhoto(layout, () => -0.1);
     const r = analyzeLadder({ image: img, layout, mesh, annotate: false });
-    // Unmerged lines saturate: a zone may be uncertain, never the other way.
-    expect(r.zones.filter((z) => z.status !== "uncertain").length).toBeGreaterThanOrEqual(5);
-    expect(r.zones.every((z) => z.status === "uncertain" || ((z.direction ?? z.edge) === "lower" && z.delta <= LO + step / 4))).toBe(true);
-    // Round 7: no global shift while a zone is unreadable; the suggestion points to the coarse Z test instead.
-    if (r.zones.some((z) => z.status === "uncertain")) {
-      expect(r.globalShift).toBeNull();
-      expect(r.suggestion).toMatch(/coarse Z test/);
-      // The readable zones still get their (clamped) correction toward the low end.
-      expect(r.deltas.flat().every((v) => v <= 0)).toBe(true);
-    } else {
-      expect(r.globalShift).toMatchObject({ direction: "lower" });
-      expect(r.globalShift!.atLeast).toBeCloseTo(LO + step, 6);
-      expect(r.deltas.flat().every((v) => v === 0)).toBe(true);
-    }
+    expect(r.zones.every((z) => z.status === "uncertain" && z.delta === 0)).toBe(true);
+    expect(r.globalShift).toBeNull();
+    expect(r.deltas.flat().every((v) => v === 0)).toBe(true);
+    expect(r.suggestion).toMatch(/coarse Z test/);
+    void LO;
   });
 
   it("far too high everywhere (every patch equally gapped, none missing): uncertain, never a direction", () => {
@@ -711,7 +717,7 @@ describe("analyze_ladder: fail-safe (missing patches, global shift)", () => {
     // A bound on the wrong side of zero (one-sided ladder) gives no shift: it would move the nozzle the wrong way.
     const zr = (delta: number, beyond: number) => ({ status: "out_of_range", delta, beyond, direction: "raise" }) as unknown as Parameters<typeof detectGlobalShift>[0][number];
     expect(detectGlobalShift([zr(0, -0.04), zr(0, -0.04)])).toBeNull();
-    expect(detectGlobalShift([zr(0.06, 0.04), zr(0.06, 0.04)])).toMatchObject({ direction: "raise", atLeast: 0.04, positionEndstopDelta: -0.04 });
+    expect(detectGlobalShift([zr(0.06, 0.04), zr(0.06, 0.04)])).toMatchObject({ direction: "raise", atLeast: 0.04 });
   });
 
   it("a uniform +0.10 shift (nozzle 0.10 too close everywhere) is reported as a global shift, not a local mesh", () => {
@@ -719,22 +725,18 @@ describe("analyze_ladder: fail-safe (missing patches, global shift)", () => {
     expect(r.globalShift).not.toBeNull();
     expect(r.globalShift!.direction).toBe("raise");
     expect(r.globalShift!.atLeast).toBeCloseTo(layout.params.offsets[layout.params.offsets.length - 1] - step, 6);
-    expect(r.globalShift!.positionEndstopDelta).toBeLessThan(0); // raise the nozzle = lower position_endstop
     expect(r.deltas.flat().every((v) => v === 0)).toBe(true);
     expect(r.mesh.trim()).toBe(serializeMesh(mesh).trim());
     expect(r.suggestion).toMatch(/GLOBAL SHIFT.*coarse/);
   });
 
-  it("and a nozzle too high everywhere, with every high patch missing, the same the other way", () => {
+  it("a nozzle too high everywhere, with every high patch missing: no lowering from the ladder's low end, coarse Z test", () => {
+    // Round 10: smoothest at the low end with nothing rougher below is also what a see-through film looks like.
     const missing = (p: (typeof layout.patches)[number]) => p.offset >= 0;
     const r = analyzeLadder({ image: renderLadderPhoto(layout, () => -0.1, { missing }), layout, mesh, annotate: false });
-    if (r.zones.some((z) => z.status === "uncertain")) {
-      expect(r.globalShift).toBeNull();
-      expect(r.suggestion).toMatch(/coarse Z test/);
-    } else {
-      expect(r.globalShift).toMatchObject({ direction: "lower" });
-      expect(r.globalShift!.positionEndstopDelta).toBeGreaterThan(0);
-    }
+    expect(r.globalShift).toBeNull();
+    expect(r.deltas.flat().every((v) => v === 0)).toBe(true);
+    expect(r.suggestion).toMatch(/coarse Z test/);
   });
 });
 
@@ -775,16 +777,17 @@ describe("v1.5.4 council: the texture reading must not invert", () => {
   });
 
   it("a see-through band offset refuses, not only the band's first offset", () => {
-    // Smoothest at −0.02 (level 0.4: see-through), −0.06 about as smooth: the band is −0.06…−0.02.
-    const lit = textureZone(samples([1.1, 1, 2, 3], (i) => ({ level: i === 1 ? 0.4 : 0 })), OFF, step);
+    // Smoothest at +0.02 (level 0.4: see-through), −0.02 about as smooth: the band is −0.02…+0.02 (round 10: a
+    // band reaching the low end is refused before any brightness check).
+    const lit = textureZone(samples([3, 1.1, 1, 2], (i) => ({ level: i === 2 ? 0.4 : 0 })), OFF, step);
     expect(lit.status).toBe("uncertain");
     expect(lit.refusal).toMatch(/see-through/);
     // No screen in view (level 0): brightness against the plastic still refuses it.
-    const dark = textureZone(samples([1.1, 1, 2, 3], (i) => ({ bright: i === 1 ? 1.3 : 1 })), OFF, step);
+    const dark = textureZone(samples([3, 1.1, 1, 2], (i) => ({ bright: i === 2 ? 1.3 : 1 })), OFF, step);
     expect(dark.status).toBe("uncertain");
     expect(dark.refusal).toMatch(/brightness/);
     // Solid plastic: read.
-    expect(textureZone(samples([1.1, 1, 2, 3]), OFF, step).status).not.toBe("uncertain");
+    expect(textureZone(samples([3, 1.1, 1, 2]), OFF, step).status).not.toBe("uncertain");
   });
 
   it("missing offsets add evidence, never make it: a flat zone with one or two offsets gone stays uncertain", () => {
@@ -844,7 +847,6 @@ describe("v1.5.4 council: the texture reading must not invert", () => {
     if (r.globalShift) {
       expect(r.globalShift.direction).toBe("raise");
       expect(r.globalShift.atLeast).toBeGreaterThan(0);
-      expect(r.globalShift.positionEndstopDelta).toBeLessThan(0);
     }
   });
 
@@ -1553,11 +1555,10 @@ describe("v1.5.4 council: the texture reading must not invert", () => {
     it("every readable zone beyond one end with some unreadable: no global shift and the mesh unchanged", () => {
       // Before (Opus round 8): 8 zones clamped at −0.06 and 0 at the unreadable one (truth −0.09, high patches missing).
       const r = analyzeLadder({ image: renderLadderPhoto(layout, () => -0.09, { supersample: 2, seed: 1, missing: (p) => p.offset + 0.09 > 0.07 }), layout, mesh, annotate: false });
-      if (r.zones.some((z) => z.status === "uncertain") && r.zones.filter((z) => z.status !== "uncertain").every((z) => z.status === "out_of_range" && z.direction === "lower")) {
-        expect(r.globalShift).toBeNull();
-        expect(r.deltas.flat().every((v) => v === 0)).toBe(true);
-        expect(r.suggestion).toMatch(/mesh is unchanged/);
-      } else expect(r.deltas.flat().every((v) => v <= 0)).toBe(true);
+      // Round 10: zones beyond the LOW end are not read at all (no lowering from a one-sided reading).
+      expect(r.globalShift).toBeNull();
+      expect(r.deltas.flat().every((v) => v === 0)).toBe(true);
+      expect(r.suggestion).toMatch(/mesh is unchanged|coarse Z test/);
     });
 
     it("the wider ladder stays inside the clearance floor and frame ceiling at an odd layer height", () => {
@@ -1630,6 +1631,100 @@ describe("v1.5.4 council: the texture reading must not invert", () => {
         expect(r.globalShift, `n ${n}`).toBeNull();
         expect(r.deltas.flat().every((v) => v === 0), `n ${n}`).toBe(true);
         expect(r.suggestion, `n ${n}`).toMatch(/coarse Z test/);
+      }
+    });
+  });
+
+  describe("round 10", () => {
+    type Img = ReturnType<typeof renderLadderPhoto>;
+    const C = { frontLeft: { x: 260, y: 1400 }, frontRight: { x: 1560, y: 1380 }, backRight: { x: 1500, y: 110 }, backLeft: { x: 300, y: 90 } };
+    const ramp = (x: number) => Math.min(1, Math.max(0, x));
+    const gauss = (img: Img, s: number): Float32Array => {
+      const { width: w, height: h } = img;
+      const n = Math.ceil(3 * s);
+      const wt = Array.from({ length: 2 * n + 1 }, (_, i) => Math.exp(-((i - n) ** 2) / (2 * s * s)));
+      const pass = (src: Float32Array, horiz: boolean) => {
+        const out = new Float32Array(src.length);
+        for (let y = 0; y < h; y++)
+          for (let x = 0; x < w; x++)
+            for (let c = 0; c < 3; c++) {
+              let t = 0, d = 0;
+              for (let j = -n; j <= n; j++) {
+                const xx = horiz ? x + j : x, yy = horiz ? y : y + j;
+                if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+                t += src[4 * (yy * w + xx) + c] * wt[j + n];
+                d += wt[j + n];
+              }
+              out[4 * (y * w + x) + c] = t / d;
+            }
+        return out;
+      };
+      return pass(pass(Float32Array.from(img.data), true), false);
+    };
+    const sharpen = (img: Img, s: number, amount: number): Img => {
+      const b = gauss(img, s);
+      const data = img.data.slice();
+      for (let i = 0; i < data.length; i++) if (i % 4 !== 3) data[i] = Math.max(0, Math.min(255, Math.round(img.data[i] + amount * (img.data[i] - b[i]))));
+      return { ...img, data };
+    };
+    const map = (img: Img, f: (v: number, x: number, y: number, n: number) => number): Img => {
+      let seed = 137;
+      const data = img.data.slice();
+      for (let i = 0; i < data.length; i += 4) {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        const x = (i / 4) % img.width;
+        const y = Math.floor(i / 4 / img.width);
+        for (let k = 0; k < 3; k++) data[i + k] = Math.min(255, Math.max(0, Math.round(f(data[i + k], x, y, seed / 2147483648 - 1))));
+      }
+      return { ...img, data };
+    };
+
+    it("films on the two lowest offsets never lower the nozzle, sharpened (Opus) or noisy (Astra)", () => {
+      // Before (a46dde0): truth +0.03, films leaking 0.05 on −0.06/−0.02, unsharp σ 1 × 1 → 256 of 256 points
+      // lowered; ±3 noise → every zone −0.03…−0.04 at confidence 1. Smoothest at the low end with nothing rougher
+      // below is no longer read as a lowering.
+      const src = renderLadderPhoto(layout, () => 0.03, { supersample: 2, film: (p) => (p.k < 2 ? 0.05 : undefined) });
+      for (const [tag, img] of [["sharpened", sharpen(src, 1, 1)], ["noise 3", map(src, (v, _x, _y, n) => v + 3 * n)]] as const) {
+        const r = analyzeLadder({ image: img, layout, mesh, corners: C, annotate: false });
+        expect(r.deltas.flat().every((v) => v >= 0), tag).toBe(true);
+        expect(r.globalShift, tag).toBeNull();
+      }
+    });
+
+    it("a film on the lowest offset gives no global lowering (offsets −0.03, −0.012, +0.038)", () => {
+      // Before: truth +0.005, film leak 0.02 on −0.03 → every zone −0.03, global "lower ≥ 0.012" (endstop +0.012).
+      const low = generateLayout({ bedX: 245, bedY: 245, offsets: [-0.03, -0.012, 0.038] });
+      const r = analyzeLadder({ image: renderLadderPhoto(low, () => 0.005, { supersample: 2, film: (p) => (p.k === 0 ? 0.02 : undefined) }), layout: low, mesh, corners: C, annotate: false });
+      expect(r.globalShift).toBeNull();
+      expect(r.deltas.flat().every((v) => v >= 0)).toBe(true);
+    });
+
+    it("shadowed bare screen beside only two plastic patches is refused (no pairs: geometric means)", () => {
+      // Before: truth −0.12, offsets above −0.06 missing, 50 % shadow at 30° (60 px edge, 140 px past the centre)
+      // + ±5 noise → zone 1,0 +0.04 at confidence 1, 60 points raised.
+      const src = renderLadderPhoto(layout, () => -0.12, { supersample: 2, missing: (p) => p.k > 0 });
+      const ca = Math.cos(Math.PI / 6), sa = Math.sin(Math.PI / 6);
+      const img = map(src, (v, x, y, n) => v * (1 - 0.5 * ramp(((x - src.width / 2) * ca + (y - src.height / 2) * sa - 140) / 60 + 0.5)) + 5 * n);
+      const r = analyzeLadder({ image: img, layout, mesh, corners: C, annotate: false });
+      expect(r.deltas.flat().every((v) => v <= 0)).toBe(true);
+    });
+
+    it("an out-of-range zone whose patches disagree gets no end correction (a pit, the rest of the bed in range)", () => {
+      // Before: round-9 pit in zone 2,2 (−0.12), the front-left corner +0.02 → eight zones out of range, one in
+      // range: +0.06 on 16 points needing −0.045…−0.12, with 0, 4 or 5 of the pit's patches missing.
+      const z = layout.zones[8].rect;
+      const w = z.x1 - z.x0;
+      const truth = (x: number, y: number) => {
+        const t = ramp((Math.min(x - z.x0, y - z.y0) / w - 0.35) / 0.25);
+        const u = ramp((Math.max(x, y) - 75) / 70);
+        return 0.02 + 0.05 * u * u * (3 - 2 * u) - 0.19 * t * t * (3 - 2 * t);
+      };
+      for (const n of [0, 4]) {
+        const missing = (p: (typeof layout.patches)[number]) => p.zx === 2 && p.zy === 2 && n > 0 && p.i >= 2 && p.j >= 2;
+        const r = analyzeLadder({ image: renderLadderPhoto(layout, truth, { supersample: 2, missing }), layout, mesh, corners: C, annotate: false });
+        let wrong = 0;
+        for (let i = 0; i < 16; i++) for (let j = 0; j < 16; j++) if (truth((mesh.maxX * j) / 15, (mesh.maxY * i) / 15) * r.deltas[i][j] < 0) wrong++;
+        expect(wrong, `n ${n}`).toBe(0);
       }
     });
   });

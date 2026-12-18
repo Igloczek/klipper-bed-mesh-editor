@@ -422,7 +422,7 @@ export function createMcpServer(
         "Returns the corrected mesh, the delta grid, per-zone delta/confidence/status and an annotated PNG (also attached). The mesh must be the one that was loaded when the ladder was printed.",
         "To apply: apply_mesh(mesh_text, max_delta) — ladder corrections can exceed apply_mesh's default 0.10 limit.",
         "Fail-safe reading: a patch that is missing, detached or see-through counts as 'not right' at its offset (too high or too close, the texture of the other offsets decides which) when no other patch of its offset in the zone could be read; zones that can be read still give a correction.",
-        "Global shift: when every readable zone lies beyond the ladder on the same side, the printer's global Z is off: globalShift is returned (at least how much — up to the end offset's neighbour, a conservative bound — and the position_endstop change), with NO local correction (deltas 0, mesh unchanged); fix the global Z (coarse test) and print the ladder again.",
+        "Global shift: when every readable zone lies beyond the ladder on the same side, the printer's global Z is off: globalShift is returned as a diagnosis (direction, and the nearest offset that read rougher), with NO local correction (deltas 0, mesh unchanged) and NO position_endstop value: measure the global Z with the coarse test, then print the ladder again. A zone whose smoothest offsets reach the ladder's LOW end is never lowered (a see-through film is smooth too): it is uncertain.",
       ].join(" "),
       inputSchema: {
         image_path: z.string().optional().describe("Path to a JPEG/PNG photo."),
@@ -463,7 +463,7 @@ export function createMcpServer(
               : `WARNING: frame lattice not found (${d.registration.note}).`
             : "",
           d.cornersSource === "auto" && d.orientation.margin < 0.05 ? "WARNING: orientation is ambiguous (fiducial not clearly visible); check the annotated image or pass corners." : "",
-          d.globalShift ? `GLOBAL SHIFT: nozzle too ${d.globalShift.direction === "lower" ? "high" : "close"} everywhere by at least ${Math.abs(d.globalShift.atLeast).toFixed(3)} mm (position_endstop ${d.globalShift.positionEndstopDelta >= 0 ? "+" : ""}${d.globalShift.positionEndstopDelta.toFixed(3)} mm); no local correction returned.` : "",
+          d.globalShift ? `GLOBAL SHIFT: nozzle too ${d.globalShift.direction === "lower" ? "high" : "close"} everywhere by at least ${Math.abs(d.globalShift.atLeast).toFixed(3)} mm ; no local correction and no position_endstop value: measure it with the coarse Z test.` : "",
           d.suggestion ? `Suggestion: ${d.suggestion}` : "",
           d.mmPerUnit ? `Measured mm per uniform-sheet badness unit: ${d.mmPerUnit}${d.session ? " (stored in the session for correct_mesh)" : ""}.` : "",
           `Annotated image: ${d.annotatedImagePath}`,

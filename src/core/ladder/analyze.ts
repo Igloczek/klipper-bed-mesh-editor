@@ -78,10 +78,12 @@ export type ZoneStatus = "ok" | "out_of_range" | "uncertain";
 export interface GlobalShift {
   /** "lower": the nozzle is too high everywhere; "raise": too close everywhere. */
   direction: "raise" | "lower";
-  /** Global correction of at least this much, mm (+ raises the nozzle); the ladder cannot see how much further. */
+  /**
+   * The truth lies at least this far, mm (+ = raise the nozzle): the nearest offset that read rougher. A diagnosis,
+   * not a correction to apply (v1.5.4 council round 10): the ladder cannot rule out a local defect smaller than a
+   * zone, so the global Z is measured with the coarse Z test instead.
+   */
   atLeast: number;
-  /** The same as a [stepper_z] position_endstop change, mm (raising position_endstop lowers the nozzle). */
-  positionEndstopDelta: number;
   /** Zones beyond the ladder on this side / readable zones. */
   zones: number;
   readable: number;
@@ -1928,6 +1930,16 @@ export function textureZone(samples: TextureSample[], offsets: number[], step: n
     if (wide)
       return refuse(`the smoothest offset (${smoothest}) has a neighbour more than ${LADDER_MAX_OFFSET_GAP} mm away: the ladder cannot place the answer inside that gap (print a ladder with closer offsets)`);
   }
+  // No lowering from a one-sided reading: smoothest at the ladder's LOW end with no rise below it is what a right
+  // patch there looks like, and also what a see-through film does (the nozzle too close, little plastic, no lines;
+  // only its brightness differs, and thinner right patches are brighter too). Lowering on a film moves the nozzle
+  // further the wrong way (council round 10: films leaking 2–5 % on the two lowest offsets, truth +0.03, read
+  // −0.03…−0.04 in every zone once ±3 noise lifted their texture over LADDER_FILM_TEXTURE; a film on the lowest
+  // offset gave a global "lower ≥ 0.012" at truth +0.005). A lowering needs the too-close side seen as ROUGHER
+  // (squish ridges, as on the real v1.5.3 photo B) below the answer. Too-high patches show gaps between lines, and
+  // missing ones are counted, so a one-sided raise stays readable.
+  if (r0 === 0 && pts[0].o < 0)
+    return refuse(`the smoothest offsets reach the ladder's low end (${pts[0].o}) with nothing rougher below: either the nozzle is too high there, or those patches are see-through films (too close: smooth too). No lowering from that; run the coarse Z test (generate_coarse_test), or a ladder reaching lower`);
   // Too little line texture anywhere: blur (focus, motion, a soft lens) and compression flatten every patch
   // alike, and what is left of the differences is block noise, not lines (council round 4: σ 2 px blur +
   // JPEG 65, truth −0.05, read +0.01…+0.023 at confidence 0.70–0.83; roughest offset median < 0.45 there,
@@ -1997,8 +2009,11 @@ export function textureZone(samples: TextureSample[], offsets: number[], step: n
       if (smooth < LADDER_FILM_TEXTURE && gm > LADDER_FILM_SMOOTH_EXCESS)
         return refuse(`the smoothest patches (${pts[i].o}) are glass-smooth (texture ${round2(smooth)}, under ${LADDER_FILM_TEXTURE}) and ${round2(gm * 100)} % brighter than the ${o > pts[i].o ? "thicker" : "thinner"} ones at ${o}: ${o > pts[i].o ? "a thin see-through film" : "bare screen (a missing patch)"} looks like that`);
       const pairMed = pairedExcess(located, pts[i].o, o, "median");
-      if (o < pts[i].o && pairMed > LADDER_FILM_EXCESS)
-        return refuse(`the smoothest patches (${pts[i].o}) are ${round2(pairMed)} brighter than the thinner ones at ${o} in most patch pairs: bare screen (a missing patch) looks smooth too`);
+      // Fewer than 3 pairs (most of the thinner patches missing): the geometric means (council round 10: a shadow
+      // + ±5 noise left two −0.06 patches beside bare screen 28 % brighter, read +0.04 at confidence 1).
+      const pairless = !(pairMed > -Infinity);
+      if (o < pts[i].o && (pairMed > LADDER_FILM_EXCESS || (pairless && gm > LADDER_FILM_EXCESS)))
+        return refuse(`the smoothest patches (${pts[i].o}) are ${round2(pairless ? gm : pairMed)} brighter than the thinner ones at ${o}${pairless ? "" : " in most patch pairs"}: bare screen (a missing patch) looks smooth too`);
     }
   }
   if (confidence < LADDER_TEXTURE_MIN_CONFIDENCE) return { ...fit, status: "uncertain", direction: undefined, edge: undefined, beyond: undefined };
@@ -2345,6 +2360,14 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
     };
   });
   let zones = zonesFrom(scores, true);
+  // An out-of-range zone gets the ladder's end only when all its patches agree that the truth lies past it.
+  zones = zones.map((z, k) => {
+    if (z.status !== "out_of_range") return z;
+    const why = endInconsistency(z, false);
+    if (why === null) return z;
+    refusals.set(k, why);
+    return { ...z, status: "uncertain" as const, delta: 0, confidence: 0, edge: undefined, direction: undefined, beyond: undefined };
+  });
   let unstable = 0;
   const unstableZones = new Set<number>();
   if (noRibsFallback) {
@@ -2481,8 +2504,8 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
     const x = globalShift.atLeast;
     suggestion =
       `GLOBAL SHIFT: all ${globalShift.zones} zones are beyond the ladder on the same side: the nozzle is too ${globalShift.direction === "lower" ? "HIGH" : "CLOSE"} everywhere, by at least ${Math.abs(x).toFixed(3)} mm. ` +
-      `No local mesh correction is returned (deltas 0, mesh unchanged). Fix the global Z first: run the coarse Z test (generate_coarse_test) to measure it, or apply at least ${x > 0 ? "+" : ""}${x.toFixed(3)} mm ` +
-      `([stepper_z] position_endstop ${globalShift.positionEndstopDelta > 0 ? "+" : ""}${globalShift.positionEndstopDelta.toFixed(3)} mm, or shift every mesh point by ${x > 0 ? "+" : ""}${x.toFixed(3)} mm), then print the ladder again.` +
+      `No local mesh correction is returned (deltas 0, mesh unchanged), and the ladder gives no position_endstop value: it cannot tell a global error from a local defect smaller than a zone. ` +
+      `Measure the global Z with the coarse Z test (generate_coarse_test), correct position_endstop from that, then print the ladder again.` +
       (suggestion ? ` (Details: ${suggestion})` : "");
   }
   if (farSide) {
@@ -2548,8 +2571,49 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
 }
 
 /**
+ * Why an out-of-range zone's patches do not all say "past the end" (null: they do). Every patch at the end offset
+ * must be smoother than the neighbour offset's median: one rough end patch is a part of the zone the end does not
+ * fit (council round 9: a pit in one zone's corner, −0.05…−0.12, with every zone read "+0.06" gave "raise ≥ 0.02").
+ * Every offset's patches must agree within GLOBAL_SHIFT_MAX_SPREAD: a part of the zone printed at another height
+ * shows as patches of one offset far smoother or rougher than their siblings (round 9: a pit in a zone corner, no
+ * +0.06 patch in it, its −0.06 patch 2.6 against 7.3–8.3). Used for the global shift and, since round 10, for
+ * every out-of-range zone (that pit with one other zone read in range put +0.06 on 16 points needing −0.05…−0.12).
+ */
+export function endInconsistency(z: ZoneResult, strict = true): string | null {
+  if (!z.patches?.length || z.smoothest === null || z.smoothest === undefined) return null;
+  const at = (o: number) => z.patches.filter((p) => !p.missing && p.texture !== undefined && p.texture !== null && Math.abs(p.offset - o) < 1e-9).map((p) => p.texture as number);
+  const end = at(z.smoothest);
+  const others = [...new Set(z.patches.filter((p) => !p.missing).map((p) => p.offset))].filter((o) => Math.abs(o - z.smoothest!) > 1e-9);
+  // A patch missing at the end offset or its neighbour: a part of the zone printed so far off that it did not
+  // stick or tore, which is not "a little past the end" (round 10: the pit's corner patches missing, the rest +0.06).
+  const all = [...new Set(z.patches.map((p) => p.offset))].sort((p, q) => p - q);
+  const ei = all.findIndex((o) => Math.abs(o - z.smoothest!) < 1e-9);
+  const near = all.filter((_, i) => Math.abs(i - ei) <= 1);
+  const lostNear = z.patches.filter((p) => p.missing && near.some((o) => Math.abs(o - p.offset) < 1e-9));
+  if (lostNear.length) return `${lostNear.length} patch(es) missing at the end offset (${z.smoothest}) or next to it: part of the zone printed far off`;
+  if (!end.length || !others.length) return null;
+  const nb = others.reduce((a, o) => (Math.abs(o - z.smoothest!) < Math.abs(a - z.smoothest!) ? o : a));
+  const n = at(nb).sort((p, q) => p - q);
+  if (!n.length) return null;
+  const nMed = n.length % 2 ? n[n.length >> 1] : (n[n.length / 2 - 1] + n[n.length / 2]) / 2;
+  // Strict (global shift) only: one odd end patch (a window on an edge, synthetic no-frame zone 0,2: 3.13 among
+  // 0.24–0.32) is too common for a local veto; the far-offset spread below catches a part of the zone elsewhere.
+  if (strict && Math.max(...end) >= nMed) return `a patch at the end offset (${z.smoothest}) is not smoother than the neighbouring offset (${nb}): part of the zone does not lie past the end`;
+  // Offsets two or more steps from the end: patches next to the end scatter widely on real photos (B, A: the
+  // +0.02 patches of zones read past +0.06 differ 3–5×), while a far patch much smoother than its siblings means
+  // a part of the zone lies near its offset.
+  for (const o of all.filter((_, i) => Math.abs(i - ei) >= 2)) {
+    const t = at(o);
+    if (t.length >= 2 && Math.max(...t) > GLOBAL_SHIFT_MAX_SPREAD * Math.max(1e-3, Math.min(...t)))
+      return `the patches at ${o} differ more than ${GLOBAL_SHIFT_MAX_SPREAD}× in texture: part of the zone printed at another height`;
+  }
+  return null;
+}
+
+/**
  * Every zone beyond the ladder on one side = a global Z error (a re-tightened print head, a changed nozzle), not a
- * mesh error. Reporting a shift changes no mesh point, but its `positionEndstopDelta` may be applied, so it needs a
+ * mesh error. Reporting a shift changes no mesh point and gives no value to apply (council round 10: a pit smaller
+ * than a zone read "raise ≥ 0.02" everywhere; the coarse Z test measures the global Z); it still needs a
  * measured comparison in EVERY zone (v1.5.4 council round 7): any uncertain zone vetoes it — whatever made it
  * uncertain (no patches left, one offset left, a refused texture curve), it supplies no evidence that the truth lies
  * past the end there (round 5–7: a column read inside the ladder, refused for a 0.12 gap, left with only its −0.06
@@ -2565,28 +2629,7 @@ export function detectGlobalShift(zones: ZoneResult[], offsets?: number[]): Glob
   // (council round 8: a 3×3 block missing in one zone, its back corner −0.12, read "raise ≥ 0.02" from the
   // surviving front row and left column).
   if (zones.some((z) => z.patches?.length && z.patches.filter((p) => p.missing).length > GLOBAL_SHIFT_MAX_MISSING * z.patches.length)) return null;
-  // Every patch at the end offset must be smoother than the neighbour offset's median: one rough end patch is a
-  // part of the zone the end does not fit (council round 9: a pit in one zone's corner, −0.05…−0.12, with every
-  // zone read "+0.06" gave "raise ≥ 0.02").
-  for (const z of zones) {
-    if (!z.patches?.length || z.smoothest === null || z.smoothest === undefined) continue;
-    const at = (o: number) => z.patches.filter((p) => !p.missing && p.texture !== undefined && p.texture !== null && Math.abs(p.offset - o) < 1e-9).map((p) => p.texture as number);
-    const end = at(z.smoothest);
-    const others = [...new Set(z.patches.filter((p) => !p.missing).map((p) => p.offset))].filter((o) => Math.abs(o - z.smoothest!) > 1e-9);
-    if (!end.length || !others.length) continue;
-    const nb = others.reduce((a, o) => (Math.abs(o - z.smoothest!) < Math.abs(a - z.smoothest!) ? o : a));
-    const n = at(nb).sort((p, q) => p - q);
-    if (!n.length) continue;
-    const nMed = n.length % 2 ? n[n.length >> 1] : (n[n.length / 2 - 1] + n[n.length / 2]) / 2;
-    if (Math.max(...end) >= nMed) return null;
-    // Every offset's patches must agree: a part of the zone printed at another height shows as patches of one
-    // offset far smoother or rougher than their siblings (council round 9: a pit in a zone corner, no +0.06 patch
-    // in it, its −0.06 patch 2.6 against 7.3–8.3).
-    for (const o of [...new Set(z.patches.map((p) => p.offset))]) {
-      const t = at(o);
-      if (t.length >= 2 && Math.max(...t) > GLOBAL_SHIFT_MAX_SPREAD * Math.max(1e-3, Math.min(...t))) return null;
-    }
-  }
+  if (zones.some((z) => endInconsistency(z, true) !== null)) return null;
   // Offsets with a patch actually read in the zone (null: no patch list, every offset counts).
   const readIn = (z: ZoneResult) => (z.patches?.length ? z.patches.filter((p) => !p.missing).map((p) => p.offset) : null);
   for (const dir of ["lower", "raise"] as const) {
@@ -2602,7 +2645,7 @@ export function detectGlobalShift(zones: ZoneResult[], offsets?: number[]): Glob
     // Only a correction toward the side it names: a one-sided ladder (all offsets negative, read "too
     // close") does not tell how much to raise, and its end would lower the nozzle.
     if (!Number.isFinite(atLeast) || (dir === "lower" ? !(atLeast < -GLOBAL_SHIFT_CONTRA) : !(atLeast > GLOBAL_SHIFT_CONTRA))) return null;
-    return { direction: dir, atLeast, positionEndstopDelta: round3(-atLeast) || 0, zones: zones.length, readable: zones.length };
+    return { direction: dir, atLeast, zones: zones.length, readable: zones.length };
   }
   return null;
 }

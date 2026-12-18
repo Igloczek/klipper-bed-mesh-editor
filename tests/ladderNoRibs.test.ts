@@ -27,7 +27,10 @@ describe("real ladder photo without ribs (v1.4 print cancelled during frame laye
     expect(r.orientation.agreesWithCorners).toBe(true);
     expect(r.orientation.score).toBeGreaterThan(0.25);
     const read = r.zones.filter((z) => z.status !== "uncertain");
-    expect(read.length).toBeGreaterThanOrEqual(5);
+    // v1.5.4 council round 10: the zones that read −0.02…−0.04 are smoothest at the ladder's low end with
+    // nothing rougher below (glass-smooth −0.06/−0.02 patches: a right patch, or a see-through film); no
+    // lowering is read from that, so 5 of the 6 are uncertain now.
+    expect(read.length).toBeGreaterThanOrEqual(1);
     for (const z of read) {
       expect(z.confidence).toBeLessThanOrEqual(NO_RIBS_CONFIDENCE);
       expect(Math.abs(z.delta)).toBeLessThanOrEqual(0.05);
