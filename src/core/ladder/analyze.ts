@@ -663,7 +663,7 @@ const SPECK_LEVEL = 11;
 const RIDGE_TEXTURE_MARGIN = 0.2;
 
 /** Per-patch features on the rectified sheet; background estimates only use patch pixels. */
-export function patchScores(rect: RgbaImage, layout: LadderLayout, shift: ShiftField | null = null, ring: ScreenRing | null = null, info?: { ambiguousScreen?: boolean }): PatchScore[] {
+export function patchScores(rect: RgbaImage, layout: LadderLayout, shift: ShiftField | null = null, ring: ScreenRing | null = null, info?: { ambiguousScreen?: boolean; screen?: number }): PatchScore[] {
   const S = rect.width;
   const N = S * S;
   const L = luma(rect);
@@ -685,7 +685,10 @@ export function patchScores(rect: RgbaImage, layout: LadderLayout, shift: ShiftF
   // brightest pixels); a window mostly brighter than halfway is empty.
   const missing = missingWindows(L, S, windows, ring);
   const stats = windowStats(L, S, windows, ring);
-  if (info) info.ambiguousScreen = stats.ambiguous;
+  if (info) {
+    info.ambiguousScreen = stats.ambiguous;
+    info.screen = ring ? ring(0, 0) : stats.screen;
+  }
   windows.forEach((wdw, idx) => {
     if (missing[idx]) return; // an empty window must not set the background or the median of the others
     for (let y = wdw.y0; y < wdw.y1; y++) mask.fill(1, y * S + wdw.x0, y * S + wdw.x1);
@@ -908,6 +911,10 @@ function leastSquares(rows: number[][], v: number[]): number[] | null {
 /** Log-brightness slope (per sheet width or depth) of the windows relative to the screen ring above which the ring's
  *  shape is corrected from the windows themselves (real photos: ≤ 0.093). */
 export const RING_TILT_LIMIT = 0.15;
+/** Lit-screen brightness (0–255) below which the photo is refused as too dark (real photos: ~246). */
+export const LADDER_MIN_SCREEN_LEVEL = 100;
+/** A zone with more missing patches than this share cannot support a global shift (a torn zone hides its own error). */
+export const GLOBAL_SHIFT_MAX_MISSING = 0.25;
 
 function windowStats(L: Float32Array, S: number, windows: Win[], ring: ScreenRing | null = null) {
   const medians: number[] = [];
@@ -967,7 +974,9 @@ function windowStats(L: Float32Array, S: number, windows: Win[], ring: ScreenRin
       const first = classify();
       const lr = ratio.map((r) => Math.log(Math.max(1e-6, r)));
       const nb = first.bright.filter(Boolean).length;
-      let use = first.split ? first.bright.map((b) => (nb * 2 > n ? b : !b)) : Array<boolean>(n).fill(true);
+      // Only with a clear split: without one, missing patches clustered on one side are a "tilt" too (council
+      // round 8: 72 missing in two columns under glare, slope 0.156 → 18 of them hidden, +0.02 at confidence 1).
+      let use = first.split ? first.bright.map((b) => (nb * 2 > n ? b : !b)) : Array<boolean>(n).fill(false);
       let pl = fitPlane(lr, cx, cy, use);
       for (let it = 0; it < 2; it++) {
         const res = lr.map((v, i) => v - pl[0] - pl[1] * cx[i] - pl[2] * cy[i]);
@@ -980,7 +989,7 @@ function windowStats(L: Float32Array, S: number, windows: Win[], ring: ScreenRin
       }
       // Only a clear error is corrected: on the real photos the plane is at most 0.093 per sheet width (plastic
       // thickness and the screen's own shape), the surround errors above 0.25–0.48.
-      if (Math.max(Math.abs(pl[1]), Math.abs(pl[2])) > RING_TILT_LIMIT) {
+      if (first.split && Math.max(Math.abs(pl[1]), Math.abs(pl[2])) > RING_TILT_LIMIT) {
         const tilt = cx.map((x, i) => Math.exp(pl[1] * x + pl[2] * cy[i]));
         ratio = ratio.map((r, i) => r / tilt[i]);
         for (let i = 0; i < n; i++) gain[i] /= tilt[i];
@@ -1659,6 +1668,9 @@ export interface TextureSample {
   level?: number;
   /** Window median / the photo's plastic level. */
   bright?: number;
+  /** Patch centre (bed mm): lets the brightness checks remove the lighting's slope across the zone. */
+  x?: number;
+  y?: number;
 }
 
 export interface TextureZoneFit extends ZoneFit {
@@ -1704,6 +1716,7 @@ export function textureZone(samples: TextureSample[], offsets: number[], step: n
   const byO = new Map<number, number[]>();
   const levels = new Map<number, number[]>();
   const brights = new Map<number, number[]>();
+  const located: { o: number; x: number; y: number; v: number }[] = [];
   for (const s of samples) {
     // A texture of 0 is a reading (a patch so smooth, or a photo so compressed, that no line shows): dropping
     // it left only the rougher patches of the smoothest offset (council round 3: JPEG quality 40 reversed
@@ -1712,6 +1725,7 @@ export function textureZone(samples: TextureSample[], offsets: number[], step: n
     byO.set(s.offset, [...(byO.get(s.offset) ?? []), Math.log(Math.max(1e-3, s.texture))]);
     levels.set(s.offset, [...(levels.get(s.offset) ?? []), s.level ?? 0]);
     brights.set(s.offset, [...(brights.get(s.offset) ?? []), s.bright ?? 1]);
+    if (s.x !== undefined && s.y !== undefined && s.bright !== undefined && s.bright > 0) located.push({ o: s.offset, x: s.x, y: s.y, v: Math.log(s.bright) });
   }
   const med = (v: number[]) => {
     const t = [...v].sort((a, b) => a - b);
@@ -1929,6 +1943,12 @@ export function textureZone(samples: TextureSample[], offsets: number[], step: n
     const lv = levels.get(pts[i].o);
     const bv = brights.get(pts[i].o);
     if (!lv || !bv) continue;
+    // The right offset sticks: when most of its patches are missing, the ones read are a part of the zone that
+    // printed differently from the rest (council round 8: a 3×3 block missing, the zone's back corner −0.12,
+    // read +0.06 from the surviving front row and left column).
+    const all = samples.filter((q) => Math.abs(q.offset - pts[i].o) < 1e-9).length;
+    if (all && (all - bv.length) * 2 >= all)
+      return refuse(`most patches at the smoothest offset (${pts[i].o}) are missing (${all - bv.length} of ${all}): the patches read are only part of the zone`);
     const l = med(lv);
     const b = med(bv);
     if (l > LADDER_MAX_SMOOTH_LEVEL || b > LADDER_MAX_SMOOTH_BRIGHT)
@@ -1938,22 +1958,54 @@ export function textureZone(samples: TextureSample[], offsets: number[], step: n
     // large (> LADDER_FILM_EXCESS) or clearly beyond the patches' own scatter (> LADDER_FILM_MIN_EXCESS at
     // > LADDER_FILM_T robust standard errors). Council round 6: leak 0.3 on −0.06, truth 0 → −0.045 at confidence 1
     // (excess 0.09); round 7: leak 0.18 on −0.06 and −0.02, truth +0.03 → every zone −0.03…−0.04 (excess 0.057).
-    // Real zones: excess ≤ 0.042, t ≤ 3.7.
-    const sv = bv;
+    // Real photos (any smoothest-vs-higher pair, readable or not): excess up to 0.06 at t up to 23 (no-ribs),
+    // 0.024 at t 11 (v1.5.1), 0.022 at t 7.8 (#12) — brightness alone cannot separate films from thin right patches.
+    // Bare screen that the missing-patch test did not catch (a shadow edge, low exposure, glare: council round
+    // 8) is smooth too, and far brighter than plastic at ANY other offset: smoothest patches brighter than a
+    // LOWER offset's by more than LADDER_FILM_EXCESS in every same-row or every same-column pair are refused too
+    // (a right patch is not that much brighter than a thinner one; real zones ≤ 0.03).
+    // Pairs: every row and every column of a zone's Latin square holds each offset once, so comparing patches
+    // in the same column cancels any lighting that changes across X (and rows, along Y) — a 4–6 % light step
+    // inside a zone took the plain-median t from 27 to 2.3 (council round 8). A film is refused when every pair of
+    // one direction (≥ 3 pairs) is > LADDER_FILM_MIN_EXCESS brighter.
     for (const o of byO.keys()) {
-      if (o <= pts[i].o + 1e-9) continue;
+      if (Math.abs(o - pts[i].o) < 1e-9) continue;
       const ov = brights.get(o)!;
       const above = med(ov);
       const excess = b - above;
-      const dev = [...sv.map((v) => Math.abs(v - b)), ...ov.map((v) => Math.abs(v - above))];
+      const dev = [...bv.map((v) => Math.abs(v - b)), ...ov.map((v) => Math.abs(v - above))];
       const sd = Math.max(0.003, 1.4826 * med(dev));
-      const t = excess / (sd * Math.sqrt(1 / sv.length + 1 / ov.length));
-      if (excess > LADDER_FILM_EXCESS || (excess > LADDER_FILM_MIN_EXCESS && t > LADDER_FILM_T))
-        return refuse(`the smoothest patches (${pts[i].o}) are ${round2(excess)} brighter than the thicker ones at ${o} (${round2(t)} standard errors): a thin see-through film looks smooth too`);
+      const t = excess / (sd * Math.sqrt(1 / bv.length + 1 / ov.length));
+      const pairMin = pairedExcess(located, pts[i].o, o);
+      if (o > pts[i].o && (excess > LADDER_FILM_EXCESS || (excess > LADDER_FILM_MIN_EXCESS && t > LADDER_FILM_T) || pairMin > LADDER_FILM_MIN_EXCESS))
+        return refuse(`the smoothest patches (${pts[i].o}) are ${round2(Math.max(excess, pairMin))} brighter than the thicker ones at ${o} (${round2(t)} standard errors): a thin see-through film looks smooth too`);
+      if (o < pts[i].o && pairMin > LADDER_FILM_EXCESS)
+        return refuse(`the smoothest patches (${pts[i].o}) are ${round2(pairMin)} brighter than the thinner ones at ${o} in every patch pair: bare screen (a missing patch) looks smooth too`);
     }
   }
   if (confidence < LADDER_TEXTURE_MIN_CONFIDENCE) return { ...fit, status: "uncertain", direction: undefined, edge: undefined, beyond: undefined };
   return fit;
+}
+
+/**
+ * Brightness excess of offset `a` over offset `b` that holds in EVERY same-column pair, or in every same-row
+ * pair (≥ 3 pairs; the larger of the two minima), as a ratio − 1; −Infinity when there are too few pairs.
+ */
+function pairedExcess(pts: { o: number; x: number; y: number; v: number }[], a: number, b: number): number {
+  let best = -Infinity;
+  for (const key of ["x", "y"] as const) {
+    const groups = new Map<number, { a?: number; b?: number }>();
+    for (const p of pts) {
+      const k = Math.round(p[key] * 10);
+      const g = groups.get(k) ?? {};
+      if (Math.abs(p.o - a) < 1e-9) g.a = p.v;
+      else if (Math.abs(p.o - b) < 1e-9) g.b = p.v;
+      groups.set(k, g);
+    }
+    const d = [...groups.values()].filter((g) => g.a !== undefined && g.b !== undefined).map((g) => Math.exp(g.a! - g.b!) - 1);
+    if (d.length >= 3) best = Math.max(best, Math.min(...d));
+  }
+  return best;
 }
 
 function axisInterp(centers: number[], v: number): [number, number, number] {
@@ -2149,9 +2201,12 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
     orientation = { score: round3(scores[0]), margin: round3(margin), agreesWithCorners: !outlineProblem && best === 0 && scores[0] >= MANUAL_FIDUCIAL_MIN_SCORE && margin >= MANUAL_FIDUCIAL_MIN_MARGIN };
   }
   const ring = screenRing(image, corners, LADDER_ANALYSIS_SIZE, layout);
-  const scoreInfo: { ambiguousScreen?: boolean } = {};
+  const scoreInfo: { ambiguousScreen?: boolean; screen?: number } = {};
   const scores = patchScores(rect, layout, reg.field, ring, scoreInfo);
-  const screenRefused = !ring && !!scoreInfo.ambiguousScreen;
+  // An underexposed photo compresses screen and plastic into a few grey levels: the missing-patch tests
+  // need a clear step (council round 8: 25 % exposure, screen 61 → 0 of 108 missing found, +0.02 everywhere).
+  const darkRefused = (scoreInfo.screen ?? 255) < LADDER_MIN_SCREEN_LEVEL;
+  const screenRefused = darkRefused || (!ring && !!scoreInfo.ambiguousScreen);
   // The fiducial is an empty window: a missing patch elsewhere looks the same, and a missing fiducial
   // patch leaves nothing to check. Auto corners must find it clearly (else the sheet may be read rotated
   // or mirrored: every zone uncertain); manual corners are trusted when the fiducial patch itself is gone.
@@ -2211,7 +2266,7 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
     // only "not right": did not stick (too high), or a thin see-through / torn film (too close); it
     // counts only where no sibling at its offset was read.
     const fit0 = textureZone(
-      idx.map((i) => ({ offset: layout.patches[i].offset, texture: scores[i].missing ? null : (scores[i].texture ?? null), level: scores[i].level, bright: scores[i].bright })),
+      idx.map((i) => ({ offset: layout.patches[i].offset, texture: scores[i].missing ? null : (scores[i].texture ?? null), level: scores[i].level, bright: scores[i].bright, x: (layout.patches[i].rect.x0 + layout.patches[i].rect.x1) / 2, y: (layout.patches[i].rect.y0 + layout.patches[i].rect.y1) / 2 })),
       offsets,
       offsetStep,
     );
@@ -2289,9 +2344,16 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
   }
   // A global shift is a strong instruction: never from windows placed by the corners alone.
   const globalShift = noRibsFallback ? null : detectGlobalShift(zones, layout.params.offsets);
+  // Every readable zone beyond the same end, but some zones unreadable: no global shift is claimed (an unreadable
+  // zone supplies no evidence), only the pointer to the coarse test — and no local correction either (council
+  // round 8: 8 zones clamped at −0.06 and a hole of 0 at the unreadable one is the distorted mesh the global
+  // shift avoids).
+  const unread = zones.filter((z) => z.status === "uncertain").length;
+  const readableZones = zones.filter((z) => z.status !== "uncertain");
+  const farSide = !globalShift && unread && readableZones.length ? (["lower", "raise"] as const).find((d) => readableZones.every((z) => z.status === "out_of_range" && z.direction === d)) : undefined;
   const raw = zonesToMesh(layout, zones, mesh);
   // A global shift is not a mesh error: no local correction (it would be distorted by the clamp at the ladder's end).
-  const deltas = raw.map((row) => row.map((v) => (globalShift ? 0 : roundTo(Math.max(-maxDelta, Math.min(maxDelta, v)), step))));
+  const deltas = raw.map((row) => row.map((v) => (globalShift || farSide ? 0 : roundTo(Math.max(-maxDelta, Math.min(maxDelta, v)), step))));
   const corrected: BedMesh = {
     ...mesh,
     points: mesh.points.map((row, r) => row.map((v, c) => Number((v + deltas[r][c]).toFixed(6)))),
@@ -2301,7 +2363,7 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
   const out = zones.filter((z) => z.status === "out_of_range");
   const edges = zones.filter((z) => z.status !== "out_of_range" && z.edge);
   let suggestion: string | null = null;
-  if (out.length || edges.length) {
+  if ((out.length || edges.length) && !farSide) {
     const way = (z: ZoneResult) => z.direction ?? z.edge;
     const lower = [...out, ...edges].filter((z) => way(z) === "lower").length;
     const raise = out.length + edges.length - lower;
@@ -2348,6 +2410,10 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
       (worstBlur === null
         ? "The edges at the patch seams could not be measured (too few clear dark-to-bright steps where the corners put them), so the photo's sharpness is unknown and every zone is reported uncertain: check the corners and photograph the sheet on the lit screen."
         : `The photo is too blurred: the edges at the patch seams spread over ${round2(worstBlur)} mm ${seamBlur.y! >= (seamBlur.x ?? 0) ? "across" : "along"} the extrusion lines beyond what the pixels explain (at most ${LADDER_MAX_SEAM_BLUR_MM}), so the lines (0.45 mm apart) are smeared and every zone is reported uncertain. Hold the camera still, focus on the sheet, and avoid strong JPEG compression.`);
+  } else if (darkRefused) {
+    suggestion =
+      (suggestion ? suggestion + " " : "") +
+      `The photo is too dark: the lit screen measures ${Math.round(scoreInfo.screen ?? 0)} of 255 (at least ${LADDER_MIN_SCREEN_LEVEL}), too few grey levels to tell bare screen from plastic; every zone is reported uncertain. Rephotograph with the screen brighter or a longer exposure (not overexposed plastic).`;
   } else if (screenRefused) {
     suggestion =
       (suggestion ? suggestion + " " : "") +
@@ -2396,15 +2462,15 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
       `([stepper_z] position_endstop ${globalShift.positionEndstopDelta > 0 ? "+" : ""}${globalShift.positionEndstopDelta.toFixed(3)} mm, or shift every mesh point by ${x > 0 ? "+" : ""}${x.toFixed(3)} mm), then print the ladder again.` +
       (suggestion ? ` (Details: ${suggestion})` : "");
   }
-  const unread = zones.filter((z) => z.status === "uncertain").length;
-  // Every readable zone beyond the same end, but some zones unreadable: no global shift is claimed (an unreadable
-  // zone supplies no evidence), only the pointer to the coarse test.
-  const readableZones = zones.filter((z) => z.status !== "uncertain");
-  const farSide = !globalShift && unread && readableZones.length ? (["lower", "raise"] as const).find((d) => readableZones.every((z) => z.status === "out_of_range" && z.direction === d)) : undefined;
-  if (farSide)
+  if (farSide) {
+    const end = farSide === "lower" ? offsets[0] : offsets[offsets.length - 1];
+    // A direction only when the end itself is on that side of 0 (council round 8: offsets −0.10…−0.04 read beyond
+    // the high end is "above −0.04", still possibly too HIGH, not "too close").
+    const sideKnown = farSide === "lower" ? end < 0 : end > 0;
     suggestion =
       (suggestion ? suggestion + " " : "") +
-      `Every readable zone (${readableZones.length}) is beyond the ladder's ${farSide === "lower" ? "low" : "high"} end and ${unread} zone(s) could not be read: the nozzle may be too ${farSide === "lower" ? "HIGH" : "CLOSE"} everywhere. No global shift is claimed from a partial reading: run the coarse Z test (generate_coarse_test) to measure it.`;
+      `Every readable zone (${readableZones.length}) is beyond the ladder's ${farSide === "lower" ? "low" : "high"} end (${end}) and ${unread} zone(s) could not be read${sideKnown ? `: the nozzle may be too ${farSide === "lower" ? "HIGH" : "CLOSE"} everywhere` : ""}. No global shift and no local correction are applied from a partial reading (the mesh is unchanged): run the coarse Z test (generate_coarse_test) to measure it.`;
+  }
   // Uncertain because every offset reads right (per-offset medians inside the deadband): the error there is
   // within the ladder's resolution, which is not the same as an unreadable photo. Not when the whole
   // reading was refused above, nor for zones dropped as unstable.
@@ -2430,7 +2496,7 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
   }
   const flat = deltas.flat();
   const result: LadderAnalysis = {
-    mesh: serializeMesh(globalShift ? mesh : corrected),
+    mesh: serializeMesh(globalShift || farSide ? mesh : corrected),
     meshName: mesh.name,
     deltas,
     zones,
@@ -2472,6 +2538,10 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
  */
 export function detectGlobalShift(zones: ZoneResult[], offsets?: number[]): GlobalShift | null {
   if (zones.length < 2 || zones.some((z) => z.status === "uncertain")) return null;
+  // Every zone must be covered: patches missing over part of a zone mean that part did not print right
+  // (council round 8: a 3×3 block missing in one zone, its back corner −0.12, read "raise ≥ 0.02" from the
+  // surviving front row and left column).
+  if (zones.some((z) => z.patches?.length && z.patches.filter((p) => p.missing).length > GLOBAL_SHIFT_MAX_MISSING * z.patches.length)) return null;
   // Offsets with a patch actually read in the zone (null: no patch list, every offset counts).
   const readIn = (z: ZoneResult) => (z.patches?.length ? z.patches.filter((p) => !p.missing).map((p) => p.offset) : null);
   for (const dir of ["lower", "raise"] as const) {
@@ -2502,15 +2572,17 @@ export function widerOffsets(offsets: number[], needLower: boolean, needRaise: b
   const n = offsets.length;
   const lo = offsets[0];
   const hi = offsets[n - 1];
-  const floor = Math.max(-LADDER_MAX_DELTA_CAP, round3(LADDER_MIN_CLEARANCE - layerHeight));
+  const floor = Math.max(-LADDER_MAX_DELTA_CAP, LADDER_MIN_CLEARANCE - layerHeight);
   // With the frame its second layer (at 2 × layerHeight) must clear the highest patch.
-  const ceil = frame ? Math.min(LADDER_MAX_DELTA_CAP, round3(layerHeight - FRAME_LAYER2_CLEARANCE)) : LADDER_MAX_DELTA_CAP;
+  const ceil = frame ? Math.min(LADDER_MAX_DELTA_CAP, layerHeight - FRAME_LAYER2_CLEARANCE) : LADDER_MAX_DELTA_CAP;
   // Never wider than new ladders allow (LADDER_MAX_OFFSET_GAP): a wider gap could not be read. Built in whole µm, so
   // every gap is exactly the step (council round 7: [−0.045, −0.02, 0.02, 0.046] widened to a 0.051 final gap,
   // which `offsetsProblem` refuses).
   const um = (v: number) => Math.round(v * 1000);
-  const floorU = um(floor);
-  const ceilU = um(ceil);
+  // The clearance floor rounds UP and the frame ceiling DOWN in whole µm (council round 8: layer 0.2006 gave
+  // −0.121 / +0.101, which the layout refuses).
+  const floorU = Math.ceil(floor * 1000 - 1e-6);
+  const ceilU = Math.floor(ceil * 1000 + 1e-6);
   const stepU = Math.max(0, Math.min(Math.floor((um(hi - lo) * 2) / (n - 1)), um(LADDER_MAX_OFFSET_GAP), Math.floor((ceilU - floorU) / (n - 1))));
   const center = needLower && !needRaise ? lo : needRaise && !needLower ? hi : (lo + hi) / 2;
   const start = Math.max(floorU, Math.min(ceilU - stepU * (n - 1), Math.round(um(center) - (stepU * (n - 1)) / 2)));
