@@ -24,7 +24,7 @@ import { describeLadder, generateCoarse, generateLadder, prepareLadderFile, runC
 import { COARSE_MAX_OFFSET, DEFAULT_COARSE } from "@/core/ladder/coarse";
 import { COARSE_MIN_LINE_ANISOTROPY, COARSE_MIN_PX_PER_MM } from "@/core/ladder/coarseAnalyze";
 import { COARSE_FAIL_SAFE_HOP, FAIL_SAFE_HOP, MAX_HEAT_SOAK, MAX_HOP, RAMP_MM, SHORT_TRAVEL_MM, STANDBY_TEMP } from "@/core/ladder/gcode";
-import { formatZoneGrid, LADDER_DEFAULT_MAX_DELTA, LADDER_MAX_DELTA_CAP } from "@/core/ladder/analyze";
+import { formatZoneGrid, LADDER_DEFAULT_MAX_DELTA, LADDER_LIMITS, LADDER_MAX_DELTA_CAP, LADDER_MAX_STEP_PER_PRINT } from "@/core/ladder/analyze";
 import { LADDER_PROJECT_SETTINGS } from "@/core/ladder/threemf";
 import { DEFAULT_LADDER, LADDER_MAX_OFFSET, LADDER_MIN_CLEARANCE } from "@/core/ladder/layout";
 import { APPLY_MAX_STEP, APPLY_MAX_STEP_CAP } from "./moonraker";
@@ -418,7 +418,8 @@ export function createMcpServer(
         "One value per zone (no in-zone gradient; neighbouring zones are blended). A zone where every offset is about equally rough (a rise under ~1.4×) is uncertain: the nozzle may be far off, run the coarse test.",
         "Sign convention: if a patch printed at offset o looks right, the nozzle there is too close by o, so the mesh delta is +o (positive raises the nozzle).",
         "Zones whose smoothest offset is the ladder's end, with a clear step down to it, are reported 'out_of_range' with a direction (and get the ladder's limit); a wider ladder is then suggested. Zones that cannot be read (too little contrast) are 'uncertain' and get no correction.",
-        `The zone planes are blended continuously onto the mesh points, clamped to ±max_delta (default ${LADDER_DEFAULT_MAX_DELTA}, max ${LADDER_MAX_DELTA_CAP}) and rounded to 0.005 mm.`,
+        `The zone planes are blended continuously onto the mesh points (a point never takes a neighbouring zone's sign; an uncertain zone's points get 0), capped at ±${LADDER_MAX_STEP_PER_PRINT} mm per print (and ±max_delta, default ${LADDER_DEFAULT_MAX_DELTA}, max ${LADDER_MAX_DELTA_CAP}) and rounded to 0.005 mm: a zone that needs more is reported as capped; apply, print another ladder and analyse again.`,
+        LADDER_LIMITS,
         "Returns the corrected mesh, the delta grid, per-zone delta/confidence/status and an annotated PNG (also attached). The mesh must be the one that was loaded when the ladder was printed.",
         "To apply: apply_mesh(mesh_text, max_delta) — ladder corrections can exceed apply_mesh's default 0.10 limit.",
         "Fail-safe reading: a patch that is missing, detached or see-through counts as 'not right' at its offset (too high or too close, the texture of the other offsets decides which) when no other patch of its offset in the zone could be read; zones that can be read still give a correction.",
@@ -455,7 +456,7 @@ export function createMcpServer(
         const s = d.summary;
         const head = [
           `Corrected mesh [bed_mesh ${d.meshName}] — ${s.ok}/${s.zones} zones OK, ${s.outOfRange} out of range, ${s.uncertain} uncertain.`,
-          `Max raise +${s.maxRaise.toFixed(3)} mm, max lower ${s.maxLower.toFixed(3)} mm (clamp ±${d.options.maxDelta}).`,
+          `Max raise +${s.maxRaise.toFixed(3)} mm, max lower ${s.maxLower.toFixed(3)} mm (capped at ±${Math.min(d.options.maxDelta, LADDER_MAX_STEP_PER_PRINT)} per print).`,
           `Corners (${d.cornersSource}): ${JSON.stringify(d.corners)}; fiducial score ${d.orientation.score}, margin ${d.orientation.margin}${d.orientation.agreesWithCorners ? "" : " — WARNING: the fiducial is not where these corners put it (rotated, mirrored or shifted?)"}.`,
           d.registration
             ? d.registration.applied

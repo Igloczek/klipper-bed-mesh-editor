@@ -611,12 +611,15 @@ describe("analyze_ladder on a synthetic backlit photo", () => {
     expect(r.deltas.flat().every((v) => v <= 0)).toBe(true);
   });
 
-  it("clamps mesh deltas to max_delta and rejects a cap above 0.20", () => {
+  it("clamps mesh deltas to max_delta and the per-print cap (±0.02), and rejects a cap above 0.20", () => {
     // One column of zones out of range: local, not a global shift.
     const img = renderLadderPhoto(layout, (x) => (x < layout.zones[0].rect.x1 ? 0.18 : 0));
     const r = analyzeLadder({ image: img, layout, mesh, annotate: false, options: { maxDelta: 0.05 } });
     expect(r.globalShift).toBeNull();
-    expect(Math.max(...r.deltas.flat())).toBe(0.05);
+    expect(Math.max(...r.deltas.flat())).toBe(0.02);
+    expect(r.suggestion).toMatch(/Capped/);
+    const small = analyzeLadder({ image: img, layout, mesh, annotate: false, options: { maxDelta: 0.01 } });
+    expect(Math.max(...small.deltas.flat())).toBe(0.01);
     expect(() => analyzeLadder({ image: img, layout, mesh, options: { maxDelta: 0.25 } })).toThrow(/max_delta/);
   });
 });
@@ -1726,6 +1729,57 @@ describe("v1.5.4 council: the texture reading must not invert", () => {
         for (let i = 0; i < 16; i++) for (let j = 0; j < 16; j++) if (truth((mesh.maxX * j) / 15, (mesh.maxY * i) / 15) * r.deltas[i][j] < 0) wrong++;
         expect(wrong, `n ${n}`).toBe(0);
       }
+    });
+  });
+
+  describe("round 11 (owner's decision: fixes, ±0.02 per print, documented limits)", () => {
+    const C = { frontLeft: { x: 260, y: 1400 }, frontRight: { x: 1560, y: 1380 }, backRight: { x: 1500, y: 110 }, backLeft: { x: 300, y: 90 } };
+    const ramp = (x: number) => Math.min(1, Math.max(0, x));
+    const wrongPoints = (r: { deltas: number[][] }, truth: (x: number, y: number) => number) => {
+      let n = 0;
+      for (let i = 0; i < 16; i++)
+        for (let j = 0; j < 16; j++) {
+          const x = mesh.minX + ((mesh.maxX - mesh.minX) * j) / 15;
+          const y = mesh.minY + ((mesh.maxY - mesh.minY) * i) / 15;
+          if (truth(x, y) * r.deltas[i][j] < 0) n++;
+        }
+      return n;
+    };
+
+    it("blending never carries a neighbour's raise into a zone that needs lowering; corrections are capped at ±0.02", () => {
+      // Before (fec5c3d): +0.04 → −0.05 across the middle column: 32 points needing lowering got +0.01…+0.02 from the
+      // neighbouring raises (the −0.05 zones are uncertain: no lowering from the ladder's low end).
+      const truth = (x: number) => {
+        const u = ramp((x - layout.zones[1].rect.x1 + 20) / 40);
+        return 0.04 - 0.09 * u * u * (3 - 2 * u);
+      };
+      const r = analyzeLadder({ image: renderLadderPhoto(layout, (x) => truth(x), { supersample: 2 }), layout, mesh, corners: C, annotate: false });
+      expect(wrongPoints(r, (x) => truth(x))).toBe(0);
+      expect(Math.max(...r.deltas.flat().map(Math.abs))).toBeLessThanOrEqual(0.02 + 1e-9);
+      expect(r.zones.some((z) => z.delta > 0.02)).toBe(true);
+      expect(r.suggestion).toMatch(/Capped: .*at most 0\.02 mm per print.*print another ladder/);
+      expect(r.suggestion).toMatch(/Known limits/);
+    });
+
+    it("smoothest at offset 0 exactly gives no correction (uneven ladder, weak too-high response)", () => {
+      // Before: offsets −0.08, −0.05, 0, +0.05, truth −0.03, highGain 0.3 → +0.005…+0.01 on all 256 points.
+      const lay = generateLayout({ bedX: 245, bedY: 245, offsets: [-0.08, -0.05, 0, 0.05] });
+      const r = analyzeLadder({ image: renderLadderPhoto(lay, () => -0.03, { supersample: 2, highGain: 0.3 }), layout: lay, mesh, annotate: false });
+      expect(r.deltas.flat().every((v) => v <= 0)).toBe(true);
+    });
+
+    it("a global shift returns no correction and no \"Apply this correction\" advice", () => {
+      // Before: a pit at 0.47–0.72 of zone 2,2 (−0.12), the rest +0.07: "GLOBAL SHIFT … (Details: … Apply this correction …)".
+      const z = layout.zones[8].rect;
+      const w = z.x1 - z.x0;
+      const truth = (x: number, y: number) => {
+        const t = ramp((Math.min(x - z.x0, y - z.y0) / w - 0.47) / 0.25);
+        return 0.07 - 0.19 * t * t * (3 - 2 * t);
+      };
+      const r = analyzeLadder({ image: renderLadderPhoto(layout, truth, { supersample: 2 }), layout, mesh, corners: C, annotate: false });
+      expect(r.deltas.flat().every((v) => v === 0)).toBe(true);
+      expect(r.suggestion ?? "").not.toMatch(/Apply this correction/);
+      if (r.globalShift) expect(r.suggestion).toMatch(/no position_endstop value.*coarse Z test/);
     });
   });
 });
