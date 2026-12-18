@@ -687,6 +687,7 @@ export function patchScores(rect: RgbaImage, layout: LadderLayout, shift: ShiftF
     for (let y = wdw.y0; y < wdw.y1; y++) mask.fill(1, y * S + wdw.x0, y * S + wdw.x1);
   });
   const pxPerMm = (S - 1) / (layout.sheet.x1 - layout.sheet.x0);
+  const pxPerMmY = (S - 1) / (layout.sheet.y1 - layout.sheet.y0);
   const masked = (src: Float32Array, r: number) => {
     const LM = new Float32Array(N);
     for (let i = 0; i < N; i++) LM[i] = src[i] * mask[i];
@@ -744,7 +745,7 @@ export function patchScores(rect: RgbaImage, layout: LadderLayout, shift: ShiftF
     // A few stray bright pixels (dust, glare) are not a gap.
     const gap = Math.max(0, f.speck - 0.3) / 3;
     const ridge = Math.max(0, f.mid - base - RIDGE_TEXTURE_MARGIN) / 0.8;
-    const texture = windowTexture(L, S, windows[idx], pxPerMm, stats.plastic > 0 ? stats.plastic : stats.medians[idx]);
+    const texture = windowTexture(L, S, windows[idx], { x: pxPerMm, y: pxPerMmY }, stats.plastic > 0 ? stats.plastic : stats.medians[idx]);
     const level = stats.lit ? (stats.medians[idx] - stats.plastic) / Math.max(1, stats.screen - stats.plastic) : 0;
     const bright = stats.plastic > 0 ? stats.medians[idx] / stats.plastic : 1;
     return {
@@ -779,7 +780,12 @@ function windowStats(L: Float32Array, S: number, windows: { x0: number; x1: numb
   if (!all.length) return { medians, plastic: 0, screen: 0, lit: false };
   all.sort((a, b) => a - b);
   const sortedMed = [...medians].sort((a, b) => a - b);
-  const plastic = sortedMed[Math.floor(sortedMed.length * 0.25)];
+  // The plastic level: the 25th percentile of the window medians (most patches are present). When more than
+  // three quarters are gone, that percentile is bare screen and nothing would look missing (council round 3:
+  // 108 of 144 missing, truth −0.12 → "raise +0.04 globally"); then the 5th percentile, if it is clearly darker.
+  const p25 = sortedMed[Math.floor(sortedMed.length * 0.25)];
+  const p5 = sortedMed[Math.floor(sortedMed.length * 0.05)];
+  const plastic = p25 > p5 * 1.15 + 8 ? p5 : p25;
   const screen = all[Math.min(all.length - 1, Math.floor(all.length * 0.995))];
   // No clearly brighter screen in view: nothing is missing.
   return { medians, plastic, screen, lit: screen > plastic * 1.15 + 8 };
@@ -811,16 +817,30 @@ export function missingWindows(L: Float32Array, S: number, windows: { x0: number
  * is the smoothest (the coarse test's principle, coarseAnalyze.ts). Brightness alone is not used: a thin
  * over-squished patch leaks as much light as a gapped one (v1.5.3 print, photo B).
  */
-export function windowTexture(L: Float32Array, S: number, w: { x0: number; x1: number; y0: number; y1: number }, pxPerMm: number, level: number): number | null {
-  const lp = Math.max(0, Math.round(TEXTURE_FINE_MM * pxPerMm));
-  const hp = Math.max(1, Math.round(TEXTURE_COARSE_MM * pxPerMm));
-  const sw = Math.max(2, Math.round(TEXTURE_STRIP_MM * pxPerMm));
+export function windowTexture(
+  L: Float32Array,
+  S: number,
+  w: { x0: number; x1: number; y0: number; y1: number },
+  pxPerMm: number | { x: number; y: number },
+  level: number,
+): number | null {
+  // The rectified image is square, so a non-square sheet has its own scale per axis (council round 3: a
+  // tall, narrow sheet filtered its across-line profiles at the X scale, washed the 0.45 mm lines out and
+  // read a slightly too-high nozzle as +0.03 at confidence 1).
+  const pm = typeof pxPerMm === "number" ? { x: pxPerMm, y: pxPerMm } : pxPerMm;
+  const radii = (scale: number) => ({ lp: Math.max(0, Math.round(TEXTURE_FINE_MM * scale)), hp: Math.max(1, Math.round(TEXTURE_COARSE_MM * scale)), sw: Math.max(2, Math.round(TEXTURE_STRIP_MM * scale)) });
+  const rx = radii(pm.x);
+  const ry = radii(pm.y);
   const W = w.x1 - w.x0;
   const H = w.y1 - w.y0;
-  if (Math.min(W, H) < Math.max(4 * hp, sw) || !(level > 0)) return null;
+  if (H < Math.max(4 * ry.hp, ry.sw) || W < Math.max(4 * rx.hp, rx.sw) || !(level > 0)) return null;
   // Band-pass energy of 1-D profiles: `across` = along the image's columns (profiles across lines along X).
   const energy = (across: boolean) => {
     const len = across ? H : W;
+    // Profiles across the lines run along Y (filter at the Y scale, strips along X at the X scale), and
+    // the other way round along them.
+    const { lp, hp } = across ? ry : rx;
+    const sw = across ? rx.sw : ry.sw;
     const prof = new Float64Array(len);
     const pre = new Float64Array(len + 1);
     const avg = (i: number, r: number) => {
@@ -1244,7 +1264,10 @@ export function textureZone(samples: TextureSample[], offsets: number[], step: n
   const levels = new Map<number, number[]>();
   const brights = new Map<number, number[]>();
   for (const s of samples) {
-    if (s.texture === null || !(s.texture > 0)) continue;
+    // A texture of 0 is a reading (a patch so smooth, or a photo so compressed, that no line shows): dropping
+    // it left only the rougher patches of the smoothest offset (council round 3: JPEG quality 40 reversed
+    // the sign); kept at the log floor.
+    if (s.texture === null || !(s.texture >= 0)) continue;
     byO.set(s.offset, [...(byO.get(s.offset) ?? []), Math.log(Math.max(1e-3, s.texture))]);
     levels.set(s.offset, [...(levels.get(s.offset) ?? []), s.level ?? 0]);
     brights.set(s.offset, [...(brights.get(s.offset) ?? []), s.bright ?? 1]);
@@ -1930,11 +1953,13 @@ export function detectGlobalShift(zones: ZoneResult[]): GlobalShift | null {
       if (against) return null;
       // The true value lies beyond the ladder's end on that side, at least half a step past the end's
       // neighbour (`beyond`); the smallest of those over the zones.
-      const bounds = beyond.map((z) => z.beyond ?? z.delta);
+      // Every readable zone bounds it: one read inside the ladder needs only its own delta (council round 3:
+      // two columns −0.06 and one −0.01 said "lower everywhere by at least 0.04").
+      const bounds = readable.map((z) => (z.status === "out_of_range" ? (z.beyond ?? z.delta) : z.delta));
       const atLeast = round3(dir === "lower" ? Math.max(...bounds) : Math.min(...bounds));
       // Only a correction toward the side it names: a one-sided ladder (all offsets negative, read "too
       // close") does not tell how much to raise, and its end would lower the nozzle.
-      if (dir === "lower" ? !(atLeast < 0) : !(atLeast > 0)) return null;
+      if (dir === "lower" ? !(atLeast < -GLOBAL_SHIFT_CONTRA) : !(atLeast > GLOBAL_SHIFT_CONTRA)) return null;
       return { direction: dir, atLeast, positionEndstopDelta: round3(-atLeast) || 0, zones: beyond.length, readable: readable.length };
     }
   }
