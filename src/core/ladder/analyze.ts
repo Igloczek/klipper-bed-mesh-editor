@@ -786,9 +786,11 @@ function windowStats(L: Float32Array, S: number, windows: { x0: number; x1: numb
   // all windows is bare screen once enough patches are gone (council round 3: 108 of 144 missing; round 4:
   // 552 of 576 missing put even the 5th percentile on the screen → nothing missing, "raise +0.04 globally").
   // The medians are split in two (Otsu, least within-class squared error); the split counts only when the
-  // bright class is clearly brighter (the same contrast as `lit` below), otherwise all windows are one class.
-  const plastic = percentile(darkClass(sortedMed), 0.25);
+  // bright class is clearly brighter (the same contrast as `lit` below) AND is the screen (within
+  // `DARK_CLASS_SCREEN_SHARE` of the dark-to-screen range of it): a shadow, tape or a dim monitor corner over a few patches makes a
+  // dark class too, and taking it as the plastic called 127–135 of 144 patches missing (council round 4, Opus).
   const screen = all[Math.min(all.length - 1, Math.floor(all.length * 0.995))];
+  const plastic = percentile(darkClass(sortedMed, screen), 0.25);
   // No clearly brighter screen in view: nothing is missing.
   return { medians, plastic, screen, lit: screen > plastic * 1.15 + 8 };
 }
@@ -797,8 +799,15 @@ function percentile(sorted: number[], q: number): number {
   return sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * q))];
 }
 
+/**
+ * The bright class of window medians is bare screen only within this share of the dark-to-screen range of the
+ * screen level (synthetic: missing patches 0.033–0.035; a 0.6–0.75 shadow or a dimmed 3×3 block over present
+ * patches 0.17–0.35).
+ */
+const DARK_CLASS_SCREEN_SHARE = 0.1;
+
 /** The darker class of sorted window medians when they split clearly into plastic and screen, else all of them. */
-export function darkClass(sorted: number[]): number[] {
+export function darkClass(sorted: number[], screen: number): number[] {
   const n = sorted.length;
   if (n < 2) return sorted;
   const pre = [0];
@@ -820,7 +829,9 @@ export function darkClass(sorted: number[]): number[] {
   const dark = sorted.slice(0, best);
   const bright = sorted.slice(best);
   const md = (v: number[]) => v[v.length >> 1];
-  return md(bright) > md(dark) * 1.15 + 8 ? dark : sorted;
+  const d = md(dark);
+  const b = md(bright);
+  return b > d * 1.15 + 8 && screen - b <= DARK_CLASS_SCREEN_SHARE * (screen - d) ? dark : sorted;
 }
 
 /** Windows that show (mostly) bare screen: the patch is missing. */

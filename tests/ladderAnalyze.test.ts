@@ -432,7 +432,10 @@ describe("analyze_ladder on a synthetic backlit photo", () => {
     expect(r.summary.uncertain).toBeLessThanOrEqual(1);
     for (const z of r.zones) {
       const zr = wide.zones.find((q) => q.zx === z.zx && q.zy === z.zy)!;
-      expect(Math.abs(field(zr.cx, zr.cy) - z.delta)).toBeLessThanOrEqual(step / 2 + 0.005);
+      const truth = field(zr.cx, zr.cy);
+      expect(Math.abs(truth - z.delta)).toBeLessThanOrEqual(step / 2 + 0.005);
+      // The slack must not hide a flip: a zone whose truth is clearly off 0 keeps its sign.
+      if (z.status !== "uncertain" && Math.abs(truth) > step / 4) expect(Math.sign(z.delta)).toBe(Math.sign(truth));
     }
     const keystone = { frontLeft: { x: 200, y: 1400 }, frontRight: { x: 1620, y: 1400 }, backRight: { x: 1460, y: 110 }, backLeft: { x: 360, y: 110 } };
     const k = analyzeLadder({ image: renderLadderPhoto(layout, field, { corners: keystone }), layout, mesh, annotate: false });
@@ -994,6 +997,23 @@ describe("v1.5.4 council: the texture reading must not invert", () => {
         expect(r.summary.missingPatches).toBe(lay.patches.filter(missing).length);
         expect(r.globalShift?.direction).not.toBe("raise");
         expect(r.deltas.flat().every((v) => v <= 0)).toBe(true);
+      }
+    });
+
+    it("a shadow over part of the sheet is not taken for the plastic level: nothing goes missing, the zones read", () => {
+      // Round 3's p5 fallback (and a plain two-class split) took the 16 shadowed windows as the plastic: 128 of 144 missing.
+      const C = { frontLeft: { x: 260, y: 1400 }, frontRight: { x: 1560, y: 1380 }, backRight: { x: 1500, y: 110 }, backLeft: { x: 300, y: 90 } };
+      for (const truth of [-0.03, 0.02]) {
+        const base = renderLadderPhoto(layout, () => truth, { supersample: 2 });
+        for (const gain of [0.6, 0.75]) {
+          const img = { ...base, data: new Uint8Array(base.data) };
+          for (let y = 90; y < 520; y++) for (let x = 1120; x < 1600; x++) for (let c = 0; c < 3; c++) img.data[(y * img.width + x) * 4 + c] = Math.round(img.data[(y * img.width + x) * 4 + c] * gain);
+          const r = analyzeLadder({ image: img, layout, mesh, corners: C, annotate: false });
+          expect(r.summary.missingPatches, `truth ${truth} gain ${gain}`).toBe(0);
+          const read = r.zones.filter((z) => z.status !== "uncertain");
+          expect(read.length).toBeGreaterThanOrEqual(8);
+          for (const z of read) expect(Math.sign(z.delta)).toBe(Math.sign(truth));
+        }
       }
     });
 
