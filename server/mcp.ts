@@ -171,7 +171,7 @@ export function createMcpServer(
         bed_y: z.number().positive().describe("Bed size Y in mm."),
         zones_x: z.number().int().min(2).max(12).optional().describe("Default: fitted to the bed (~80 mm zones; 3 on a 245 mm bed, 4×2 on 300×200). More zones = more, smaller patches = a much longer print (first-layer infill on short lines is acceleration-bound)."),
         zones_y: z.number().int().min(2).max(12).optional().describe("Default: fitted to the bed, like zones_x."),
-        offsets: z.array(z.number()).min(3).max(9).optional().describe(`Z offsets in mm. Default ${JSON.stringify(DEFAULT_LADDER.offsets)}. With the frame (default) the highest offset must be <= layer_height - 0.1 (+0.10 at 0.2 mm), so its second layer clears every patch; use frame: false for higher offsets.`),
+        offsets: z.array(z.number()).min(3).max(9).optional().describe(`Z offsets in mm. Default ${JSON.stringify(DEFAULT_LADDER.offsets)}. At least 3 values, adjacent ones at most 0.08 apart (the reading cannot place the answer inside a wider gap). With the frame (default) the highest offset must be <= layer_height - 0.1 (+0.10 at 0.2 mm), so its second layer clears every patch; use frame: false for higher offsets.`),
         layer_height: z.number().positive().optional().describe(`Strip thickness = first layer height, mm. Default ${DEFAULT_LADDER.layerHeight}.`),
         patch_size: z.number().min(0).optional().describe("Patch side, mm. Default 0 = as large as fits (18.5 mm on a 245 mm bed with 3×3 zones of 4×4, the frame (6.5 mm band) and the default 5 mm margin; 19.58 mm without the frame)."),
         gap: z.number().min(0).max(3).optional().describe(`Gap between zones, mm. Default ${DEFAULT_LADDER.gap}: zones touch, so the ladder is one solid sheet (recommended; separate pieces must be reassembled exactly for the photo). Must be 0 with the frame.`),
@@ -422,7 +422,7 @@ export function createMcpServer(
         "Returns the corrected mesh, the delta grid, per-zone delta/confidence/status and an annotated PNG (also attached). The mesh must be the one that was loaded when the ladder was printed.",
         "To apply: apply_mesh(mesh_text, max_delta) — ladder corrections can exceed apply_mesh's default 0.10 limit.",
         "Fail-safe reading: a patch that is missing, detached or see-through counts as 'not right' at its offset (too high or too close, the texture of the other offsets decides which) when no other patch of its offset in the zone could be read; zones that can be read still give a correction.",
-        "Global shift: when most readable zones lie beyond the ladder on the same side, the printer's global Z is off: globalShift is returned (at least how much, and the position_endstop change), with NO local correction (deltas 0, mesh unchanged); fix the global Z (coarse test) and print the ladder again.",
+        "Global shift: when every readable zone lies beyond the ladder on the same side, the printer's global Z is off: globalShift is returned (at least how much — up to the end offset's neighbour, a conservative bound — and the position_endstop change), with NO local correction (deltas 0, mesh unchanged); fix the global Z (coarse test) and print the ladder again.",
       ].join(" "),
       inputSchema: {
         image_path: z.string().optional().describe("Path to a JPEG/PNG photo."),

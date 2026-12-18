@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Textarea } from "@/components/ui/textarea";
 import { Check, Copy, Download, FileCode, Layers, Loader2, ScanSearch, Upload, X } from "lucide-vue-next";
-import { DEFAULT_LADDER, defaultZones } from "@/core/ladder/layout";
+import { DEFAULT_LADDER, defaultZones, offsetsProblem } from "@/core/ladder/layout";
 import { extractMeshBlock, parseMesh } from "@/utils/meshParser";
 import {
   ladderAnalyze,
@@ -94,7 +94,7 @@ const offsets = computed(() =>
     .filter(Boolean)
     .map(Number),
 );
-const offsetsValid = computed(() => offsets.value.length >= 3 && offsets.value.every((v) => Number.isFinite(v) && Math.abs(v) <= 0.2));
+const offsetsValid = computed(() => offsets.value.every((v) => Number.isFinite(v) && Math.abs(v) <= 0.2) && offsetsProblem(offsets.value) === null);
 
 function download(data: BlobPart, name: string, type: string) {
   const a = document.createElement("a");

@@ -246,6 +246,11 @@ describe("web API ladder endpoints", () => {
     });
     expect(twoOffsets.status).toBe(400);
     expect((await twoOffsets.json()).error).toMatch(/at least 3/);
+    const wideGap = await post("/api/ladder/generate", JSON.stringify({ bedX: 80, bedY: 80, zonesX: 2, zonesY: 2, offsets: [-0.1, -0.04, 0.08, 0.1], frame: false }), {
+      "content-type": "application/json",
+    });
+    expect(wideGap.status).toBe(400);
+    expect((await wideGap.json()).error).toMatch(/at most 0.08 mm apart/);
 
     const pf = new FormData();
     pf.append("gcode", new Blob([fixtureText("ladder-small-noframe-orca-labels.gcode")]), "x.gcode");
