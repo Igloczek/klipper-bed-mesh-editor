@@ -25,7 +25,7 @@ import { serializeMesh } from "@/utils/meshParser";
 import { drawText, textWidth } from "../annotate";
 import { detectQuad } from "../corners";
 import { roundTo } from "../deltas";
-import { quadShapeProblem, type SheetCorners } from "../geometry";
+import { applyHomography, quadShapeProblem, solveHomography, type SheetCorners } from "../geometry";
 import { boxBlur, createImage, luma, type RgbaImage } from "../image";
 import { rectify } from "../rectify";
 import { FRAME_LAYER2_CLEARANCE, LADDER_MAX_OFFSET_GAP, LADDER_MIN_CLEARANCE, type LadderLayout, type LadderZone, type Rect } from "./layout";
@@ -663,7 +663,7 @@ const SPECK_LEVEL = 11;
 const RIDGE_TEXTURE_MARGIN = 0.2;
 
 /** Per-patch features on the rectified sheet; background estimates only use patch pixels. */
-export function patchScores(rect: RgbaImage, layout: LadderLayout, shift: ShiftField | null = null): PatchScore[] {
+export function patchScores(rect: RgbaImage, layout: LadderLayout, shift: ShiftField | null = null, ring: ScreenRing | null = null): PatchScore[] {
   const S = rect.width;
   const N = S * S;
   const L = luma(rect);
@@ -683,8 +683,8 @@ export function patchScores(rect: RgbaImage, layout: LadderLayout, shift: ShiftF
   // bare screen. Compare each window with the plastic level (a low percentile
   // of the window medians: most patches are present) and the screen level (the
   // brightest pixels); a window mostly brighter than halfway is empty.
-  const missing = missingWindows(L, S, windows);
-  const stats = windowStats(L, S, windows);
+  const missing = missingWindows(L, S, windows, ring);
+  const stats = windowStats(L, S, windows, ring);
   windows.forEach((wdw, idx) => {
     if (missing[idx]) return; // an empty window must not set the background or the median of the others
     for (let y = wdw.y0; y < wdw.y1; y++) mask.fill(1, y * S + wdw.x0, y * S + wdw.x1);
@@ -779,6 +779,120 @@ type Win = { x0: number; x1: number; y0: number; y1: number };
  */
 const SCREEN_ROUGHNESS_SHARE = 0.5;
 
+/** Screen brightness predicted at a point of the rectified sheet (x, y = pixel / size − 0.5; back at y = −0.5). */
+export type ScreenRing = (x: number, y: number) => number;
+
+/** A window whose median is below this share of the screen predicted there is plastic (bare screen reads ~1). */
+const RING_PLASTIC_RATIO = 0.85;
+
+/**
+ * The lit screen just outside the sheet (2–5 mm beyond its outline, 48 positions per side), fitted with a smooth
+ * log-quadratic surface (1, x, y, x², y²) and used inside the sheet as the bare-screen level: a missing patch is
+ * compared with the screen it actually shows instead of a level guessed from the windows. Samples darker than the
+ * fit (the bezel, an object on the screen, the band's rim) are dropped, 4 passes, after a first cut at 0.6× the
+ * 90th percentile. null (the windows are used, as
+ * before) when fewer than 3 sides keep 12 positions each — a tightly cropped photo.
+ */
+export function screenRing(image: RgbaImage, corners: SheetCorners, size: number, layout: LadderLayout): ScreenRing | null {
+  const s = size - 1;
+  const h = solveHomography(
+    [
+      { x: 0, y: 0 },
+      { x: s, y: 0 },
+      { x: s, y: s },
+      { x: 0, y: s },
+    ],
+    [corners.backLeft, corners.backRight, corners.frontRight, corners.frontLeft],
+  );
+  if (!h) return null;
+  const W = image.width;
+  const H = image.height;
+  const d = image.data;
+  const lum = (x: number, y: number) => {
+    const xi = Math.round(x);
+    const yi = Math.round(y);
+    if (xi < 1 || yi < 1 || xi + 1 >= W || yi + 1 >= H) return NaN;
+    let t = 0;
+    for (let dy = -1; dy <= 1; dy++)
+      for (let dx = -1; dx <= 1; dx++) {
+        const i = ((yi + dy) * W + xi + dx) * 4;
+        t += 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+      }
+    return t / 9;
+  };
+  const pxX = s / (layout.sheet.x1 - layout.sheet.x0);
+  const pxY = s / (layout.sheet.y1 - layout.sheet.y0);
+  const pts: { x: number; y: number; v: number; side: number }[] = [];
+  for (let side = 0; side < 4; side++)
+    for (let j = 0; j < 48; j++) {
+      const f = 0.03 + (0.94 * j) / 47;
+      const vals: number[] = [];
+      let px = 0;
+      let py = 0;
+      for (const mm of [2, 3, 4, 5]) {
+        // 0 back, 1 right, 2 front, 3 left.
+        const x = side === 1 ? s + mm * pxX : side === 3 ? -mm * pxX : f * s;
+        const y = side === 0 ? -mm * pxY : side === 2 ? s + mm * pxY : f * s;
+        const p = applyHomography(h, { x, y });
+        const v = lum(p.x, p.y);
+        if (Number.isFinite(v)) vals.push(v);
+        px = x;
+        py = y;
+      }
+      if (vals.length < 2) continue;
+      vals.sort((a, b) => a - b);
+      pts.push({ x: px / size - 0.5, y: py / size - 0.5, v: Math.log(Math.max(1, vals[vals.length >> 1])), side });
+    }
+  if (process.env.RINGDBG) for (let k = 0; k < 4; k++) console.log('side', k, pts.filter((p) => p.side === k).map((p) => Math.exp(p.v).toFixed(0)).join(' '));
+  if (pts.length < 36) return null;
+  const terms = (x: number, y: number) => [1, x, y, x * x, y * y];
+  // The screen is the brightest thing around the sheet: start from the samples within 0.6× of the 90th percentile
+  // (a black bezel along one side would otherwise bend the whole fit, real photo B).
+  const top = percentile(pts.map((p) => p.v).sort((a, b) => a - b), 0.9);
+  let keep = pts.map((p) => p.v >= top + Math.log(0.6));
+  let coef: number[] | null = null;
+  for (let it = 0; it < 4; it++) {
+    const use = pts.filter((_, i) => keep[i]);
+    const sides = [0, 1, 2, 3].filter((k) => use.filter((p) => p.side === k).length >= 12);
+    if (sides.length < 3) return null;
+    coef = leastSquares(use.map((p) => terms(p.x, p.y)), use.map((p) => p.v));
+    if (!coef) return null;
+    const c = coef;
+    const res = pts.map((p) => p.v - terms(p.x, p.y).reduce((a, t, k) => a + t * c[k], 0));
+    const kept = res.filter((_, i) => keep[i]).map(Math.abs).sort((a, b) => a - b);
+    const spread = Math.max(0.02, 2.5 * kept[kept.length >> 1]);
+    keep = res.map((r, i) => r > -spread && r < 2 * spread && pts[i].v >= top + Math.log(0.6));
+  }
+  const use = pts.filter((_, i) => keep[i]);
+  if ([0, 1, 2, 3].filter((k) => use.filter((p) => p.side === k).length >= 12).length < 3) return null;
+  const c = coef!;
+  return (x, y) => Math.exp(terms(x, y).reduce((a, t, k) => a + t * c[k], 0));
+}
+
+/** Least squares by the normal equations (Gaussian elimination, partial pivoting); null when singular. */
+function leastSquares(rows: number[][], v: number[]): number[] | null {
+  const m = rows[0]?.length ?? 0;
+  const A = Array.from({ length: m }, () => Array<number>(m + 1).fill(0));
+  rows.forEach((r, i) => {
+    for (let a = 0; a < m; a++) {
+      for (let b = 0; b < m; b++) A[a][b] += r[a] * r[b];
+      A[a][m] += r[a] * v[i];
+    }
+  });
+  for (let i = 0; i < m; i++) {
+    let best = i;
+    for (let j = i + 1; j < m; j++) if (Math.abs(A[j][i]) > Math.abs(A[best][i])) best = j;
+    [A[i], A[best]] = [A[best], A[i]];
+    if (Math.abs(A[i][i]) < 1e-12) return null;
+    for (let j = 0; j < m; j++) {
+      if (j === i) continue;
+      const f = A[j][i] / A[i][i];
+      for (let k = i; k <= m; k++) A[j][k] -= f * A[i][k];
+    }
+  }
+  return A.map((r, i) => r[m] / r[i]);
+}
+
 /**
  * Window medians and per-window illumination gains, the plastic level (25th percentile of the medians, of the
  * dark class when the windows split into plastic and bare screen) and the screen level (brightest pixels).
@@ -791,7 +905,7 @@ const SCREEN_ROUGHNESS_SHARE = 0.5;
  * window is normalised by the screen's illumination plane (`gain`). Otherwise the windows are one class, gain 1:
  * exactly the plain 25th percentile (no real photo so far splits).
  */
-function windowStats(L: Float32Array, S: number, windows: Win[]) {
+function windowStats(L: Float32Array, S: number, windows: Win[], ring: ScreenRing | null = null) {
   const medians: number[] = [];
   const rough: number[] = [];
   const cx: number[] = [];
@@ -817,8 +931,27 @@ function windowStats(L: Float32Array, S: number, windows: Win[]) {
   }
   const n = windows.length;
   const gain = Array<number>(n).fill(1);
-  if (!n) return { medians, gain, plastic: 0, screen: 0, lit: false };
+  if (!n) return { medians, gain, plastic: 0, screen: 0, lit: false, ringPlastic: null, ref: 0 };
   const logs = medians.map((m) => Math.log(Math.max(1, m)));
+  if (ring) {
+    // The screen's own brightness, measured just outside the sheet (screenRing): a window is plastic when it is
+    // clearly darker than the screen predicted there. No roughness test (council round 6: ±9 sensor noise made
+    // bare screen as rough as plastic, 0 of 108 missing patches were found, +0.02 at confidence 1).
+    const ref = ring(0, 0);
+    const ratio = medians.map((m, i) => m / ring(cx[i], cy[i]));
+    for (let i = 0; i < n; i++) gain[i] = ref / ring(cx[i], cy[i]);
+    const dark = ratio.filter((r) => r < RING_PLASTIC_RATIO).sort((a, b) => a - b);
+    const plasticRatio = dark.length ? percentile(dark, 0.25) : 1;
+    const norm = medians.map((m, i) => m * gain[i]);
+    const all: number[] = [];
+    windows.forEach((w, i) => {
+      for (let y = w.y0; y < w.y1; y += 6) for (let x = w.x0; x < w.x1; x += 6) all.push(L[y * S + x] * gain[i]);
+    });
+    all.sort((a, b) => a - b);
+    const screen = all[Math.min(all.length - 1, Math.floor(all.length * 0.995))];
+    const plastic = dark.length ? plasticRatio * ref : percentile([...norm].sort((a, b) => a - b), 0.25);
+    return { medians: norm, gain, plastic, screen, lit: screen > plastic * 1.15 + 8, ringPlastic: dark.length ? plasticRatio : null, ref };
+  }
   const screenClass = screenWindows(logs, rough, cx, cy);
   if (screenClass) {
     const pl = fitPlane(logs, cx, cy, screenClass.bright);
@@ -834,7 +967,7 @@ function windowStats(L: Float32Array, S: number, windows: Win[]) {
   const base = screenClass ? norm.filter((_, i) => !screenClass.bright[i]) : norm;
   const plastic = percentile([...base].sort((a, b) => a - b), 0.25);
   // No clearly brighter screen in view: nothing is missing.
-  return { medians: norm, gain, plastic, screen, lit: screen > plastic * 1.15 + 8 };
+  return { medians: norm, gain, plastic, screen, lit: screen > plastic * 1.15 + 8, ringPlastic: null as number | null, ref: 0 };
 }
 
 function percentile(sorted: number[], q: number): number {
@@ -921,8 +1054,23 @@ export function screenWindows(logs: number[], rough: number[], x: number[], y: n
 }
 
 /** Windows that show (mostly) bare screen: the patch is missing (pixels normalised by the illumination gain). */
-export function missingWindows(L: Float32Array, S: number, windows: Win[]): boolean[] {
-  const { plastic, screen, lit, gain } = windowStats(L, S, windows);
+export function missingWindows(L: Float32Array, S: number, windows: Win[], ring: ScreenRing | null = null): boolean[] {
+  const { plastic, screen, lit, gain, ringPlastic, ref } = windowStats(L, S, windows, ring);
+  if (ring) {
+    // Halfway between the plastic and the screen measured around the sheet (both normalised to the centre).
+    if (ringPlastic === null) return windows.map(() => false);
+    const cut = ((ringPlastic + 1) / 2) * ref;
+    return windows.map((w, i) => {
+      let n = 0;
+      let bright = 0;
+      for (let y = w.y0; y < w.y1; y += 2)
+        for (let x = w.x0; x < w.x1; x += 2) {
+          n++;
+          if (L[y * S + x] * gain[i] > cut) bright++;
+        }
+      return n > 0 && bright / n > MISSING_SHARE;
+    });
+  }
   if (!lit) return windows.map(() => false);
   const half = (plastic + screen) / 2;
   return windows.map((w, i) => {
@@ -1005,79 +1153,84 @@ export function windowTexture(
 const TEXTURE_FINE_MM = 0.08;
 /** Texture band: coarser than this is lighting/thickness drift (mm, moving-average radius). */
 const TEXTURE_COARSE_MM = 0.6;
-/** The sheet's outline may spread over at most this much (mm, 10–90 %, beyond the pixel sampling) for the lines to be read. */
-export const LADDER_MAX_EDGE_BLUR_MM = 0.4;
+/**
+ * Seam edges may spread over at most this much (mm, steepest-slope width, beyond the pixel sampling) across the lines (and along them when measurable) on either
+ * axis of the sheet for the lines to be read. Real backlit photos so far: 0–0.32 mm; synthetic clean 0.13;
+ * blur σ 0.8 / 1.1 / 1.6 px at 5.5 px/mm: 0.40 / 0.51 / 0.67 (σ 0.8 still reads right, σ ≥ 1.1 flips signs).
+ */
+export const LADDER_MAX_SEAM_BLUR_MM = 0.45;
+/** Fewer seam profiles than this on an axis: its sharpness is unknown. */
+const SEAM_BLUR_MIN_PROFILES = 40;
 
 /**
- * Blur of the photo on the sheet: the median 10–90 % width (mm) of the sheet's outline against the screen,
- * measured on profiles across the four sides (21 per side, each averaged over 5 px along the side), with the
- * pixel sampling's own width (1.5 px) removed in quadrature. null when fewer than 8 profiles show a clear edge.
- * Real backlit photos so far: 0–0.33 mm; synthetic σ 0.8 / 1.1 / 1.4 / 1.6 px at 5.5 px/mm: 0.42 / 0.57 / 0.67 / 0.77.
+ * Blur of the rectified photo along each axis of the sheet, from the edges at the patch seams (ribs, strips or
+ * gaps — printed the same way along X and Y): profiles across every seam (±2.5 mm, each averaged over 1 mm along
+ * it), each one's width = its 5–95 % brightness range / its steepest slope over one pixel, median per axis, with
+ * the pixel's own width (1.5 px) removed in quadrature; ± max(2.5, rib/2 + 2) mm. `y` = across the extrusion lines (profiles across the
+ * seams that run along X) — blur there wipes out the gaps of too-high patches and reads them as right.
+ * Why not the sheet's outline (v1.5.4 round 5): its front side is often out of the frame, and its back side shows
+ * a bright rim on real prints (1.0–1.45 mm wide where the seams read 0.34–0.41), so one median over the four
+ * sides was decided by the left/right sides — blur ALONG the lines — and let blur across them through (council
+ * round 6: an object in front of the sheet or a cropped back edge, σY 1.6 px → +0.01 at confidence 0.9, truth −0.045).
  */
-export function edgeBlurMm(image: RgbaImage, corners: SheetCorners, pxPerMm: number): number | null {
-  const W = image.width;
-  const H = image.height;
-  const d = image.data;
-  const lum = (i: number) => 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+export function seamBlurMm(rect: RgbaImage, layout: LadderLayout): { x: number | null; y: number | null } {
+  const S = rect.width;
+  const L = luma(rect);
+  const sh = layout.sheet;
+  const pxX = (S - 1) / (sh.x1 - sh.x0);
+  const pxY = (S - 1) / (sh.y1 - sh.y0);
   const at = (x: number, y: number) => {
-    const x0 = Math.floor(x);
-    const y0 = Math.floor(y);
-    if (x0 < 0 || y0 < 0 || x0 + 1 >= W || y0 + 1 >= H) return NaN;
-    const fx = x - x0;
-    const fy = y - y0;
-    const i = (y0 * W + x0) * 4;
-    return lum(i) * (1 - fx) * (1 - fy) + lum(i + 4) * fx * (1 - fy) + lum(i + W * 4) * (1 - fx) * fy + lum(i + W * 4 + 4) * fx * fy;
+    const u = (x - sh.x0) * pxX;
+    const w = (sh.y1 - y) * pxY;
+    const u0 = Math.floor(u);
+    const w0 = Math.floor(w);
+    if (u0 < 0 || w0 < 0 || u0 + 1 >= S || w0 + 1 >= rect.height) return NaN;
+    const fu = u - u0;
+    const fw = w - w0;
+    return L[w0 * S + u0] * (1 - fu) * (1 - fw) + L[w0 * S + u0 + 1] * fu * (1 - fw) + L[(w0 + 1) * S + u0] * (1 - fu) * fw + L[(w0 + 1) * S + u0 + 1] * fu * fw;
   };
-  const q = [corners.frontLeft, corners.frontRight, corners.backRight, corners.backLeft];
-  const cen = { x: q.reduce((a, p) => a + p.x, 0) / 4, y: q.reduce((a, p) => a + p.y, 0) / 4 };
-  const R = 3 * pxPerMm;
-  const st = 0.25;
-  const widths: number[] = [];
-  const med = (v: number[]) => [...v].sort((a, b) => a - b)[v.length >> 1];
-  for (let k = 0; k < 4; k++) {
-    const a = q[k];
-    const b = q[(k + 1) % 4];
-    const len = Math.hypot(b.x - a.x, b.y - a.y);
-    if (!(len > 0)) continue;
-    const t = { x: (b.x - a.x) / len, y: (b.y - a.y) / len };
-    let nrm = { x: -t.y, y: t.x };
-    if (((a.x + b.x) / 2 - cen.x) * nrm.x + ((a.y + b.y) / 2 - cen.y) * nrm.y < 0) nrm = { x: -nrm.x, y: -nrm.y };
-    for (let j = 0; j <= 20; j++) {
-      const f = 0.1 + (0.8 * j) / 20;
-      const p = { x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f };
-      const prof: number[] = [];
-      let ok = true;
-      for (let s = -R; s <= R && ok; s += st) {
-        let v = 0;
-        for (let o = -2; o <= 2; o++) v += at(p.x + nrm.x * s + t.x * o, p.y + nrm.y * s + t.y * o);
-        if (!Number.isFinite(v)) ok = false;
-        prof.push(v / 5);
-      }
-      if (!ok) continue;
-      const n = prof.length;
-      const inner = med(prof.slice(0, Math.floor(n * 0.2)));
-      const outer = med(prof.slice(Math.ceil(n * 0.8)));
-      if (outer - inner < 15) continue;
-      const nv = prof.map((v) => (v - inner) / (outer - inner));
-      let best = -1;
-      let bd = -Infinity;
-      for (let i = 0; i + 1 < n; i++)
-        if (nv[i] < 0.5 && nv[i + 1] >= 0.5 && nv[i + 1] - nv[i] > bd) {
-          bd = nv[i + 1] - nv[i];
-          best = i;
+  const b = layout.block;
+  const uniq = (v: string[]) => [...new Set(v)].map((k) => k.split(",").map(Number));
+  const xs = [...new Set(layout.patches.map((p) => p.cell.x0))].filter((v) => v > b.x0 + 1e-6);
+  const ys = [...new Set(layout.patches.map((p) => p.cell.y0))].filter((v) => v > b.y0 + 1e-6);
+  const cols = uniq(layout.patches.map((p) => `${p.cell.x0},${p.cell.x1}`));
+  const rows = uniq(layout.patches.map((p) => `${p.cell.y0},${p.cell.y1}`));
+  // Both edges of the widest rib inside the window (a 5.4 mm rib filled ±2.5 mm and showed no edge at all).
+  const R = Math.max(2.5, layout.params.rib / 2 + 2);
+  const inset = layout.params.rib + 1;
+  const widths = { x: [] as number[], y: [] as number[] };
+  // One profile across the seam at `pos` (vertical seam: x = pos, along X), at `a` along the seam.
+  const profile = (pos: number, a: number, vertical: boolean) => {
+    const px = vertical ? pxX : pxY;
+    const along = vertical ? pxY : pxX;
+    const st = 0.25 / px;
+    const v: number[] = [];
+    for (let t = -R; t <= R + 1e-9; t += st) {
+      let sum = 0;
+      let n = 0;
+      for (let e = -0.5; e <= 0.5 + 1e-9; e += 0.5 / along) {
+        const q = vertical ? at(pos + t, a + e) : at(a + e, pos + t);
+        if (!Number.isNaN(q)) {
+          sum += q;
+          n++;
         }
-      if (best < 0) continue;
-      let i10 = best;
-      while (i10 > 0 && nv[i10] > 0.1) i10--;
-      let i90 = best + 1;
-      while (i90 < n - 1 && nv[i90] < 0.9) i90++;
-      widths.push(((i90 - i10) * st) / pxPerMm);
+      }
+      if (!n) return;
+      v.push(sum / n);
     }
-  }
-  if (widths.length < 8) return null;
-  const w = med(widths);
-  const pix = 1.5 / pxPerMm;
-  return Math.sqrt(Math.max(0, w * w - pix * pix));
+    const sorted = [...v].sort((p, q) => p - q);
+    const range = sorted[Math.floor(sorted.length * 0.95)] - sorted[Math.floor(sorted.length * 0.05)];
+    if (range < 12) return;
+    let steepest = 0;
+    for (let i = 0; i + 4 < v.length; i++) steepest = Math.max(steepest, Math.abs(v[i + 4] - v[i]));
+    const w = range / steepest / px;
+    const pix = 1.5 / px;
+    (vertical ? widths.x : widths.y).push(Math.sqrt(Math.max(0, w * w - pix * pix)));
+  };
+  for (const x of xs) for (const [y0, y1] of rows) for (let a = y0 + inset; a <= y1 - inset; a += 2) profile(x, a, true);
+  for (const y of ys) for (const [x0, x1] of cols) for (let a = x0 + inset; a <= x1 - inset; a += 2) profile(y, a, false);
+  const med = (v: number[]) => (v.length >= SEAM_BLUR_MIN_PROFILES ? [...v].sort((p, q) => p - q)[v.length >> 1] : null);
+  return { x: med(widths.x), y: med(widths.y) };
 }
 
 /** A zone needs at least this texture at its roughest read offset (blurred photos flatten every patch). */
@@ -1421,6 +1574,8 @@ export const LADDER_MAX_SMOOTH_LEVEL = 0.25;
  * from being read as right is that they are ROUGH (ridges), not that they are bright.
  */
 export const LADDER_MAX_SMOOTH_BRIGHT = 1.1;
+/** The answer's patches may be at most this much brighter (× the plastic level) than any higher offset's patches. */
+export const LADDER_FILM_EXCESS = 0.06;
 
 export interface TextureSample {
   offset: number;
@@ -1703,6 +1858,16 @@ export function textureZone(samples: TextureSample[], offsets: number[], step: n
     const b = med(bv);
     if (l > LADDER_MAX_SMOOTH_LEVEL || b > LADDER_MAX_SMOOTH_BRIGHT)
       return refuse(`the smoothest patches (${pts[i].o}) look see-through (level ${round2(l)}, at most ${LADDER_MAX_SMOOTH_LEVEL}; brightness ${round2(b)}× the plastic, at most ${LADDER_MAX_SMOOTH_BRIGHT}): a thin film or sparse lines look smooth too`);
+    // A film is thinner than the patches printed above it: smooth but clearly brighter than a HIGHER offset's
+    // patches (thicker plastic) is a see-through film, whatever the photo's plastic level (council round 6: a 0.3
+    // light leak on the −0.06 patches, truth 0 → −0.045 at confidence 1; the films read 1.09–1.095× the
+    // solid patches above them, real zones at most 0.042 more).
+    for (const o of byO.keys()) {
+      if (o <= pts[i].o + 1e-9) continue;
+      const above = med(brights.get(o)!);
+      if (b - above > LADDER_FILM_EXCESS)
+        return refuse(`the smoothest patches (${pts[i].o}) are ${round2(b - above)} brighter than the thicker ones at ${o} (at most ${LADDER_FILM_EXCESS}): a thin see-through film looks smooth too`);
+    }
   }
   if (confidence < LADDER_TEXTURE_MIN_CONFIDENCE) return { ...fit, status: "uncertain", direction: undefined, edge: undefined, beyond: undefined };
   return fit;
@@ -1900,7 +2065,8 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
     // Identity must clearly win: a fiducial that is not where the corners put it scores near 0 everywhere.
     orientation = { score: round3(scores[0]), margin: round3(margin), agreesWithCorners: !outlineProblem && best === 0 && scores[0] >= MANUAL_FIDUCIAL_MIN_SCORE && margin >= MANUAL_FIDUCIAL_MIN_MARGIN };
   }
-  const scores = patchScores(rect, layout, reg.field);
+  const ring = screenRing(image, corners, LADDER_ANALYSIS_SIZE, layout);
+  const scores = patchScores(rect, layout, reg.field, ring);
   // The fiducial is an empty window: a missing patch elsewhere looks the same, and a missing fiducial
   // patch leaves nothing to check. Auto corners must find it clearly (else the sheet may be read rotated
   // or mirrored: every zone uncertain); manual corners are trusted when the fiducial patch itself is gone.
@@ -1922,10 +2088,14 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
   const resolutionRefused = sourcePxPerMm < LADDER_MIN_PX_PER_MM;
   // And resolved means sharp: blur wipes out the 0.45 mm gaps of too-high patches while the coarser ridges of
   // too-close ones survive, so a blurred photo reads too high, at full confidence (council round 5: σ 1.6 px
-  // + JPEG 40, truth −0.045 → +0.014 at 0.88; a texture floor alone let it through). Measured on the sheet's
-  // outline against the screen, in the source photo.
-  const edgeBlur = resolutionRefused ? null : edgeBlurMm(image, corners, sourcePxPerMm);
-  const blurRefused = !resolutionRefused && !(edgeBlur !== null && edgeBlur <= LADDER_MAX_EDGE_BLUR_MM);
+  // + JPEG 40, truth −0.045 → +0.014 at 0.88; a texture floor alone let it through). Measured on the seams of
+  // the rectified photo the texture is read from, per axis (seamBlurMm).
+  const seamBlur = resolutionRefused ? { x: null, y: null } : seamBlurMm(rect, layout);
+  // Across the lines (y) must be measured; along them (x) counts when it can be: blur along the lines does not
+  // flatten their gaps, and patches printed edge to edge without a frame show few vertical seams (7 of ~120 on
+  // the small no-frame ladder).
+  const worstBlur = seamBlur.y === null ? null : Math.max(seamBlur.y, seamBlur.x ?? 0);
+  const blurRefused = !resolutionRefused && !(worstBlur !== null && worstBlur <= LADDER_MAX_SEAM_BLUR_MM);
   const orientationRefused = !orientation.agreesWithCorners || resolutionRefused || blurRefused;
   // Absent ribs (not displaced ones): the fiducial itself must be found by the check, and its patch must
   // be there: a "notch" in a patch classed missing can be a torn patch elsewhere on a sheet read rotated
@@ -2012,7 +2182,7 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
     // NO_RIBS_STABILITY_MM (the whole sheet along each axis, and each corner outward). A zone whose
     // answer flips sign, moves more than half a step, or stops being readable in most re-reads is
     // reported uncertain (corners a few mm off moved windows onto the neighbouring patch).
-    const reads = noRibsPerturbations(corners, layout).map((c) => zonesFrom(patchScores(rectify(image, c, LADDER_ANALYSIS_SIZE), layout, null)));
+    const reads = noRibsPerturbations(corners, layout).map((c) => zonesFrom(patchScores(rectify(image, c, LADDER_ANALYSIS_SIZE), layout, null, screenRing(image, c, LADDER_ANALYSIS_SIZE, layout))));
     zones = zones.map((z, k) => {
       if (z.status === "uncertain") return z;
       const others = reads.map((r) => r[k]).filter((o) => o.status !== "uncertain");
@@ -2081,9 +2251,9 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
   } else if (blurRefused) {
     suggestion =
       (suggestion ? suggestion + " " : "") +
-      (edgeBlur === null
-        ? "The sheet's outline against the screen could not be measured (no clear dark-to-bright edge where the corners put it), so the photo's sharpness is unknown and every zone is reported uncertain: photograph the whole sheet on the lit screen, with some screen around it."
-        : `The photo is too blurred: the sheet's edge spreads over ${round2(edgeBlur)} mm beyond what the pixels explain (at most ${LADDER_MAX_EDGE_BLUR_MM}), so the extrusion lines (0.45 mm apart) are smeared and every zone is reported uncertain. Hold the camera still, focus on the sheet, and avoid strong JPEG compression.`);
+      (worstBlur === null
+        ? "The edges at the patch seams could not be measured (too few clear dark-to-bright steps where the corners put them), so the photo's sharpness is unknown and every zone is reported uncertain: check the corners and photograph the sheet on the lit screen."
+        : `The photo is too blurred: the edges at the patch seams spread over ${round2(worstBlur)} mm ${seamBlur.y! >= (seamBlur.x ?? 0) ? "across" : "along"} the extrusion lines beyond what the pixels explain (at most ${LADDER_MAX_SEAM_BLUR_MM}), so the lines (0.45 mm apart) are smeared and every zone is reported uncertain. Hold the camera still, focus on the sheet, and avoid strong JPEG compression.`);
   } else if (orientationRefused) {
     suggestion =
       (suggestion ? suggestion + " " : "") +
@@ -2203,18 +2373,31 @@ export function detectGlobalShift(zones: ZoneResult[], offsets?: number[]): Glob
     // ambiguity INSIDE the ladder (council round 5: a −0.01 column refused for a 0.12 gap, the others beyond
     // +0.10 → "raise ≥ 0.08" would have taken it to −0.09).
     const end = offsets ? (dir === "lower" ? offsets[0] : offsets[offsets.length - 1]) : undefined;
-    const insideElsewhere = end !== undefined && zones.some((z) => z.status === "uncertain" && z.smoothest !== undefined && Math.abs(z.smoothest - end) > 1e-9);
+    // Offsets with a patch actually read in the zone (null: no patch list, every offset counts).
+    const readIn = (z: ZoneResult) => (z.patches?.length ? z.patches.filter((p) => !p.missing).map((p) => p.offset) : null);
+    const vetoes = (z: ZoneResult) => {
+      if (z.status !== "uncertain" || end === undefined) return false;
+      if (z.smoothest !== undefined) return Math.abs(z.smoothest - end) > 1e-9;
+      // No smoothest: too few offsets read to fit. Patches read anywhere but the end say the truth may lie inside
+      // (council round 6: a -0.06 column with only its -0.06 patches left, the rest beyond +0.06 -> "raise >= 0.02").
+      return (readIn(z) ?? []).some((o) => Math.abs(o - end) > 1e-9);
+    };
+    const insideElsewhere = zones.some(vetoes);
     if (beyond.length === readable.length && !insideElsewhere) {
-      // The true value lies past the end's neighbour: had it been on the neighbour's side, the neighbour would
-      // be the smoother (texture grows monotonically with |offset − truth| on each side, whatever the slopes).
-      // The midpoint (end ∓ spacing/2, `beyond`) assumes equal slopes on both sides and is not used here.
+      // The true value lies past the end's nearest READ neighbour: had it been on that neighbour's side, the
+      // neighbour would be the smoother (texture grows monotonically with |offset - truth| on each side, whatever
+      // the slopes). A neighbour whose patches are all missing bounds nothing (council round 6: +0.02 missing in a
+      // +0.005 column, the bound came from it -> "raise >= 0.02"). The midpoint (end -/+ spacing/2, `beyond`)
+      // assumes equal slopes on both sides and is not used here.
       const bound = (z: ZoneResult) => {
         const s = z.smoothest;
         if (!offsets || s === null || s === undefined) return z.beyond ?? z.delta;
-        const next = dir === "lower" ? offsets.find((o) => o > s + 1e-9) : [...offsets].reverse().find((o) => o < s - 1e-9);
-        return next ?? (dir === "lower" ? Infinity : -Infinity);
+        const read = readIn(z) ?? offsets;
+        return dir === "lower" ? Math.min(...read.filter((o) => o > s + 1e-9)) : Math.max(...read.filter((o) => o < s - 1e-9));
       };
-      const bounds = readable.map(bound);
+      // Zones left uncertain with the end as their smoothest bound it too (their nearest read offset may be far).
+      const bounding = [...readable, ...zones.filter((z) => z.status === "uncertain" && z.smoothest !== undefined)];
+      const bounds = bounding.map(bound);
       const atLeast = round3(dir === "lower" ? Math.max(...bounds) : Math.min(...bounds));
       // Only a correction toward the side it names: a one-sided ladder (all offsets negative, read "too
       // close") does not tell how much to raise, and its end would lower the nozzle.

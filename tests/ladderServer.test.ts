@@ -250,7 +250,7 @@ describe("web API ladder endpoints", () => {
       "content-type": "application/json",
     });
     expect(wideGap.status).toBe(400);
-    expect((await wideGap.json()).error).toMatch(/at most 0.08 mm apart/);
+    expect((await wideGap.json()).error).toMatch(/at most 0.05 mm apart/);
 
     const pf = new FormData();
     pf.append("gcode", new Blob([fixtureText("ladder-small-noframe-orca-labels.gcode")]), "x.gcode");

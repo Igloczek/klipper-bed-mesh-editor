@@ -1,11 +1,12 @@
 import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import { parseMeshText } from "@/core/correct";
-import { analyzeLadder, detectGlobalShift, edgeBlurMm, fitZone, isotonic, textureZone, widerOffsets, zoneCrossing, zonesToMesh, type TextureSample, type ZonePlane, type ZoneSample, type ZoneStatus } from "@/core/ladder/analyze";
+import { analyzeLadder, detectGlobalShift, fitZone, LADDER_ANALYSIS_SIZE, seamBlurMm, isotonic, textureZone, widerOffsets, zoneCrossing, zonesToMesh, type TextureSample, type ZonePlane, type ZoneSample, type ZoneStatus } from "@/core/ladder/analyze";
 import { DEFAULT_LADDER, defaultZones, latinSquare, offsetsProblem, validateLayout } from "@/core/ladder/layout";
 import { generateLayout } from "@/core/ladder/layout";
 import { fixtureImage, fixtureText } from "./helpers/fixtures";
 import { renderLadderPhoto, type SynthOptions } from "./helpers/ladderSynth";
 import { serializeMesh } from "@/utils/meshParser";
+import { rectify } from "@/core/rectify";
 import { decodeImage } from "@/core/image";
 import jpeg from "jpeg-js";
 
@@ -57,7 +58,7 @@ describe("ladder sign convention", () => {
     const high = widerOffsets(OFFSETS, false, true);
     expect(high.length).toBe(5);
     expect(Math.max(...high)).toBeGreaterThan(0.08);
-    expect(high[1] - high[0]).toBeCloseTo(0.08, 6); // twice the spacing
+    expect(high[1] - high[0]).toBeCloseTo(0.05, 6); // twice the spacing, capped at LADDER_MAX_OFFSET_GAP
     const low = widerOffsets(OFFSETS, true, false);
     expect(Math.min(...low)).toBeLessThan(-0.08);
     expect([...low, ...high].every((v) => Math.abs(v) <= 0.2)).toBe(true);
@@ -623,7 +624,8 @@ describe("analyze_ladder: non-square bed and unreadable zones (council review)",
   });
 
   it("an unreadable zone gets no correction, even on an asymmetric ladder", () => {
-    const offsets = [-0.2, -0.12, -0.04, 0.04, 0.12];
+    // Asymmetric (midpoint −0.1), adjacent offsets ≤ LADDER_MAX_OFFSET_GAP.
+    const offsets = [-0.2, -0.15, -0.1, -0.05, 0];
     const layout = generateLayout({ bedX: 245, bedY: 245, offsets, layerHeight: 0.3 });
     const img = renderLadderPhoto(layout, () => -0.05, { blankZones: [[2, 1]] });
     const r = analyzeLadder({ image: img, layout, mesh, annotate: false });
@@ -1115,13 +1117,13 @@ describe("v1.5.4 council: the texture reading must not invert", () => {
       }
     });
 
-    it("offsets more than 0.08 mm apart: new ladders refuse them, the wider-ladder advice never suggests them, a zone next to such a gap is not read", () => {
-      expect(offsetsProblem([-0.1, -0.04, 0.08, 0.1])).toMatch(/at most 0.08 mm apart/);
+    it("offsets more than 0.05 mm apart: new ladders refuse them, the wider-ladder advice never suggests them, a zone next to such a gap is not read", () => {
+      expect(offsetsProblem([-0.1, -0.04, 0.08, 0.1])).toMatch(/at most 0.05 mm apart/);
       expect(offsetsProblem(DEFAULT_LADDER.offsets)).toBeNull();
       for (const [o, frame] of [[DEFAULT_LADDER.offsets, true], [[-0.06, -0.01, 0.04, 0.09], false], [[-0.1, -0.05, 0, 0.05, 0.1], false]] as const)
         for (const [lower, raise] of [[true, false], [false, true], [true, true]]) {
           const w = widerOffsets([...o], lower, raise, 0.2, frame);
-          for (let i = 1; i < w.length; i++) expect(w[i] - w[i - 1]).toBeLessThanOrEqual(0.08 + 1e-9);
+          for (let i = 1; i < w.length; i++) expect(w[i] - w[i - 1]).toBeLessThanOrEqual(0.05 + 1e-9);
         }
       // Before: offsets −0.10, −0.04, +0.08, +0.10 with a weak too-high response read truth −0.01 as +0.085 at confidence 1.
       const offs = [-0.1, -0.04, 0.08, 0.1];
@@ -1131,15 +1133,15 @@ describe("v1.5.4 council: the texture reading must not invert", () => {
         expect(z.status).toBe("uncertain");
         expect(z.delta).toBe(0);
       }
-      expect(r.suggestion).toMatch(/more than 0.08 mm away/);
+      expect(r.suggestion).toMatch(/more than 0.05 mm away/);
       // The refused column vetoes the "raise ≥ 0.08 everywhere" the other two columns would give.
       expect(r.globalShift).toBeNull();
     });
 
     it("the refinement never crosses 0 from the smoothest read offset", () => {
-      // Offsets −0.10, −0.06, −0.005, +0.07 (gaps ≤ 0.08), too close 7× steeper than too high: before, every truth
+      // Offsets −0.10, −0.055, −0.005, +0.045 (gaps ≤ 0.05), too close 7× steeper than too high: before, every truth
       // −0.02…−0.005 read +0.014 at confidence 1 (the quarter-gap slack carried it across 0).
-      const offs = [-0.1, -0.06, -0.005, 0.07];
+      const offs = [-0.1, -0.055, -0.005, 0.045];
       for (const t of [-0.02, -0.01, -0.005]) {
         const tex = (o: number) => 1 + (o < t ? 70 * (t - o) : 10 * (o - t));
         const f = textureZone(offs.flatMap((o) => [0.97, 1, 1.03, 1].map((k) => ({ offset: o, texture: tex(o) * k, level: 0, bright: 1 }))), offs, 0.04);
@@ -1189,18 +1191,131 @@ describe("v1.5.4 council: the texture reading must not invert", () => {
       }
       const sharp = renderLadderPhoto(layout, () => -0.045, { supersample: 2 });
       const rs = analyzeLadder({ image: sharp, layout, mesh, annotate: false });
-      expect(edgeBlurMm(sharp, rs.corners, 5.5)!).toBeLessThanOrEqual(0.25);
+      const sb = seamBlurMm(rectify(sharp, rs.corners, LADDER_ANALYSIS_SIZE), layout);
+      expect(Math.max(sb.x!, sb.y!)).toBeLessThanOrEqual(0.2);
       const noribs = { backLeft: { x: 135, y: 82 }, backRight: { x: 1281, y: 92 }, frontRight: { x: 1285, y: 1218 }, frontLeft: { x: 178, y: 1210 } };
       for (const [id, corners] of [["ladder-v153", undefined], ["ladder-v151", undefined], ["ladder-v14-noribs", noribs]] as const) {
         const lay = validateLayout(JSON.parse(fixtureText(`${id}-layout.json`)));
         const image = fixtureImage(`${id}-backlit.jpg`);
         const r = analyzeLadder({ image, layout: lay, mesh, corners, annotate: false });
-        const ppm = Math.hypot(r.corners.frontRight.x - r.corners.frontLeft.x, r.corners.frontRight.y - r.corners.frontLeft.y) / (lay.sheet.x1 - lay.sheet.x0);
-        const b = edgeBlurMm(image, r.corners, ppm);
-        expect(b, id).not.toBeNull();
-        expect(b!, id).toBeLessThanOrEqual(0.35);
+        const b = seamBlurMm(rectify(image, r.corners, LADDER_ANALYSIS_SIZE), lay);
+        // Real photos so far: 0–0.32 mm on either axis.
+        expect(b.x, id).not.toBeNull();
+        expect(Math.max(b.x!, b.y!), id).toBeLessThanOrEqual(0.36);
         expect(r.suggestion, id).not.toMatch(/too blurred/);
       }
+    });
+  });
+
+  describe("round 6", () => {
+    type Img = ReturnType<typeof renderLadderPhoto>;
+    const blur1 = (img: Img, sigma: number, vertical: boolean): Img => {
+      const n = Math.ceil(sigma * 3);
+      const { width: w, height: h } = img;
+      const wt = Array.from({ length: 2 * n + 1 }, (_, i) => Math.exp(-((i - n) ** 2) / (2 * sigma * sigma)));
+      const den = wt.reduce((a, b) => a + b);
+      const out = new Uint8Array(img.data);
+      const st = vertical ? 4 * w : 4;
+      for (let y = n; y < h - n; y++) for (let x = n; x < w - n; x++) for (let c = 0; c < 3; c++) {
+        const i = 4 * (y * w + x) + c;
+        let t = 0;
+        for (let j = -n; j <= n; j++) t += img.data[i + st * j] * wt[j + n];
+        out[i] = Math.round(t / den);
+      }
+      return { ...img, data: out };
+    };
+
+    it("the global shift is bounded by the nearest READ offset, and a zone read only inside the ladder vetoes it", () => {
+      // Before (265284d): left columns +0.09, right column with only some offsets left → "raise ≥ 0.02" every time.
+      const cases: [number, number, number][] = [
+        [-0.06, 14, 1], // only the right column's −0.06 patches survive: no smoothest there
+        [-0.03, 6, 0.3], // −0.02/+0.02 gone: smoothest +0.06, nearest read offset −0.06
+        [0.005, 4, 0.3], // +0.02 gone: the neighbour that bounded the shift was never read
+      ];
+      for (const [truth, mask, highGain] of cases) {
+        const missing = (p: (typeof layout.patches)[number]) => p.zx === 2 && !!((mask >> p.k) & 1);
+        const image = renderLadderPhoto(layout, (x) => (x < layout.zones[1].rect.x1 ? 0.09 : truth), { supersample: 2, highGain, missing });
+        const r = analyzeLadder({ image, layout, mesh, annotate: false });
+        expect(r.globalShift, `${truth} ${mask}`).toBeNull();
+        for (const z of r.zones.filter((q) => q.zx === 2)) expect(z.delta, `${truth} ${mask}`).toBeLessThanOrEqual(0.01);
+      }
+    });
+
+    it("bare screen is found by the screen around the sheet, also through sensor noise", () => {
+      // Before: ±9 noise, 0.9× brightness, JPEG 90, truth −0.12 with 108 of 144 patches gone: the roughness test
+      // took the noisy screen for plastic, 0 missing, +0.02 at confidence 1.
+      const orig = renderLadderPhoto(layout, () => -0.12, { supersample: 2, missing: (p) => p.k > 0 });
+      const img = { ...orig, data: orig.data.slice() };
+      let seed = 1;
+      for (let i = 0; i < img.data.length; i += 4) {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        const noise = 9 * ((2 * seed) / 4294967296 - 1);
+        for (let k = 0; k < 3; k++) img.data[i + k] = Math.max(0, Math.min(255, Math.round(img.data[i + k] * 0.9 + noise)));
+      }
+      const r = analyzeLadder({ image: decodeImage(jpeg.encode(img, 90).data), layout, mesh, annotate: false });
+      expect(r.summary.missingPatches).toBe(108);
+      expect(r.deltas.flat().every((v) => v <= 0)).toBe(true);
+      expect(r.globalShift?.direction).not.toBe("raise");
+    });
+
+    it("blur across the lines is refused even when the sheet's outline is cut off or partly covered", () => {
+      // Before: the outline's median over four sides was decided by the left/right sides (blur along the lines):
+      // σY 1.6 / σX 0.6 px + JPEG 40 with the front edge cropped → +0.011 at 0.86; σY 1.6 with an object in front of
+      // the sheet → +0.009 at 0.94 (truth −0.045).
+      const src = renderLadderPhoto(layout, () => -0.045, { supersample: 2, seed: 2 });
+      const dir = decodeImage(jpeg.encode(blur1(blur1(src, 1.6, true), 0.6, false), 40).data);
+      const cropped = { ...dir, height: dir.height - 92, data: dir.data.subarray(0, (dir.height - 92) * 4 * dir.width) };
+      const taped = blur1(src, 1.6, true);
+      for (let y = 1397; y < 1425; y++) for (let x = 900; x < 970; x++) for (let c = 0; c < 3; c++) taped.data[(y * taped.width + x) * 4 + c] = 40;
+      for (const [id, image] of [["cropped", cropped], ["taped", decodeImage(jpeg.encode(taped, 50).data)]] as const) {
+        const r = analyzeLadder({ image, layout, mesh, annotate: false });
+        expect(r.zones.every((z) => z.status === "uncertain" && z.delta === 0), id).toBe(true);
+        expect(r.suggestion, id).toMatch(/too blurred: .* across the extrusion lines/);
+      }
+      // A real photo blurred across its lines (σ 1.6 px) is refused too; its own soft back outline is not blur.
+      const real = fixtureImage("ladder-v153-backlit.jpg");
+      const lay = validateLayout(JSON.parse(fixtureText("ladder-v153-layout.json")));
+      const r = analyzeLadder({ image: blur1(real as Img, 1.6, true), layout: lay, mesh, annotate: false });
+      expect(r.zones.every((z) => z.status === "uncertain")).toBe(true);
+    });
+
+    it("a smooth see-through film brighter than the thicker patches above it is not read as right", () => {
+      // Before: a 0.3 light leak on the −0.06 patches, truth 0 → −0.045 at confidence 1 (lowering an already right nozzle).
+      for (const two of [false, true]) {
+        const film = (p: (typeof layout.patches)[number]) => (p.offset === -0.06 || (two && p.offset === -0.02) ? 0.3 : undefined);
+        const r = analyzeLadder({ image: renderLadderPhoto(layout, () => 0, { film }), layout, mesh, annotate: false });
+        for (const z of r.zones) expect(z.delta, `two ${two}`).toBeGreaterThanOrEqual(-0.01);
+      }
+    });
+
+    it("0.05 mm is the widest offset gap: a 0.08 ladder's asymmetric V is refused, not read past the smoothest offset", () => {
+      // Before: [−0.12, −0.04, +0.04, +0.12] (what widerOffsets suggested), too close 7× steeper: truth −0.025 → +0.058.
+      expect(offsetsProblem([-0.12, -0.04, 0.04, 0.12])).toMatch(/at most 0.05 mm apart/);
+      for (let i = 1; i < 4; i++) expect(widerOffsets(DEFAULT_LADDER.offsets, true, false)[i] - widerOffsets(DEFAULT_LADDER.offsets, true, false)[i - 1]).toBeLessThanOrEqual(0.05 + 1e-9);
+      const offs = [-0.12, -0.04, 0.04, 0.12];
+      for (const t of [-0.025, -0.02]) {
+        const tex = (o: number) => 1 + (o < t ? 70 * (t - o) : 10 * (o - t));
+        const f = textureZone(offs.flatMap((o) => [0.97, 1, 1.03, 1].map((k) => ({ offset: o, texture: tex(o) * k, level: 0, bright: 1 }))), offs, 0.08);
+        expect(f.delta, `truth ${t}`).toBeLessThanOrEqual(0);
+      }
+    });
+
+    it("a photo cropped tightly around the sheet is still read", () => {
+      // Before: cropped to 4 px around the sheet, the outline could not be measured → every zone uncertain.
+      const image = fixtureImage("ladder-v153-backlit.jpg");
+      const lay = validateLayout(JSON.parse(fixtureText("ladder-v153-layout.json")));
+      const full = analyzeLadder({ image, layout: lay, mesh, annotate: false });
+      const q = [full.corners.frontLeft, full.corners.frontRight, full.corners.backRight, full.corners.backLeft];
+      const x0 = Math.max(0, Math.floor(Math.min(...q.map((p) => p.x))) - 4);
+      const y0 = Math.max(0, Math.floor(Math.min(...q.map((p) => p.y))) - 4);
+      const x1 = Math.min(image.width, Math.ceil(Math.max(...q.map((p) => p.x))) + 4);
+      const y1 = Math.min(image.height, Math.ceil(Math.max(...q.map((p) => p.y))) + 4);
+      const crop = { width: x1 - x0, height: y1 - y0, data: new Uint8Array((x1 - x0) * (y1 - y0) * 4) };
+      for (let y = y0; y < y1; y++) crop.data.set(image.data.subarray((y * image.width + x0) * 4, (y * image.width + x1) * 4), (y - y0) * (x1 - x0) * 4);
+      const shift = (p: { x: number; y: number }) => ({ x: p.x - x0, y: p.y - y0 });
+      const corners = { frontLeft: shift(full.corners.frontLeft), frontRight: shift(full.corners.frontRight), backRight: shift(full.corners.backRight), backLeft: shift(full.corners.backLeft) };
+      const r = analyzeLadder({ image: crop, layout: lay, mesh, corners, annotate: false });
+      expect(r.zones.filter((z) => z.status !== "uncertain").length).toBeGreaterThanOrEqual(7);
     });
   });
 });

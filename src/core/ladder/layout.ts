@@ -190,9 +190,11 @@ export const LADDER_MIN_OFFSETS = 3;
  * New ladders keep adjacent offsets at most this far apart (mm). The smoothest-patch reading cannot tell where
  * between two offsets the answer lies when one side roughens much less than the other, and that error grows with
  * the gap (council round 5: a 0.12 gap read truth −0.01 as +0.085 at confidence 1); the analysis refuses an answer
- * inside a wider gap. The widest ladder the tool suggests (`widerOffsets`) is 0.08.
+ * inside a wider gap. The widest ladder the tool suggests (`widerOffsets`) uses it. 0.05 (v1.5.4 council round 6; was
+ * 0.08): with one side 3–7× steeper (real v1.5.1: 2.5–5×) a 0.08 ladder read truth −0.025 as +0.058 at confidence 1
+ * (the quarter-gap slack is 0.02 there); at 0.05 the slack is 0.0125, as on the default 0.04 ladder (0.01).
  */
-export const LADDER_MAX_OFFSET_GAP = 0.08;
+export const LADDER_MAX_OFFSET_GAP = 0.05;
 
 /** Why a new ladder's offsets are not allowed (too few, or a gap too wide), or null. */
 export function offsetsProblem(offsets: number[]): string | null {
