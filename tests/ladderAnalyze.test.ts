@@ -1782,4 +1782,28 @@ describe("v1.5.4 council: the texture reading must not invert", () => {
       if (r.globalShift) expect(r.suggestion).toMatch(/no position_endstop value.*coarse Z test/);
     });
   });
+
+  describe("round 12 (final round: bounds after rounding, fitted minimum at 0)", () => {
+    it("every bound holds after rounding: max_delta below a rounding step, and a coarse step", () => {
+      // Before (779737a): max_delta 0.013 gave +0.015 on all 256 points of the v1.5.3 photo, step 0.039 gave +0.039.
+      const lay = validateLayout(JSON.parse(fixtureText("ladder-v153-layout.json")));
+      const img = fixtureImage("ladder-v153-backlit.jpg");
+      for (const [options, bound] of [[{ maxDelta: 0.013 }, 0.013], [{ step: 0.039 }, 0.02]] as const) {
+        const r = analyzeLadder({ image: img, layout: lay, mesh, annotate: false, options });
+        const out = parseMeshText(r.mesh);
+        const moved = out.points.flatMap((row, i) => row.map((v, j) => Math.abs(v - mesh.points[i][j])));
+        expect(Math.max(...moved), JSON.stringify(options)).toBeLessThanOrEqual(bound + 1e-9);
+        expect(Math.max(...r.deltas.flat().map(Math.abs)), JSON.stringify(options)).toBeLessThanOrEqual(bound + 1e-9);
+      }
+    });
+
+    it("a fitted smoothest offset of 0 gives no correction even when the raw minimum is elsewhere", () => {
+      // Before: six offsets, the unimodal fit's minimum at 0 and the raw minimum at +0.06 → +0.053 at confidence 1.
+      const offsets = [-0.06, -0.03, 0, 0.03, 0.06, 0.09];
+      const amps = [3, 1.04, 1.02, 1.25, 1, 4];
+      const f = textureZone(offsets.flatMap((offset, k) => Array.from({ length: 6 }, () => ({ offset, texture: amps[k], bright: 1, level: 0 }))), offsets, 0.03);
+      if (f.smoothest === 0) expect(f.delta).toBe(0);
+      expect(f.status === "uncertain" || f.delta <= 0 || (f.smoothest ?? 0) > 0).toBe(true);
+    });
+  });
 });

@@ -1848,6 +1848,9 @@ export function textureZone(samples: TextureSample[], offsets: number[], step: n
     // Smoothest at 0 itself: no side is measured (council round 11: offsets −0.08, −0.05, 0, +0.05 with a weak
     // too-high response, truth −0.03, read +0.005…+0.01 on every point).
     else if (Math.abs(rawMin.o) < 1e-9) delta = 0;
+    // The same for the fitted minimum (`smoothest`), which can differ from the raw one (council round 12: a six-offset
+    // ladder reported smoothest 0 and read +0.053 at confidence 1): either at 0, or the two on opposite sides → 0.
+    if (Math.abs(smoothest) < 1e-9 || (smoothest < 0 && delta > 0) || (smoothest > 0 && delta < 0)) delta = 0;
   }
   const full = Math.log(LADDER_FULL_RISE);
   const riseL = f[0] - lo;
@@ -2445,11 +2448,18 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
   // Also with every zone readable when the global shift was refused (torn zone, or end patches that disagree:
   // council round 9 — a local pit read as "+0.06 everywhere" put +0.06 on 256 points, 16 of them needing −0.05…−0.12).
   const farSide = !globalShift && readableZones.length ? (["lower", "raise"] as const).find((d) => readableZones.every((z) => z.status === "out_of_range" && z.direction === d)) : undefined;
-  const raw = ownZoneClamp(layout, zones, mesh, zonesToMesh(layout, zones, mesh));
   // A global shift is not a mesh error: no local correction (it would be distorted by the clamp at the ladder's end).
   const cap = Math.min(maxDelta, LADDER_MAX_STEP_PER_PRINT);
   const capped = zones.filter((z) => z.status !== "uncertain" && Math.abs(z.delta) > cap + 1e-9);
-  const deltas = raw.map((row) => row.map((v) => (globalShift || farSide ? 0 : roundTo(Math.max(-cap, Math.min(cap, v)), step))));
+  // Every bound after the rounding (council round 12: rounding after the clamp gave +0.015 at max_delta 0.013, +0.039
+  // at step 0.039, and points past their own zone's reading): round, cap, then keep each point between 0 and its zone.
+  const clampCap = (v: number) => Math.max(-cap, Math.min(cap, v));
+  const deltas = ownZoneClamp(
+    layout,
+    zones,
+    mesh,
+    zonesToMesh(layout, zones, mesh).map((row) => row.map((v) => (globalShift || farSide ? 0 : clampCap(roundTo(clampCap(v), step))))),
+  ).map((row) => row.map((v) => Number(v.toFixed(6)) || 0));
   const corrected: BedMesh = {
     ...mesh,
     points: mesh.points.map((row, r) => row.map((v, c) => Number((v + deltas[r][c]).toFixed(6)))),
@@ -2592,7 +2602,7 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
         ? `${unread} zone(s) are reported uncertain (see above) and get no correction.`
         : `${unread - flatZones} zone(s) could not be read (too little contrast, or unstable) and get no correction; check the annotated image, or rephotograph backlit.`);
   }
-  if (!globalShift && !farSide && capped.length) {
+  if (!globalShift && !farSide && capped.length && deltas.flat().some((v) => v !== 0)) {
     suggestion =
       (suggestion ? suggestion + " " : "") +
       `Capped: ${capped.length} zone(s) read beyond ±${cap} mm (${capped.map((z) => `${z.zx},${z.zy}: ${z.delta > 0 ? "+" : ""}${z.delta}`).join("; ")}); every mesh point moves by at most ${cap} mm per print. Apply this, print another ladder and analyse it again to continue.`;

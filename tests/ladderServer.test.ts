@@ -144,6 +144,20 @@ describe("MCP ladder tools", () => {
     expect(existsSync(join(work, "plain.ladder.gcode"))).toBe(false);
   });
 
+  it("analyze_ladder with an unchanged mesh (global shift) does not offer apply_mesh (council round 12)", async () => {
+    const c = await connect({});
+    const r = await call(c, "analyze_ladder", {
+      image_base64: Buffer.from(encodeImagePng(renderLadderPhoto(smallLayout, () => 0.18))).toString("base64"),
+      layout: JSON.stringify(smallLayout),
+      mesh_text: block,
+    });
+    expect(r.isError).toBeFalsy();
+    const t = textOf(r);
+    expect(t).not.toMatch(/apply with apply_mesh/);
+    expect(t).not.toMatch(/Apply this correction/);
+    expect(t).toMatch(/Mesh unchanged .*do NOT apply/);
+  });
+
   it("analyze_ladder returns a corrected mesh, stores the session and calibrates correct_mesh", async () => {
     const c = await connect({});
     const r = await call(c, "analyze_ladder", {

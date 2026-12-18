@@ -421,7 +421,7 @@ export function createMcpServer(
         `The zone planes are blended continuously onto the mesh points (a point never takes a neighbouring zone's sign; an uncertain zone's points get 0), capped at ±${LADDER_MAX_STEP_PER_PRINT} mm per print (and ±max_delta, default ${LADDER_DEFAULT_MAX_DELTA}, max ${LADDER_MAX_DELTA_CAP}) and rounded to 0.005 mm: a zone that needs more is reported as capped; apply, print another ladder and analyse again.`,
         LADDER_LIMITS,
         "Returns the corrected mesh, the delta grid, per-zone delta/confidence/status and an annotated PNG (also attached). The mesh must be the one that was loaded when the ladder was printed.",
-        "To apply: apply_mesh(mesh_text, max_delta) — ladder corrections can exceed apply_mesh's default 0.10 limit.",
+        `To apply: apply_mesh(mesh_text) — every point moves by at most ${LADDER_MAX_STEP_PER_PRINT} mm per print. When the mesh is unchanged (global shift, partial reading, nothing read) there is nothing to apply.`,
         "Fail-safe reading: a patch that is missing, detached or see-through counts as 'not right' at its offset (too high or too close, the texture of the other offsets decides which) when no other patch of its offset in the zone could be read; zones that can be read still give a correction.",
         "Global shift: when every readable zone lies beyond the ladder on the same side, the printer's global Z is off: globalShift is returned as a diagnosis (direction, and the nearest offset that read rougher), with NO local correction (deltas 0, mesh unchanged) and NO position_endstop value: measure the global Z with the coarse test, then print the ladder again. A zone whose smoothest offsets reach the ladder's LOW end is never lowered (a see-through film is smooth too): it is uncertain.",
       ].join(" "),
@@ -436,7 +436,7 @@ export function createMcpServer(
           .object({ frontLeft: point, frontRight: point, backRight: point, backLeft: point })
           .optional()
           .describe("Manual sheet corners in image pixels, named by bed position. Skips auto-detection; they are still checked against the fiducial, and if it is not clearly where they put it (rotated, mirrored or shifted corners) every zone is reported uncertain."),
-        max_delta: z.number().positive().max(LADDER_MAX_DELTA_CAP).optional().describe(`Clamp, mm (default ${LADDER_DEFAULT_MAX_DELTA}).`),
+        max_delta: z.number().positive().max(LADDER_MAX_DELTA_CAP).optional().describe(`Clamp, mm (default ${LADDER_DEFAULT_MAX_DELTA}); every point moves by at most ${LADDER_MAX_STEP_PER_PRINT} mm per print whatever this is, so only a smaller value changes anything.`),
         session: z.string().optional().describe("History session name; also stores the ladder's mm-per-unit calibration, which correct_mesh uses for later BACKLIT photos in this session."),
       },
     },
@@ -476,7 +476,10 @@ export function createMcpServer(
           "Mesh delta grid (mm):",
           formatDeltaGrid(d.deltas),
           "",
-          `Corrected mesh (apply with apply_mesh(mesh_text, max_delta: ${Math.max(Math.abs(s.maxRaise), Math.abs(s.maxLower)) > APPLY_MAX_STEP ? Math.min(APPLY_MAX_STEP_CAP, Math.ceil(Math.max(Math.abs(s.maxRaise), Math.abs(s.maxLower)) * 100) / 100) : APPLY_MAX_STEP})):`,
+          // Council round 12: an unchanged mesh was still offered for apply_mesh (an upload and a firmware restart for nothing).
+          d.deltas.flat().some((v) => v !== 0)
+            ? `Corrected mesh (apply with apply_mesh(mesh_text, max_delta: ${Math.max(Math.abs(s.maxRaise), Math.abs(s.maxLower)) > APPLY_MAX_STEP ? Math.min(APPLY_MAX_STEP_CAP, Math.ceil(Math.max(Math.abs(s.maxRaise), Math.abs(s.maxLower)) * 100) / 100) : APPLY_MAX_STEP})):`
+            : "Mesh unchanged (no correction from this ladder): do NOT apply it; see the suggestion above.",
           d.mesh,
           "",
           "Full JSON:",
