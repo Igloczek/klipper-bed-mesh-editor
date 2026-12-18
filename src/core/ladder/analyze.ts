@@ -59,6 +59,8 @@ export interface PatchScore {
   texture?: number;
   /** Window brightness between the plastic (0) and the screen (1) level: a see-through film reads high. */
   level?: number;
+  /** Window median brightness / the photo's plastic level (1 = as dark as solid plastic; a thin film is brighter). */
+  bright?: number;
   /** v1.0 brightness features, diagnostics only (a thin over-squished patch leaks light too). */
   gap: number;
   ridge: number;
@@ -103,6 +105,11 @@ export interface ZoneResult {
   direction?: "raise" | "lower";
   /** In range but at the ladder's end with nothing seen beyond it: the true value may be further out. */
   edge?: "raise" | "lower";
+  /**
+   * For out_of_range: the true value lies at least this far, mm (the end offset minus half a step toward
+   * the ladder: the end is the smoothest, so the truth is nearer to it than to its neighbour).
+   */
+  beyond?: number;
   confidence: number;
   /** RMS of the patch scores around the fitted monotone curve. */
   residual: number;
@@ -737,6 +744,7 @@ export function patchScores(rect: RgbaImage, layout: LadderLayout, shift: ShiftF
     const ridge = Math.max(0, f.mid - base - RIDGE_TEXTURE_MARGIN) / 0.8;
     const texture = windowTexture(L, S, windows[idx], pxPerMm, stats.plastic > 0 ? stats.plastic : stats.medians[idx]);
     const level = stats.lit ? (stats.medians[idx] - stats.plastic) / Math.max(1, stats.screen - stats.plastic) : 0;
+    const bright = stats.plastic > 0 ? stats.medians[idx] / stats.plastic : 1;
     return {
       name: s.name,
       offset: s.offset,
@@ -745,6 +753,7 @@ export function patchScores(rect: RgbaImage, layout: LadderLayout, shift: ShiftF
       score: 0, // set by the zone reading (textureZone)
       ...(texture === null ? {} : { texture: round3(texture) }),
       level: round3(level),
+      bright: round3(bright),
       gap: round3(gap),
       ridge: round3(ridge),
     };
@@ -1156,18 +1165,29 @@ export const LADDER_TEXTURE_MIN_CONFIDENCE = 0.5;
 const LADDER_MIN_RISE = 1.15;
 /** ... and within this many standard errors of a level (pooled within-offset scatter of the log texture). */
 const RISE_SEPARATION = 2;
+/** The rise across the read offsets must be this many standard errors of a per-offset median (council). */
+export const TEXTURE_SEPARATION = 3;
 /**
  * The smoothest patches must be solid plastic: a see-through film (the nozzle far too close, little came
  * out) or a patch of thin unmerged lines (far too high) can look smooth too, and reading it as right
  * would send the nozzle further the wrong way. Window level: 0 = plastic, 1 = screen.
  */
 export const LADDER_MAX_SMOOTH_LEVEL = 0.25;
+/**
+ * The same without a bright screen in view (window level unknown): the answer's patches may be at most
+ * this much brighter than the photo's plastic level (window median / 25th percentile of the window
+ * medians). Real backlit photos: every answer offset ≤ 1.09 (v1.4 no-ribs print, front zones); a
+ * see-through film 1.3+.
+ */
+export const LADDER_MAX_SMOOTH_BRIGHT = 1.1;
 
 export interface TextureSample {
   offset: number;
   /** null: the patch is missing (bare screen). */
   texture: number | null;
   level?: number;
+  /** Window median / the photo's plastic level. */
+  bright?: number;
 }
 
 export interface TextureZoneFit extends ZoneFit {
@@ -1177,6 +1197,8 @@ export interface TextureZoneFit extends ZoneFit {
   flat: boolean;
   /** Log-texture of the fitted minimum (the zone's "right" level). */
   floor: number;
+  /** out_of_range: the true value lies at least this far (end offset ∓ step/2). */
+  beyond?: number;
   refusal?: string;
 }
 
@@ -1210,10 +1232,12 @@ export function textureZone(samples: TextureSample[], offsets: number[], step: n
   const none: TextureZoneFit = { delta: 0, status: "uncertain", twoSided: false, confidence: 0, residual: 0, gx: 0, gy: 0, gradientFitted: false, smoothest: null, flat: false, floor: 0 };
   const byO = new Map<number, number[]>();
   const levels = new Map<number, number[]>();
+  const brights = new Map<number, number[]>();
   for (const s of samples) {
     if (s.texture === null || !(s.texture > 0)) continue;
     byO.set(s.offset, [...(byO.get(s.offset) ?? []), Math.log(Math.max(1e-3, s.texture))]);
     levels.set(s.offset, [...(levels.get(s.offset) ?? []), s.level ?? 0]);
+    brights.set(s.offset, [...(brights.get(s.offset) ?? []), s.bright ?? 1]);
   }
   const med = (v: number[]) => {
     const t = [...v].sort((a, b) => a - b);
@@ -1288,43 +1312,91 @@ export function textureZone(samples: TextureSample[], offsets: number[], step: n
       delta = d;
     }
   }
-  const m = r0;
   const full = Math.log(LADDER_FULL_RISE);
   const riseL = f[0] - lo;
   const riseR = f[n - 1] - lo;
   let status: ZoneStatus = "ok";
   let direction: "raise" | "lower" | undefined;
   let edge: "raise" | "lower" | undefined;
+  let beyond: number | undefined;
   let confidence: number;
   if (r0 === 0) {
     confidence = Math.min(1, riseR / full);
     if (r1 === 0 && delta <= pts[0].o + step / 8) {
       status = "out_of_range";
       direction = "lower";
-      delta = pts[0].o;
+      // The truth lies below the end; correct by the end only toward the side it says (an all-positive
+      // ladder read "lower" must not raise the nozzle), and claim no more than end + step/2.
+      beyond = pts[0].o + step / 2;
+      delta = Math.min(0, pts[0].o);
     } else edge = "lower";
   } else if (r1 === n - 1) {
     confidence = Math.min(1, riseL / full);
     if (r0 === n - 1 && delta >= pts[n - 1].o - step / 8) {
       status = "out_of_range";
       direction = "raise";
-      delta = pts[n - 1].o;
+      beyond = pts[n - 1].o - step / 2;
+      delta = Math.max(0, pts[n - 1].o);
     } else edge = "raise";
   } else {
     // Both sides rise by more than the noise band (the band ends inside the ladder); the larger rise says
     // how clearly the ladder brackets the answer.
     confidence = Math.min(1, Math.max(riseL, riseR) / full);
   }
-  confidence = round2(confidence);
-  const fit: TextureZoneFit = { delta, status, direction, edge, twoSided: r0 > 0 && r1 < n - 1, confidence, residual, gx: 0, gy: 0, gradientFitted: false, smoothest, flat: false, floor: lo };
-  // The answer's patches must be solid plastic, not a see-through film or sparse unmerged lines.
+  // Evidence from measured patches alone: missing offsets only add to it. Without them, the read offsets
+  // must still rise away from the answer (a blank or flat zone with one offset gone is not a reading), and
+  // the smoothest read offset must lie at the answer (within a step).
   {
-    const lv = levels.get(pts[m].o) ?? [];
-    const l = lv.length ? med(lv) : 1;
-    if (l > LADDER_MAX_SMOOTH_LEVEL)
-      return { ...fit, delta: 0, status: "uncertain", direction: undefined, edge: undefined, confidence: 0, refusal: `the smoothest patches (${pts[m].o}) are see-through (level ${round2(l)}, at most ${LADDER_MAX_SMOOTH_LEVEL}): a thin film or sparse lines look smooth too` };
+    const fr = unimodal(read.map((p) => p.v));
+    const rise = Math.max(...fr) - Math.min(...fr);
+    const measured = Math.min(1, rise / full);
+    // ... and stand out from the scatter of patches at one offset: medians of pure noise often look like a
+    // valley (council: 45% of zones of random texture at σ 0.5 were read, half at confidence 1). A rank
+    // test (roughest offset vs the answer's patches) was tried: with 4 patches per offset, the smoothest and
+    // roughest of four noise groups separate completely too often.
+    // σ from the scatter around each offset's MEAN (residuals around a median understate it), standard
+    // error of a median = 1.2533 σ / √n.
+    let ss = 0;
+    for (const p of read) {
+      const v = byO.get(p.o)!;
+      const mean = v.reduce((x, y) => x + y, 0) / v.length;
+      for (const x of v) ss += (x - mean) ** 2;
+    }
+    const sigma = nn > read.length ? Math.sqrt(ss / (nn - read.length)) : 0;
+    const se = (1.2533 * sigma) / Math.sqrt(nn / read.length);
+    const at = status === "out_of_range" ? (direction === "lower" ? pts[0].o : pts[n - 1].o) : delta;
+    const frLo = Math.min(...fr);
+    // A rise under TEXTURE_SEPARATION standard errors is not a reading; full confidence needs twice that.
+    // (4 SE also refused real in-zone tilts: a 0.024 mm slope across a synthetic zone scatters the patches
+    // of one offset as much as noise does. At 3 SE, 8% of pure-noise zones are read, either direction.)
+    const sep = se > 0 ? rise / se : Infinity;
+    confidence = sep >= TEXTURE_SEPARATION ? Math.min(confidence, measured, sep / (2 * TEXTURE_SEPARATION)) : 0;
+    const near = Math.min(...read.filter((_, i) => fr[i] <= frLo + thr).map((p) => Math.abs(p.o - at)));
+    if (near > step + 1e-9) confidence = 0;
   }
-  if (confidence < LADDER_TEXTURE_MIN_CONFIDENCE) return { ...fit, status: "uncertain", direction: undefined, edge: undefined };
+  confidence = round2(confidence);
+  const fit: TextureZoneFit = { delta, status, direction, edge, beyond, twoSided: r0 > 0 && r1 < n - 1, confidence, residual, gx: 0, gy: 0, gradientFitted: false, smoothest, flat: false, floor: lo };
+  const refuse = (refusal: string): TextureZoneFit => ({ ...fit, delta: 0, status: "uncertain", direction: undefined, edge: undefined, beyond: undefined, confidence: 0, refusal });
+  // One valley: a read offset far off the unimodal fit (e.g. both ends smooth, the middle rough) is not a
+  // texture-vs-offset curve; the fit would pick one end and ignore the other.
+  for (let i = 0; i < n; i++) {
+    if (!byO.has(pts[i].o)) continue;
+    if (Math.abs(pts[i].v - f[i]) > thr + 1e-9)
+      return refuse(`texture does not form one valley over the offsets (${pts.map((p) => `${p.o}: ${round2(Math.exp(p.v))}`).join(", ")})`);
+  }
+  // Every offset read as the answer must be solid plastic, not a see-through film (too close, little came
+  // out) or sparse unmerged lines (too high): those can look smooth too. Window level when the screen is in
+  // view; brightness against the photo's plastic level always.
+  for (let i = r0; i <= r1; i++) {
+    const lv = levels.get(pts[i].o);
+    const bv = brights.get(pts[i].o);
+    if (!lv || !bv) continue;
+    const l = med(lv);
+    const b = med(bv);
+    if (l > LADDER_MAX_SMOOTH_LEVEL || b > LADDER_MAX_SMOOTH_BRIGHT)
+      return refuse(`the smoothest patches (${pts[i].o}) look see-through (level ${round2(l)}, at most ${LADDER_MAX_SMOOTH_LEVEL}; brightness ${round2(b)}× the plastic, at most ${LADDER_MAX_SMOOTH_BRIGHT}): a thin film or sparse lines look smooth too`);
+  }
+  if (confidence < LADDER_TEXTURE_MIN_CONFIDENCE) return { ...fit, status: "uncertain", direction: undefined, edge: undefined, beyond: undefined };
   return fit;
 }
 
@@ -1553,7 +1625,7 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
     // only "not right": did not stick (too high), or a thin see-through / torn film (too close); it
     // counts only where no sibling at its offset was read.
     const fit0 = textureZone(
-      idx.map((i) => ({ offset: layout.patches[i].offset, texture: scores[i].missing ? null : (scores[i].texture ?? null), level: scores[i].level })),
+      idx.map((i) => ({ offset: layout.patches[i].offset, texture: scores[i].missing ? null : (scores[i].texture ?? null), level: scores[i].level, bright: scores[i].bright })),
       offsets,
       offsetStep,
     );
@@ -1567,9 +1639,9 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
     // patch (corners a few mm off) looks exactly like it.
     const fit =
       (layout.frame && !reg.info.applied && !noRibsFallback) || orientationRefused || (noRibsFallback && fit0.status === "out_of_range")
-        ? { ...fit0, status: "uncertain" as const, confidence: 0, edge: undefined, direction: undefined }
+        ? { ...fit0, status: "uncertain" as const, confidence: 0, edge: undefined, direction: undefined, beyond: undefined }
         : noRibsFallback
-          ? { ...fit0, confidence: round2(fit0.confidence * NO_RIBS_CONFIDENCE), ...(fit0.confidence * NO_RIBS_CONFIDENCE < LADDER_MIN_CONFIDENCE ? { status: "uncertain" as const, edge: undefined, direction: undefined } : {}) }
+          ? { ...fit0, confidence: round2(fit0.confidence * NO_RIBS_CONFIDENCE), ...(fit0.confidence * NO_RIBS_CONFIDENCE < LADDER_MIN_CONFIDENCE ? { status: "uncertain" as const, edge: undefined, direction: undefined, beyond: undefined } : {}) }
           : fit0;
     const readAt = new Set(idx.filter((i) => !scores[i].missing).map((i) => layout.patches[i].offset));
     const smoothest = fit0.smoothest;
@@ -1601,6 +1673,7 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
       status: fit.status,
       direction: fit.direction,
       edge: fit.edge,
+      ...(fit.status === "out_of_range" && fit.beyond !== undefined ? { beyond: round3(fit.beyond) } : {}),
       confidence: fit.confidence,
       residual: fit.residual,
       patches,
@@ -1622,7 +1695,7 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
       if (!flips && others.length * 2 >= reads.length) return z;
       unstable++;
       unstableZones.add(k);
-      return { ...z, status: "uncertain" as const, delta: 0, gx: 0, gy: 0, confidence: 0, edge: undefined, direction: undefined };
+      return { ...z, status: "uncertain" as const, delta: 0, gx: 0, gy: 0, confidence: 0, edge: undefined, direction: undefined, beyond: undefined };
     });
   }
   // A global shift is a strong instruction: never from windows placed by the corners alone.
@@ -1731,6 +1804,12 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
       (suggestion ? suggestion + " " : "") +
       `${flatZones} zone(s) look the same at every offset (${offsets[0]}…${offsets[offsets.length - 1]}): either all are right (the error there is within the ladder's resolution), or all equally wrong (the nozzle far off on one side: run the coarse Z test), or the photo shows too little texture; they get no correction.`;
   }
+  const refusedZones = refusedAll ? [] : [...refusals].filter(([k]) => zones[k].status === "uncertain" && !unstableZones.has(k));
+  if (refusedZones.length && !globalShift) {
+    suggestion =
+      (suggestion ? suggestion + " " : "") +
+      `Not read: ${refusedZones.map(([k, why]) => `zone ${zones[k].zx},${zones[k].zy}: ${why}`).join("; ")}.`;
+  }
   if (unread - flatZones && !globalShift) {
     suggestion =
       (suggestion ? suggestion + " " : "") +
@@ -1782,8 +1861,13 @@ export function detectGlobalShift(zones: ZoneResult[]): GlobalShift | null {
   for (const dir of ["lower", "raise"] as const) {
     const beyond = readable.filter((z) => z.status === "out_of_range" && z.direction === dir);
     if (beyond.length >= GLOBAL_SHIFT_SHARE * readable.length) {
-      // The ladder's end on that side: the true value lies beyond it.
-      const atLeast = round3(dir === "lower" ? Math.max(...beyond.map((z) => z.delta)) : Math.min(...beyond.map((z) => z.delta)));
+      // The true value lies beyond the ladder's end on that side, at least half a step past the end's
+      // neighbour (`beyond`); the smallest of those over the zones.
+      const bounds = beyond.map((z) => z.beyond ?? z.delta);
+      const atLeast = round3(dir === "lower" ? Math.max(...bounds) : Math.min(...bounds));
+      // Only a correction toward the side it names: a one-sided ladder (all offsets negative, read "too
+      // close") does not tell how much to raise, and its end would lower the nozzle.
+      if (dir === "lower" ? !(atLeast < 0) : !(atLeast > 0)) return null;
       return { direction: dir, atLeast, positionEndstopDelta: round3(-atLeast) || 0, zones: beyond.length, readable: readable.length };
     }
   }

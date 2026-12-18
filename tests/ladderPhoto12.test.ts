@@ -77,17 +77,15 @@ describe("real framed ladder photo (test #12)", () => {
     expect(backOk, grid).toBeGreaterThanOrEqual(3);
     // Every zone that is read stays inside the ladder's range (±0.06) plus nothing beyond it.
     for (const z of r.zones) if (z.status !== "uncertain") expect(Math.abs(z.delta), grid).toBeLessThanOrEqual(0.06);
-    // Front-left and front-right: too close by about +0.03..+0.04 (no gaps seen, so at the ladder's end at most).
-    // (0,1) is borderline (its patch scores scatter a lot within each offset): it may be uncertain, never wrong.
-    for (const [zx, zy] of [[0, 0], [0, 1], [3, 0]]) {
-      const z = zone(zx, zy);
-      if (zx === 0 && zy === 1 && z.status === "uncertain") continue;
-      expect(z.status, `zone ${zx},${zy}\n${grid}`).toBe("ok");
-      // v1.5.4: the smoothest patches there are the +0.03/+0.06 ones, but the band of equally smooth
-      // offsets reaches the ladder's end, so the reading takes its middle (may under-correct, right sign,
-      // never past the ladder).
-      expect(z.delta, `zone ${zx},${zy}\n${grid}`).toBeGreaterThanOrEqual(0.01);
-      expect(z.delta, `zone ${zx},${zy}\n${grid}`).toBeLessThanOrEqual(0.06);
+    // Front: too close by about +0.03..+0.04 (no gaps seen, so at the ladder's end at most). v1.5.4: a zone
+    // whose patches scatter too much within each offset (rise < 4 standard errors) is uncertain, never
+    // wrong; every front zone read must raise (+0.01…+0.06: a band of equally smooth offsets reaching the
+    // ladder's end is read at its middle, which may under-correct), and at least three of the eight are read.
+    const front = r.zones.filter((z) => z.zy <= 1 && z.status !== "uncertain");
+    expect(front.length, grid).toBeGreaterThanOrEqual(3);
+    for (const z of front) {
+      expect(z.delta, `zone ${z.zx},${z.zy}\n${grid}`).toBeGreaterThanOrEqual(0.01);
+      expect(z.delta, `zone ${z.zx},${z.zy}\n${grid}`).toBeLessThanOrEqual(0.06);
     }
     // No zone may tilt (v1.2 fitted ±0.09 mm across a zone; v1.5.4 reads one value per zone).
     for (const z of r.zones) expect(z.gradientFitted).toBe(false);

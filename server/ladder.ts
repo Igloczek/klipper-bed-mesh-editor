@@ -17,7 +17,7 @@ import { prepareLadderGcode, type OffsetLayout, type PrepareOptions, type Prepar
 import { generateCoarseLayout, isCoarseLayout, validateCoarseLayout, type CoarseLayout, type CoarseParams } from "@/core/ladder/coarse";
 import { analyzeCoarse, type CoarseAnalysis } from "@/core/ladder/coarseAnalyze";
 import type { PhotoMode } from "@/core/types";
-import { defaultZones, generateLayout, validateLayout, type LadderLayout, type LadderParams } from "@/core/ladder/layout";
+import { defaultZones, generateLayout, LADDER_MIN_OFFSETS, validateLayout, type LadderLayout, type LadderParams } from "@/core/ladder/layout";
 import { coarse3mf, ladder3mf, unzipStore } from "@/core/ladder/threemf";
 import type { SheetCorners } from "@/core/geometry";
 import type { LadderRecord, Session } from "@/core/history";
@@ -43,6 +43,11 @@ export async function generateLadder(
   params: Partial<LadderParams> & Pick<LadderParams, "bedX" | "bedY">,
   opts: { outDir?: string; write?: boolean } = {},
 ): Promise<GenerateResult> {
+  // The texture reading needs a rise on at least one side of the smoothest offset, and an answer at an end
+  // to be told from one inside: two offsets can never be read (v1.5.4). Older 2-offset layouts still
+  // validate (validateLayout), but analysis reports their zones as unreadable.
+  if (params.offsets && params.offsets.length < LADDER_MIN_OFFSETS)
+    throw new Error(`offsets must list at least ${LADDER_MIN_OFFSETS} values: the analysis reads the smoothest offset against its neighbours, so a 2-offset ladder can never be read`);
   // Zone counts not given: fit them to the bed's shape (3×3 on a 245 mm bed).
   const auto = defaultZones(params.bedX, params.bedY, params);
   const layout = generateLayout({ ...params, zonesX: params.zonesX ?? auto.zonesX, zonesY: params.zonesY ?? auto.zonesY });

@@ -92,6 +92,9 @@ describe("MCP ladder tools", () => {
     expect(existsSync(join(work, "gen", "bed-ladder-3x3.layout.json"))).toBe(true);
     const bad = await call(c, "generate_ladder_test", { bed_x: 245, bed_y: 245, offsets: [0, 0.3] });
     expect(bad.isError).toBe(true);
+    // Two offsets can never be read (v1.5.4): refused for new ladders.
+    const two = await call(c, "generate_ladder_test", { bed_x: 245, bed_y: 245, offsets: [0, 0.04] });
+    expect(two.isError).toBe(true);
   });
 
   it("prepare_ladder_gcode on a real Orca slice writes a new file and leaves the input alone", async () => {
@@ -238,6 +241,11 @@ describe("web API ladder endpoints", () => {
     });
     expect(badFrame.status).toBe(400);
     expect((await badFrame.json()).error).toMatch(/frame must be true or false/);
+    const twoOffsets = await post("/api/ladder/generate", JSON.stringify({ bedX: 80, bedY: 80, zonesX: 2, zonesY: 2, offsets: [0, 0.04], frame: false }), {
+      "content-type": "application/json",
+    });
+    expect(twoOffsets.status).toBe(400);
+    expect((await twoOffsets.json()).error).toMatch(/at least 3/);
 
     const pf = new FormData();
     pf.append("gcode", new Blob([fixtureText("ladder-small-noframe-orca-labels.gcode")]), "x.gcode");

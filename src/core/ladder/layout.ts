@@ -184,6 +184,8 @@ const PARAM_KEYS = Object.keys(DEFAULT_LADDER) as (keyof LadderParams)[];
 
 /** Largest |offset| a ladder may use (also enforced again when injecting G-code). */
 export const LADDER_MAX_OFFSET = 0.2;
+/** New ladders need this many offsets (the texture reading cannot read two); older 2-offset layouts still validate. */
+export const LADDER_MIN_OFFSETS = 3;
 /** Minimum nozzle height above the bed for the lowest patch (layer height + most negative offset), mm. */
 export const LADDER_MIN_CLEARANCE = 0.08;
 /** Smallest patch side the analyser can read reliably, mm. */

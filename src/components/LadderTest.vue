@@ -94,7 +94,7 @@ const offsets = computed(() =>
     .filter(Boolean)
     .map(Number),
 );
-const offsetsValid = computed(() => offsets.value.length >= 2 && offsets.value.every((v) => Number.isFinite(v) && Math.abs(v) <= 0.2));
+const offsetsValid = computed(() => offsets.value.length >= 3 && offsets.value.every((v) => Number.isFinite(v) && Math.abs(v) <= 0.2));
 
 function download(data: BlobPart, name: string, type: string) {
   const a = document.createElement("a");

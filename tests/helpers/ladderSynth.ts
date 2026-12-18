@@ -25,6 +25,11 @@ export interface SynthOptions {
   blankZones?: [number, number][];
   /** Patches that peeled off / never stuck: the screen shows through (the frame stays); (x, y) in bed mm for a partly torn patch. */
   missing?: (patch: LadderLayout["patches"][number], x: number, y: number) => boolean;
+  /**
+   * Patches printed as a smooth, translucent film (no ridges, no gaps): the light leak (0…1) through it,
+   * or undefined for the normal model. A worst case for the texture reading: as smooth as the right patch.
+   */
+  film?: (patch: LadderLayout["patches"][number]) => number | undefined;
 }
 
 function hash(a: number, b: number, seed: number) {
@@ -88,9 +93,11 @@ export function renderLadderPhoto(layout: LadderLayout, closeness: (x: number, y
         } else if (st) {
           const blank = opts.blankZones?.some(([bx, by]) => bx === st.zx && by === st.zy);
           const err = blank ? 0 : st.offset - closeness(p.x, p.y); // > 0: nozzle too high
+          const film = opts.film?.(st);
           let f = 1;
           let leak = 0;
-          if (err > 0) {
+          if (film !== undefined) leak = film;
+          else if (err > 0) {
             // Too high: the extrusion lines (along X, 0.45 mm pitch) come out narrower (the same volume
             // over a taller gap) and do not merge: the screen shows between them, a gap fraction
             // err / (0.2 + err) of the pitch, varying ±30% from one 2.5 mm stretch of line to the next.
