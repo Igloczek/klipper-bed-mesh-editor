@@ -981,4 +981,81 @@ describe("v1.5.4 council: the texture reading must not invert", () => {
       for (const z of r.zones) if (z.status !== "uncertain") expect(z.delta).toBeLessThan(0);
     });
   });
+
+  describe("round 4", () => {
+    it("nearly every patch missing (95%+): the plastic level comes from the dark class, nothing reads a raise", () => {
+      // Before: 137/144 and 552/576 missing read as 0 missing; +0.03 at confidence 1, and "raise ≥ 0.04 globally" (truth −0.12).
+      const six = generateLayout({ bedX: 245, bedY: 245, zonesX: 6, zonesY: 6 });
+      for (const [lay, missing] of [
+        [layout, (p: (typeof layout.patches)[number]) => p.zx > 0 || p.zy > 0 || p.k > 1 || (p.k === 1 && p.i >= 3)],
+        [six, (p: (typeof layout.patches)[number]) => p.zy > 0 || p.zx >= 2 || p.k >= 3],
+      ] as const) {
+        const r = analyzeLadder({ image: renderLadderPhoto(lay, () => -0.12, { missing }), layout: lay, mesh, annotate: false });
+        expect(r.summary.missingPatches).toBe(lay.patches.filter(missing).length);
+        expect(r.globalShift?.direction).not.toBe("raise");
+        expect(r.deltas.flat().every((v) => v <= 0)).toBe(true);
+      }
+    });
+
+    it("~3 px per line pitch (210 mm bed): the fine filter keeps the lines, truth −0.04 never reads a raise", () => {
+      // Before: a 3-px noise box cancelled the 0.45 mm lines; seeds 1 and 2 read +0.008/+0.010 at confidence 1.
+      const small = generateLayout({ bedX: 210, bedY: 210, ...defaultZones(210, 210, {}) });
+      for (const seed of [1, 2]) {
+        const r = analyzeLadder({ image: renderLadderPhoto(small, () => -0.04, { supersample: 2, seed }), layout: small, mesh, annotate: false });
+        const read = r.zones.filter((z) => z.status !== "uncertain");
+        expect(read.length).toBeGreaterThanOrEqual(6);
+        for (const z of read) expect(Math.abs(z.delta + 0.04), `seed ${seed}`).toBeLessThanOrEqual(step / 2);
+      }
+    });
+
+    it("an uneven ladder: a zone inside a wide gap bounds the global shift only to the ladder's resolution", () => {
+      // Offsets −0.10, −0.08, −0.06, +0.06, +0.08, +0.10: two columns beyond −0.10, one at −0.015 read inside the 0.12 gap.
+      // Before: the clamp used the mean step (−0.05) and the global said "lower by at least 0.05" (0.035 too much).
+      const offsets = [-0.1, -0.08, -0.06, 0.06, 0.08, 0.1];
+      const V = (t: number) => textureZone(offsets.flatMap((o) => Array.from({ length: 6 }, () => ({ offset: o, texture: 1 + 70 * Math.abs(o - t) }))), offsets, 0.04);
+      for (const sign of [-1, 1]) {
+        const end = V(sign * 0.1);
+        const mid = V(sign * 0.015);
+        expect(Math.abs(mid.delta)).toBeLessThanOrEqual(0.03 + 1e-9);
+        const zr = (f: typeof end) => ({ zx: 0, zy: 0, patches: [], ...f, smoothest: f.smoothest ?? undefined }) as Parameters<typeof detectGlobalShift>[0][number];
+        expect(detectGlobalShift([zr(end), zr(end), zr(mid)], offsets)).toBeNull();
+      }
+      const uneven = generateLayout({ bedX: 245, bedY: 245, zonesX: 3, zonesY: 3, offsets });
+      for (const sign of [-1, 1]) {
+        const r = analyzeLadder({ image: renderLadderPhoto(uneven, (x) => sign * (x < uneven.zones[1].rect.x1 ? 0.1 : 0.015)), layout: uneven, mesh, annotate: false });
+        if (r.globalShift) expect(Math.abs(r.globalShift.atLeast)).toBeLessThanOrEqual(0.015);
+      }
+    });
+
+    it("a blurred, JPEG-compressed photo: too little line texture, refused rather than read with the wrong sign", () => {
+      // Before: σ 2 px blur + JPEG 65, truth −0.05: four of five readable zones read +0.010…+0.023 at confidence 0.70–0.83.
+      const src = renderLadderPhoto(layout, () => -0.05, { supersample: 2 });
+      const blur = (img: typeof src, sigma: number) => {
+        const n = Math.ceil(sigma * 3);
+        const { width: w, height: h } = img;
+        const wt = Array.from({ length: 2 * n + 1 }, (_, i) => Math.exp(-((i - n) ** 2) / (2 * sigma * sigma)));
+        const den = wt.reduce((a, b) => a + b);
+        const tmp = new Float32Array(img.data.length);
+        const out = new Uint8Array(img.data);
+        for (let y = n; y < h - n; y++) for (let x = n; x < w - n; x++) for (let c = 0; c < 3; c++) {
+          const i = 4 * (y * w + x) + c;
+          let t = 0;
+          for (let j = -n; j <= n; j++) t += img.data[i + 4 * j] * wt[j + n];
+          tmp[i] = t / den;
+        }
+        for (let y = n; y < h - n; y++) for (let x = n; x < w - n; x++) for (let c = 0; c < 3; c++) {
+          const i = 4 * (y * w + x) + c;
+          let t = 0;
+          for (let j = -n; j <= n; j++) t += tmp[i + 4 * w * j] * wt[j + n];
+          out[i] = Math.round(t / den);
+        }
+        return { ...img, data: out };
+      };
+      const image = decodeImage(jpeg.encode(blur(src, 2), 65).data);
+      const r = analyzeLadder({ image, layout, mesh, annotate: false });
+      for (const z of r.zones) if (z.status !== "uncertain") expect(z.delta).toBeLessThanOrEqual(0);
+      expect(r.globalShift?.direction).not.toBe("raise");
+      expect(r.suggestion).toMatch(/too little line texture/);
+    });
+  });
 });
