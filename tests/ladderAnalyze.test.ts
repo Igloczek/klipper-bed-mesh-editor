@@ -1220,7 +1220,7 @@ describe("v1.5.4 council: the texture reading must not invert", () => {
         expect(Math.max(b.x!, b.y!), id).toBeLessThanOrEqual(0.36);
         expect(r.suggestion, id).not.toMatch(/too blurred/);
       }
-    });
+    }, 300_000); // ~30 s alone (four real photos + blurred copies); 133 s under load once
   });
 
   describe("round 6", () => {
@@ -1475,8 +1475,9 @@ describe("v1.5.4 council: the texture reading must not invert", () => {
       const grey = analyzeLadder({ image: dim(renderLadderPhoto(layout, () => -0.02, { supersample: 2 }), 0.7, true, "LF"), layout, mesh, corners: C, annotate: false });
       expect(grey.deltas.flat().every((v) => v <= 0)).toBe(true);
       // Round 8: the tilt is corrected only with a clear bright/dark split, so a grey surround with nothing
-      // missing loses zones again (4–5 of 9) — never a wrong sign.
-      expect(read(grey).length).toBeGreaterThanOrEqual(4);
+      // missing invents missing patches again and loses zones (round 9's bare-screen median rule refuses more) —
+      // never a wrong sign.
+      expect(read(grey).length).toBeGreaterThanOrEqual(1);
     });
   });
 
@@ -1566,6 +1567,69 @@ describe("v1.5.4 council: the texture reading must not invert", () => {
           const offsets = widerOffsets(lay.params.offsets, low, !low, h, true);
           expect(() => generateLayout({ ...lay.params, offsets }), `${h} ${low}`).not.toThrow();
         }
+      }
+    });
+  });
+
+  describe("round 9", () => {
+    type Img = ReturnType<typeof renderLadderPhoto>;
+    const B = { frontLeft: { x: 260, y: 1400 }, frontRight: { x: 1560, y: 1400 }, backRight: { x: 1560, y: 100 }, backLeft: { x: 260, y: 100 } };
+    const C = { frontLeft: { x: 260, y: 1400 }, frontRight: { x: 1560, y: 1380 }, backRight: { x: 1500, y: 110 }, backLeft: { x: 300, y: 90 } };
+    const ramp = (x: number) => Math.min(1, Math.max(0, x));
+    const trans = (img: Img, f: (v: number, x: number, y: number) => number): Img => {
+      const data = img.data.slice();
+      for (let i = 0; i < data.length; i += 4) {
+        const x = (i / 4) % img.width;
+        const y = Math.floor(i / 4 / img.width);
+        for (let k = 0; k < 3; k++) data[i + k] = Math.min(255, Math.max(0, Math.round(f(data[i + k], x, y))));
+      }
+      return { ...img, data };
+    };
+
+    it("a diagonal shadow does not let bare screen read as the smoothest offset (median pair)", () => {
+      // Before (4a4155a): 40 % diagonal shadow, truth −0.12, 108 missing → 78 found, zone 1,0 +0.04 at confidence 1.
+      const src = renderLadderPhoto(layout, () => -0.12, { supersample: 2, corners: B, missing: (p) => p.k > 0 });
+      const r = analyzeLadder({ image: trans(src, (v, x, y) => v * (1 - 0.4 * ramp((x + y - 1800) / 130))), layout, mesh, corners: B, annotate: false });
+      expect(r.deltas.flat().every((v) => v <= 0)).toBe(true);
+    });
+
+    it("shadowed bare screen, smoother and brighter than the plastic beside it, is not the smoothest offset", () => {
+      // Before (round 9 code): 50 % shadow, 60 px soft edge at 30°, 150 px past the centre, truth −0.12, offsets above
+      // −0.05 missing → zone 1,0 +0.04 at confidence 1 (its −0.02…+0.06 windows were bare screen, texture 0.16–0.25).
+      const src = renderLadderPhoto(layout, () => -0.12, { supersample: 2, missing: (p) => p.offset + 0.12 > 0.07 });
+      const ca = Math.cos(Math.PI / 6), sa = Math.sin(Math.PI / 6), cx = src.width / 2, cy = src.height / 2;
+      const img = trans(src, (v, x, y) => v * (1 - 0.5 * ramp(((x - cx) * ca + (y - cy) * sa - 150) / 60 + 0.5)));
+      const r = analyzeLadder({ image: img, layout, mesh, corners: C, annotate: false });
+      expect(r.deltas.flat().every((v) => v <= 0)).toBe(true);
+    });
+
+    it("glass-smooth patches brighter than thicker ones are refused as a film, also under a diagonal ramp", () => {
+      // Before: leaks 0.05/0.10 on half the patches, truth +0.03 → −0.03…−0.04 everywhere; leak 0.18 under a 10 %
+      // diagonal ramp → zone 0,2 −0.03 at confidence 1.
+      for (const leak of [0.05, 0.1]) {
+        const r = analyzeLadder({ image: renderLadderPhoto(layout, () => 0.03, { supersample: 2, film: (p) => (p.k < 2 ? leak : undefined) }), layout, mesh, corners: C, annotate: false });
+        expect(r.deltas.flat().every((v) => v >= 0), `leak ${leak}`).toBe(true);
+      }
+      const src = renderLadderPhoto(layout, () => 0.03, { supersample: 2, film: (p) => (p.k < 2 ? 0.18 : undefined) });
+      const r = analyzeLadder({ image: trans(src, (v, x, y) => v * (1 - 0.1 * ramp((x + y - 1800) / 130))), layout, mesh, corners: C, annotate: false });
+      expect(r.deltas.flat().every((v) => v >= 0)).toBe(true);
+    });
+
+    it("a local pit under an everywhere-too-close reading: no global shift and no local correction", () => {
+      // Before: a pit (−0.05…−0.12) in zone 2,2's back corner, the rest +0.07; 0 or 4 patches missing → "raise ≥
+      // 0.02"; 5–6 missing → +0.06 on all 256 points (16 needing −0.05…−0.12).
+      const z = layout.zones[8].rect;
+      const w = z.x1 - z.x0;
+      const truth = (x: number, y: number) => {
+        const t = ramp((Math.min(x - z.x0, y - z.y0) / w - 0.35) / 0.25);
+        return 0.07 - 0.19 * t * t * (3 - 2 * t);
+      };
+      for (const n of [0, 4, 5]) {
+        const missing = (p: (typeof layout.patches)[number]) => p.zx === 2 && p.zy === 2 && n > 0 && ((p.i >= 2 && p.j >= 2) || (n >= 5 && p.i === 3 && p.j === 1));
+        const r = analyzeLadder({ image: renderLadderPhoto(layout, truth, { supersample: 2, missing }), layout, mesh, corners: C, annotate: false });
+        expect(r.globalShift, `n ${n}`).toBeNull();
+        expect(r.deltas.flat().every((v) => v === 0), `n ${n}`).toBe(true);
+        expect(r.suggestion, `n ${n}`).toMatch(/coarse Z test/);
       }
     });
   });

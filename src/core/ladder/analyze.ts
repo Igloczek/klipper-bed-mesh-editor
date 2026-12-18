@@ -913,8 +913,11 @@ function leastSquares(rows: number[][], v: number[]): number[] | null {
 export const RING_TILT_LIMIT = 0.15;
 /** Lit-screen brightness (0–255) below which the photo is refused as too dark (real photos: ~246). */
 export const LADDER_MIN_SCREEN_LEVEL = 100;
-/** A zone with more missing patches than this share cannot support a global shift (a torn zone hides its own error). */
-export const GLOBAL_SHIFT_MAX_MISSING = 0.25;
+/** A zone with more missing patches than this share cannot support a global shift (a torn zone hides its own error;
+ *  council round 9: a 2×2 tear at exactly 25 % still gave "raise ≥ 0.02" over a −0.05…−0.12 pit, so none). */
+export const GLOBAL_SHIFT_MAX_MISSING = 0;
+/** Largest texture ratio between patches of one offset in a zone that still supports a global shift. */
+export const GLOBAL_SHIFT_MAX_SPREAD = 3;
 
 function windowStats(L: Float32Array, S: number, windows: Win[], ring: ScreenRing | null = null) {
   const medians: number[] = [];
@@ -1660,6 +1663,9 @@ export const LADDER_FILM_EXCESS = 0.06;
 /** …or more than this, when it stands out from the patches' brightness scatter by LADDER_FILM_T standard errors. */
 export const LADDER_FILM_MIN_EXCESS = 0.035;
 export const LADDER_FILM_T = 5;
+/** Smoothest median texture below which a zone brighter than a higher offset by > LADDER_FILM_SMOOTH_EXCESS is a film. */
+export const LADDER_FILM_TEXTURE = 0.3;
+export const LADDER_FILM_SMOOTH_EXCESS = 0.01;
 
 export interface TextureSample {
   offset: number;
@@ -1976,11 +1982,23 @@ export function textureZone(samples: TextureSample[], offsets: number[], step: n
       const dev = [...bv.map((v) => Math.abs(v - b)), ...ov.map((v) => Math.abs(v - above))];
       const sd = Math.max(0.003, 1.4826 * med(dev));
       const t = excess / (sd * Math.sqrt(1 / bv.length + 1 / ov.length));
-      const pairMin = pairedExcess(located, pts[i].o, o);
+      const pairMin = pairedExcess(located, pts[i].o, o, "min");
+      // Geometric-mean excess: a balanced Latin square averages lighting out (council round 9: a 10 % diagonal
+      // ramp defeated every pair test for a 0.18 film).
+      const gm = Math.exp(bv.reduce((a, v) => a + Math.log(v), 0) / bv.length - ov.reduce((a, v) => a + Math.log(v), 0) / ov.length) - 1;
+      const smooth = Math.exp(pts[i].v);
       if (o > pts[i].o && (excess > LADDER_FILM_EXCESS || (excess > LADDER_FILM_MIN_EXCESS && t > LADDER_FILM_T) || pairMin > LADDER_FILM_MIN_EXCESS))
         return refuse(`the smoothest patches (${pts[i].o}) are ${round2(Math.max(excess, pairMin))} brighter than the thicker ones at ${o} (${round2(t)} standard errors): a thin see-through film looks smooth too`);
-      if (o < pts[i].o && pairMin > LADDER_FILM_EXCESS)
-        return refuse(`the smoothest patches (${pts[i].o}) are ${round2(pairMin)} brighter than the thinner ones at ${o} in every patch pair: bare screen (a missing patch) looks smooth too`);
+      // Glass-smooth AND brighter than thicker patches: a film (council round 9, Astra's discriminator: every
+      // synthetic film 0.05–0.18 has texture 0.22–0.24 and excess 1.7–6 %; real readable zones' smoothest
+      // texture ≥ 0.36, and those below 0.5 are ≤ 2.5 % brighter).
+      // Against a LOWER offset too: bare screen a shadow pulled under the missing-patch cut is as smooth (0.10–0.25)
+      // and brighter than the plastic beside it (council round 9, Opus: a 50 % diagonal shadow, +0.04 at confidence 1).
+      if (smooth < LADDER_FILM_TEXTURE && gm > LADDER_FILM_SMOOTH_EXCESS)
+        return refuse(`the smoothest patches (${pts[i].o}) are glass-smooth (texture ${round2(smooth)}, under ${LADDER_FILM_TEXTURE}) and ${round2(gm * 100)} % brighter than the ${o > pts[i].o ? "thicker" : "thinner"} ones at ${o}: ${o > pts[i].o ? "a thin see-through film" : "bare screen (a missing patch)"} looks like that`);
+      const pairMed = pairedExcess(located, pts[i].o, o, "median");
+      if (o < pts[i].o && pairMed > LADDER_FILM_EXCESS)
+        return refuse(`the smoothest patches (${pts[i].o}) are ${round2(pairMed)} brighter than the thinner ones at ${o} in most patch pairs: bare screen (a missing patch) looks smooth too`);
     }
   }
   if (confidence < LADDER_TEXTURE_MIN_CONFIDENCE) return { ...fit, status: "uncertain", direction: undefined, edge: undefined, beyond: undefined };
@@ -1988,10 +2006,10 @@ export function textureZone(samples: TextureSample[], offsets: number[], step: n
 }
 
 /**
- * Brightness excess of offset `a` over offset `b` that holds in EVERY same-column pair, or in every same-row
- * pair (≥ 3 pairs; the larger of the two minima), as a ratio − 1; −Infinity when there are too few pairs.
+ * Brightness excess of offset `a` over offset `b` over same-column pairs and same-row pairs (≥ 3 pairs; the
+ * larger of the two directions' minimum, or median), as a ratio − 1; −Infinity when there are too few pairs.
  */
-function pairedExcess(pts: { o: number; x: number; y: number; v: number }[], a: number, b: number): number {
+function pairedExcess(pts: { o: number; x: number; y: number; v: number }[], a: number, b: number, stat: "min" | "median"): number {
   let best = -Infinity;
   for (const key of ["x", "y"] as const) {
     const groups = new Map<number, { a?: number; b?: number }>();
@@ -2003,7 +2021,10 @@ function pairedExcess(pts: { o: number; x: number; y: number; v: number }[], a: 
       groups.set(k, g);
     }
     const d = [...groups.values()].filter((g) => g.a !== undefined && g.b !== undefined).map((g) => Math.exp(g.a! - g.b!) - 1);
-    if (d.length >= 3) best = Math.max(best, Math.min(...d));
+    if (d.length < 3) continue;
+    d.sort((p, q) => p - q);
+    // "median": a shadow edge crossing the zone diagonally spoils one pair (council round 9: 0.30, 0.30, −0.03).
+    best = Math.max(best, stat === "min" ? d[0] : d.length % 2 ? d[d.length >> 1] : (d[d.length / 2 - 1] + d[d.length / 2]) / 2);
   }
   return best;
 }
@@ -2350,7 +2371,9 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
   // shift avoids).
   const unread = zones.filter((z) => z.status === "uncertain").length;
   const readableZones = zones.filter((z) => z.status !== "uncertain");
-  const farSide = !globalShift && unread && readableZones.length ? (["lower", "raise"] as const).find((d) => readableZones.every((z) => z.status === "out_of_range" && z.direction === d)) : undefined;
+  // Also with every zone readable when the global shift was refused (torn zone, or end patches that disagree:
+  // council round 9 — a local pit read as "+0.06 everywhere" put +0.06 on 256 points, 16 of them needing −0.05…−0.12).
+  const farSide = !globalShift && readableZones.length ? (["lower", "raise"] as const).find((d) => readableZones.every((z) => z.status === "out_of_range" && z.direction === d)) : undefined;
   const raw = zonesToMesh(layout, zones, mesh);
   // A global shift is not a mesh error: no local correction (it would be distorted by the clamp at the ladder's end).
   const deltas = raw.map((row) => row.map((v) => (globalShift || farSide ? 0 : roundTo(Math.max(-maxDelta, Math.min(maxDelta, v)), step))));
@@ -2469,7 +2492,7 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
     const sideKnown = farSide === "lower" ? end < 0 : end > 0;
     suggestion =
       (suggestion ? suggestion + " " : "") +
-      `Every readable zone (${readableZones.length}) is beyond the ladder's ${farSide === "lower" ? "low" : "high"} end (${end}) and ${unread} zone(s) could not be read${sideKnown ? `: the nozzle may be too ${farSide === "lower" ? "HIGH" : "CLOSE"} everywhere` : ""}. No global shift and no local correction are applied from a partial reading (the mesh is unchanged): run the coarse Z test (generate_coarse_test) to measure it.`;
+      `Every readable zone (${readableZones.length}) is beyond the ladder's ${farSide === "lower" ? "low" : "high"} end (${end})${unread ? ` and ${unread} zone(s) could not be read` : ", but not consistently enough for a global shift (missing patches, or patches at the end offset that disagree inside a zone)"}${sideKnown ? `: the nozzle may be too ${farSide === "lower" ? "HIGH" : "CLOSE"} everywhere` : ""}. No global shift and no local correction are applied from a partial reading (the mesh is unchanged): run the coarse Z test (generate_coarse_test) to measure it.`;
   }
   // Uncertain because every offset reads right (per-offset medians inside the deadband): the error there is
   // within the ladder's resolution, which is not the same as an unreadable photo. Not when the whole
@@ -2542,6 +2565,28 @@ export function detectGlobalShift(zones: ZoneResult[], offsets?: number[]): Glob
   // (council round 8: a 3×3 block missing in one zone, its back corner −0.12, read "raise ≥ 0.02" from the
   // surviving front row and left column).
   if (zones.some((z) => z.patches?.length && z.patches.filter((p) => p.missing).length > GLOBAL_SHIFT_MAX_MISSING * z.patches.length)) return null;
+  // Every patch at the end offset must be smoother than the neighbour offset's median: one rough end patch is a
+  // part of the zone the end does not fit (council round 9: a pit in one zone's corner, −0.05…−0.12, with every
+  // zone read "+0.06" gave "raise ≥ 0.02").
+  for (const z of zones) {
+    if (!z.patches?.length || z.smoothest === null || z.smoothest === undefined) continue;
+    const at = (o: number) => z.patches.filter((p) => !p.missing && p.texture !== undefined && p.texture !== null && Math.abs(p.offset - o) < 1e-9).map((p) => p.texture as number);
+    const end = at(z.smoothest);
+    const others = [...new Set(z.patches.filter((p) => !p.missing).map((p) => p.offset))].filter((o) => Math.abs(o - z.smoothest!) > 1e-9);
+    if (!end.length || !others.length) continue;
+    const nb = others.reduce((a, o) => (Math.abs(o - z.smoothest!) < Math.abs(a - z.smoothest!) ? o : a));
+    const n = at(nb).sort((p, q) => p - q);
+    if (!n.length) continue;
+    const nMed = n.length % 2 ? n[n.length >> 1] : (n[n.length / 2 - 1] + n[n.length / 2]) / 2;
+    if (Math.max(...end) >= nMed) return null;
+    // Every offset's patches must agree: a part of the zone printed at another height shows as patches of one
+    // offset far smoother or rougher than their siblings (council round 9: a pit in a zone corner, no +0.06 patch
+    // in it, its −0.06 patch 2.6 against 7.3–8.3).
+    for (const o of [...new Set(z.patches.map((p) => p.offset))]) {
+      const t = at(o);
+      if (t.length >= 2 && Math.max(...t) > GLOBAL_SHIFT_MAX_SPREAD * Math.max(1e-3, Math.min(...t))) return null;
+    }
+  }
   // Offsets with a patch actually read in the zone (null: no patch list, every offset counts).
   const readIn = (z: ZoneResult) => (z.patches?.length ? z.patches.filter((p) => !p.missing).map((p) => p.offset) : null);
   for (const dir of ["lower", "raise"] as const) {
