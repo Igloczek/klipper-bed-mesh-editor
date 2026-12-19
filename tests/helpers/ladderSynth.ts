@@ -34,6 +34,10 @@ export interface SynthOptions {
   highGain?: number;
   /** Average k×k sub-samples per pixel (a camera integrates over the pixel; 1 = point sampling). */
   supersample?: number;
+  /** Brightness factor per patch (e.g. patches brighter with offset). */
+  gain?: (patch: LadderLayout["patches"][number]) => number;
+  /** Dark surround at these bed coordinates (an object beside the sheet, e.g. a bezel). */
+  dark?: (x: number, y: number) => boolean;
 }
 
 function hash(a: number, b: number, seed: number) {
@@ -100,6 +104,7 @@ export function renderLadderPhoto(layout: LadderLayout, closeness: (x: number, y
       else {
         col = screen;
         const p = applyHomography(h, { x, y });
+        if (opts.dark?.(p.x, p.y)) return [28, 28, 30];
         const fr = layout.frame;
         const z = zoneOf(p.x, p.y);
         const st = z && patchesByZone.get(z.zy * zonesX + z.zx)!.find((q) => p.x >= q.rect.x0 && p.x < q.rect.x1 && p.y >= q.rect.y0 && p.y < q.rect.y1);
@@ -136,7 +141,7 @@ export function renderLadderPhoto(layout: LadderLayout, closeness: (x: number, y
             const wave = Math.sin((2 * Math.PI * p.y) / 1.6 + 0.8 * Math.sin((2 * Math.PI * p.x) / 9));
             f = 1 - 0.3 * e * Math.max(0, wave);
           }
-          col = sheet.map((v, i) => v * f * (1 - leak) + screen[i] * leak);
+          col = sheet.map((v, i) => (v * f * (1 - leak) + screen[i] * leak) * (opts.gain?.(st) ?? 1));
         }
       }
       return col;

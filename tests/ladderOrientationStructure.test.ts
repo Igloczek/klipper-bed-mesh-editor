@@ -14,6 +14,7 @@
 import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import { parseMeshText } from "@/core/correct";
 import { analyzeLadder } from "@/core/ladder/analyze";
+import { applyHomography, solveHomography } from "@/core/geometry";
 import { generateLayout, type Rect } from "@/core/ladder/layout";
 import { fixtureText } from "./helpers/fixtures";
 import { renderLadderPhoto } from "./helpers/ladderSynth";
@@ -67,6 +68,37 @@ describe("orientation by Latin-square structure: a 180° reading is decided by t
   it.skip("plain margin: 180°-turned corners, see-through fiducial patch, one fake notch: refused", () => {
     const r = analyzeLadder({ image: render([rot180]), layout, mesh, corners: turned, annotate: false });
     expect(r.orientation.agreesWithCorners).toBe(false);
+    expect(r.summary.uncertain).toBe(r.zones.length);
+    expect(r.deltas.flat().every((v) => v === 0)).toBe(true);
+  });
+});
+
+describe("band anchor per zone segment (council B, PR #20)", () => {
+  it("a whole-cell shift is refused even when patches brighten with offset, a tear mimics the notch and a dark object lies past the misplaced side", () => {
+    // The Latin squares put the next offset up beside each cell in 3 of 4 rows of a column: with patches ~10 %
+    // brighter per offset step, a per-cell vote let the misplaced left side pass 9/12 cells and every read zone
+    // came out with the wrong sign (truth −0.06 read "raise", +0.02 read −0.02). Per zone segment, on medians,
+    // a zone's column holds every offset once: no contrast.
+    const sx = layout.sheet;
+    const c = { frontLeft: { x: 260, y: 1400 }, frontRight: { x: 1560, y: 1380 }, backRight: { x: 1500, y: 110 }, backLeft: { x: 300, y: 90 } };
+    const h = solveHomography(
+      [{ x: sx.x0, y: sx.y0 }, { x: sx.x1, y: sx.y0 }, { x: sx.x1, y: sx.y1 }, { x: sx.x0, y: sx.y1 }],
+      [c.frontLeft, c.frontRight, c.backRight, c.backLeft],
+    )!;
+    const P = (x: number, y: number) => applyHomography(h, { x, y });
+    const d = layout.patch;
+    const corners = { frontLeft: P(sx.x0 + d, sx.y0), frontRight: P(sx.x1 + d, sx.y0), backRight: P(sx.x1 + d, sx.y1), backLeft: P(sx.x0 + d, sx.y1) };
+    const tear = { x0: F.x0 + d, x1: F.x1 + d, y0: F.y0, y1: F.y1 };
+    const edge = layout.block.x1 + d;
+    const x1z0 = layout.zones.find((z) => z.zx === 0)!.rect.x1;
+    const img = renderLadderPhoto(layout, (x) => (x < x1z0 ? -0.06 : 0.02), {
+      gain: (p) => (p.zx !== 0 ? 1 : 1.1 ** (offsets.indexOf(p.offset) - offsets.length + 1)),
+      dark: (x) => x > edge + 1 && x < edge + 7,
+      missing: (_p, x, y) => x >= tear.x0 && x < tear.x1 && y >= tear.y0 && y < tear.y1,
+    });
+    const r = analyzeLadder({ image: img, layout, mesh, corners, annotate: false });
+    expect(r.registration!.applied).toBe(false);
+    expect(r.registration!.note).toMatch(/outer band is not where/);
     expect(r.summary.uncertain).toBe(r.zones.length);
     expect(r.deltas.flat().every((v) => v === 0)).toBe(true);
   });

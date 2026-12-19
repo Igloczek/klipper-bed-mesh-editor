@@ -360,7 +360,7 @@ const LATTICE_MIN_CONTRAST = 0.1;
  * sample ~5% darker, so not lower than this).
  */
 const BAND_MIN_CONTRAST = 0.08;
-/** Share of the cells along a side of the block where the band must show for that side to count. */
+/** Share of the zone segments along a side of the block where the band must show (median over the segment's cells) for that side to count. */
 const BAND_SIDE_MIN_SHARE = 0.6;
 /** Share of each axis's seams where a rib must be found. */
 const LATTICE_MIN_FOUND = 0.85;
@@ -682,10 +682,20 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
     // Side cuts (left/right band) are wider than tall; front/back cuts are taller than wide (bandCut < band).
     const inCut = (vertical: boolean, a: number) =>
       cuts.some((c) => (vertical ? c.x1 - c.x0 > c.y1 - c.y0 && a > c.y0 - 0.5 && a < c.y1 + 0.5 : c.y1 - c.y0 > c.x1 - c.x0 && a > c.x0 - 0.5 && a < c.x1 + 0.5));
+    // Zone segments along a side: the zone (column of zones for the front/back sides, row for left/right) holding each cell.
+    const segOf = (vertical: boolean, s0: number, s1: number) => {
+      const m = (s0 + s1) / 2;
+      const z = layout.zones.find((q) => (vertical ? m >= q.rect.y0 && m < q.rect.y1 : m >= q.rect.x0 && m < q.rect.x1));
+      return z ? (vertical ? z.zy : z.zx) : -1;
+    };
+    const median = (v: number[]) => [...v].sort((p, q) => p - q)[Math.floor((v.length - 1) / 2)];
     const result = sides.map(({ name, pos, out, vertical, spans }) => {
-      let good = 0;
-      let tested = 0;
+      const segs = new Map<number, { band: number[]; inner: number[]; cells: number }>();
       for (const [s0, s1] of [...spans].sort((p, q) => p[0] - q[0])) {
+        const key = segOf(vertical, s0, s1);
+        const seg = segs.get(key) ?? { band: [], inner: [], cells: 0 };
+        segs.set(key, seg);
+        seg.cells++;
         let bandSum = 0;
         let inSum = 0;
         let nb = 0;
@@ -718,21 +728,34 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
         }
         // A cell whose band lies (mostly) outside the rectified image cannot be checked.
         if (!tb || nb < tb / 2 || ni < ti / 2) continue;
-        tested++;
-        if (bandSum / nb < (1 - BAND_MIN_CONTRAST) * (inSum / ni)) good++;
+        seg.band.push(bandSum / nb);
+        seg.inner.push(inSum / ni);
       }
-      // Too few cells in view: the side is not tested.
-      const inView = tested >= Math.max(2, spans.length / 2);
+      // Voted per zone segment, on the medians of its cells (council B, PR #20): a zone's row or column holds every
+      // offset once, so a patch row passed off as the band (whole-cell error) shows no median contrast whatever the
+      // offsets' brightness order. Per cell it did: the Latin squares put the next offset up beside each cell in
+      // (n-1)/n of a column, so patches ~8 % brighter per offset step let a misplaced side pass 9/12 cells. The
+      // median still tolerates a torn or covered cell or two.
+      let good = 0;
+      let tested = 0;
+      for (const seg of segs.values()) {
+        if (seg.band.length < Math.ceil(seg.cells / 2)) continue;
+        tested++;
+        if (median(seg.band) < (1 - BAND_MIN_CONTRAST) * median(seg.inner)) good++;
+      }
+      // Too few segments in view: the side is not tested. (rectify clamps to the photo's edge pixels, so a band
+      // cropped out of the photo is compared on copied border pixels rather than skipped: "not in view" is rare.)
+      const inView = tested >= Math.max(1, segs.size / 2);
       return { name, good, tested, inView, ok: inView && good >= BAND_SIDE_MIN_SHARE * tested };
     });
     const tested = result.filter((r) => r.inView);
     const failed = tested.filter((r) => !r.ok);
     // Every side in view: past a misplaced edge the sheet may end, and the dark surround would pass for the band.
     // No side is excused: with wide ribs a whole-cell error can leave the opposite side's band check passing
-    // (rib 5.4, band 4.2, one cell toward the front: back 12/12 cells, front 1/12).
+    // (rib 5.4, band 4.2, one cell toward the front: back 12/12 cells, front 1/12, per-cell vote).
     if (tested.length < 2 || failed.length) {
       const detail = result.map((r) => `${r.name} ${r.inView ? `${r.good}/${r.tested}` : "not in view"}`).join(", ");
-      return none(`the frame's outer band is not where the lattice fit puts it (${tested.length - failed.length} of ${tested.length} sides; cells showing the band: ${detail}): the corners are probably off by a whole patch or more, so every zone is reported uncertain`, found, expected);
+      return none(`the frame's outer band is not where the lattice fit puts it (${tested.length - failed.length} of ${tested.length} sides; zone segments showing the band: ${detail}): the corners are probably off by a whole patch or more, so every zone is reported uncertain`, found, expected);
     }
   }
   const info: LatticeRegistration = { found, expected, maxShiftMm: round3(maxShiftMm), residualMm: round3(residualMm), applied: true, note: null };
