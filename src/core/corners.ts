@@ -96,6 +96,60 @@ export function largestComponent(mask: Uint8Array, w: number, h: number, keepSha
   return out;
 }
 
+/** Share of the ring around a component's bounding box (margin m) that must be bare screen for it to be kept. */
+const ON_SCREEN_MIN_SHARE = 0.25;
+
+/**
+ * Keeps the largest component, plus the others whose surrounding ring (bounding box grown by m, minus the
+ * box) is at least ON_SCREEN_MIN_SHARE bare screen (blurred luma ≥ upper).
+ */
+function onScreenComponents(mask: Uint8Array, lb: Float32Array, w: number, h: number, upper: number, m: number): Uint8Array {
+  const label = new Int32Array(w * h);
+  const boxes: { x0: number; y0: number; x1: number; y1: number; size: number }[] = [];
+  const stack: number[] = [];
+  for (let i = 0; i < w * h; i++) {
+    if (!mask[i] || label[i]) continue;
+    const b = { x0: w, y0: h, x1: -1, y1: -1, size: 0 };
+    boxes.push(b);
+    label[i] = boxes.length;
+    stack.push(i);
+    while (stack.length) {
+      const p = stack.pop()!;
+      const x = p % w;
+      const y = (p - x) / w;
+      b.size++;
+      b.x0 = Math.min(b.x0, x);
+      b.x1 = Math.max(b.x1, x);
+      b.y0 = Math.min(b.y0, y);
+      b.y1 = Math.max(b.y1, y);
+      for (const q of [x > 0 ? p - 1 : -1, x < w - 1 ? p + 1 : -1, y > 0 ? p - w : -1, y < h - 1 ? p + w : -1]) {
+        if (q >= 0 && mask[q] && !label[q]) {
+          label[q] = boxes.length;
+          stack.push(q);
+        }
+      }
+    }
+  }
+  if (boxes.length <= 1) return mask;
+  const largest = boxes.reduce((bi, b, i) => (b.size > boxes[bi].size ? i : bi), 0);
+  const keep = boxes.map((b, i) => {
+    if (i === largest) return true;
+    let bright = 0;
+    let n = 0;
+    for (let y = Math.max(0, b.y0 - m); y <= Math.min(h - 1, b.y1 + m); y++) {
+      for (let x = Math.max(0, b.x0 - m); x <= Math.min(w - 1, b.x1 + m); x++) {
+        if (x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1) continue;
+        n++;
+        if (lb[y * w + x] >= upper) bright++;
+      }
+    }
+    return n > 0 && bright >= ON_SCREEN_MIN_SHARE * n;
+  });
+  const out = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) out[i] = label[i] && keep[label[i] - 1] ? 1 : 0;
+  return out;
+}
+
 /** Morphological closing (dilate then erode) with a square of radius r, via box sums. */
 export function closeMask(mask: Uint8Array, w: number, h: number, r: number): Uint8Array {
   if (r <= 0) return mask;
@@ -170,7 +224,13 @@ function foregroundMask(img: RgbaImage, mode: PhotoMode, closeRadius = 0, keepSh
       mask.set(opened);
     }
     // A ladder sheet is many strips with thin gaps: close them into one blob.
-    if (closeRadius > 0) return largestComponent(closeMask(mask, w, h, closeRadius), w, h, keepShare);
+    if (closeRadius > 0) {
+      const kept = largestComponent(closeMask(mask, w, h, closeRadius), w, h, keepShare);
+      // Extra blobs (keepShare < 1: patches split off by missing rows) must lie on the lit screen: a lit,
+      // warm object beside the monitor (a CO2 display under the bezel) passed the colour test and pulled the
+      // front corners off the sheet. Only when the screen class is clear (upper < 235).
+      return keepShare < 1 && upper < 235 ? onScreenComponents(kept, lb, w, h, upper, closeRadius * 3) : kept;
+    }
   } else {
     // Bed plate + sheet are much brighter than the dark printer frame.
     const L = luma(img);
