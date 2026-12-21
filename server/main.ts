@@ -13,11 +13,15 @@ const HELP = `klipper-bed-mesh ${VERSION}
 
 Usage:
   klipper-bed-mesh [start] [--port 3737] [--open]   Serve the local web UI on 127.0.0.1
+      [--host 0.0.0.0 --allow-host printer.local]    ...or on the LAN; the API answers only
+                                                    the listed host names (repeat or comma-separate)
   klipper-bed-mesh mcp                              Run the MCP server on stdio
   klipper-bed-mesh --version | --help
 
 Environment:
   PORT                 web UI port (default 3737)
+  HOST                 bind address (default 127.0.0.1), like --host
+  ALLOWED_HOSTS        comma-separated host names for the API, like --allow-host
   BED_MESH_HOME        where session history is stored (default ~/.klipper-bed-mesh)
   MOONRAKER_URL        enable printer tools in MCP mode, e.g. http://printer.local
   MOONRAKER_SNAPSHOT_URL  webcam snapshot URL (default $MOONRAKER_URL/webcam/?action=snapshot)
@@ -66,9 +70,19 @@ export async function main(argv: string[], assets?: AssetMap) {
     console.error("UI not built: run `bun run build` first (or use `bun run start`).");
     process.exit(1);
   }
-  const server = startWebServer(ui, port);
-  const url = `http://127.0.0.1:${server.port}/`;
+  const hostIdx = args.indexOf("--host");
+  const hostname = hostIdx >= 0 ? args[hostIdx + 1] : process.env.HOST || "127.0.0.1";
+  const allowedHosts = [
+    ...(process.env.ALLOWED_HOSTS ?? "").split(","),
+    ...args.flatMap((a, i) => (a === "--allow-host" ? (args[i + 1] ?? "").split(",") : [])),
+  ].filter((h) => h.trim());
+  const server = startWebServer(ui, port, { hostname, allowedHosts });
+  const shown = hostname === "0.0.0.0" || hostname === "::" ? (allowedHosts[0] ?? "127.0.0.1") : hostname;
+  const url = `http://${shown.includes(":") ? `[${shown}]` : shown}:${server.port}/`;
   console.log(`klipper-bed-mesh ${VERSION} — web UI at ${url} (Ctrl+C to stop)`);
+  if (hostname !== "127.0.0.1" && allowedHosts.length === 0) {
+    console.warn("Bound to a non-loopback address without --allow-host: the API answers only localhost requests.");
+  }
   if (args.includes("--open")) {
     const opener = process.platform === "darwin" ? "open" : process.platform === "win32" ? "explorer" : "xdg-open";
     Bun.spawn([opener, url], { stdout: "ignore", stderr: "ignore" });

@@ -4,6 +4,9 @@
  *   bun run compile                 # current platform only
  *   bun run compile --all           # darwin-arm64, darwin-x64, linux-x64, windows-x64
  *   bun run compile --target bun-linux-x64
+ *   bun run compile --target bun-linux-x64-baseline --aot   # e.g. a CPU without AVX2
+ *
+ * `--aot` passes Bun's (experimental) ahead-of-time machine-code compilation.
  *
  * Every run rewrites release/SHA256SUMS.txt (`<sha256>  <file>`, sha256sum
  * format) for the binaries it just built; attach it to the GitHub release.
@@ -57,6 +60,7 @@ for (const target of targets) {
   const windows = target ? target.includes("windows") : process.platform === "win32";
   const out = join(root, "release", name + (windows ? ".exe" : ""));
   const targetArgs = target ? [`--target=${target}`] : [];
+  if (args.includes("--aot")) targetArgs.push("--aot");
   console.log(`compiling ${out}`);
   await $`bun build ${entryPath} --compile --minify ${targetArgs} --outfile ${out}`.cwd(root);
   built.push(out);

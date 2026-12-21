@@ -102,4 +102,20 @@ describe("local web API", () => {
       server.stop(true);
     }
   });
+
+  it("accepts only the allowed host names when served on the LAN", async () => {
+    const assets = new Map<string, Blob>([["/index.html", new Blob(["ui"], { type: "text/html" })]]);
+    const server = startWebServer(assets, 0, { allowedHosts: ["Printer.LAN", "192.168.1.75"] });
+    try {
+      const base = `http://127.0.0.1:${server.port}`;
+      const get = (headers: Record<string, string>) => fetch(base + "/api/info", { headers });
+      expect((await get({ host: "printer.lan:3737", origin: "http://printer.lan:3737" })).status).toBe(200);
+      expect((await get({ host: "192.168.1.75:3737", "sec-fetch-site": "same-origin" })).status).toBe(200);
+      expect((await get({ host: "evil.example" })).status).toBe(403);
+      expect((await get({ host: "printer.lan", origin: "https://evil.example" })).status).toBe(403);
+      expect((await get({ host: "printer.lan", "sec-fetch-site": "cross-site" })).status).toBe(403);
+    } finally {
+      server.stop(true);
+    }
+  });
 });
