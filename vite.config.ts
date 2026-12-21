@@ -4,6 +4,9 @@ import tailwindcss from "@tailwindcss/vite";
 import vue from "@vitejs/plugin-vue";
 
 export default defineConfig({
+  // Relative asset URLs (and relative `api/` calls in localApi.ts) so the UI also
+  // works behind a reverse proxy on a sub-path, e.g. nginx /bed-mesh-editor/.
+  base: "./",
   plugins: [vue(), tailwindcss()],
   server: {
     // `bun run dev:server` serves the API on 3737 while Vite serves the UI.
