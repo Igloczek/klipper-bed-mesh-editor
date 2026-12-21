@@ -1,6 +1,7 @@
 /**
  * Local web server: serves the built Vue UI and a small JSON API backed by the
- * same correction service as the MCP server. Binds to 127.0.0.1 only.
+ * same correction service as the MCP server. Binds to 127.0.0.1 unless
+ * `--host` is given (then only the `--allow-host` names reach the API).
  */
 import { detectCorners } from "@/core/corners";
 import { bytesToBase64, decodeImage } from "@/core/image";
@@ -132,13 +133,19 @@ function layoutObject(raw: FormDataEntryValue | null): Record<string, unknown> {
  */
 const LOCAL_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
-export function isLocalRequest(req: Request, url: URL): boolean {
+/**
+ * `allowedHosts` adds host names (no port) that may reach the API besides
+ * loopback, for a server bound to the LAN (`start --host 0.0.0.0 --allow-host
+ * printer.local`). Every other Host header is still refused (DNS rebinding).
+ */
+export function isLocalRequest(req: Request, url: URL, allowedHosts: readonly string[] = []): boolean {
+  const ok = (h: string) => LOCAL_HOSTS.has(h) || allowedHosts.includes(h.toLowerCase());
   const host = req.headers.get("host") ?? url.host;
-  if (!LOCAL_HOSTS.has(host.replace(/:\d+$/, ""))) return false;
+  if (!ok(host.replace(/:\d+$/, ""))) return false;
   const origin = req.headers.get("origin");
   if (origin !== null) {
     try {
-      if (!LOCAL_HOSTS.has(new URL(origin).hostname)) return false;
+      if (!ok(new URL(origin).hostname)) return false;
     } catch {
       return false; // includes the opaque "null" origin
     }
@@ -147,15 +154,23 @@ export function isLocalRequest(req: Request, url: URL): boolean {
   return !site || site === "same-origin" || site === "none";
 }
 
-export function startWebServer(assets: AssetMap, port: number) {
+export interface WebServerOptions {
+  /** Bind address (default 127.0.0.1). */
+  hostname?: string;
+  /** Extra Host header names accepted by the API (see `isLocalRequest`). */
+  allowedHosts?: readonly string[];
+}
+
+export function startWebServer(assets: AssetMap, port: number, opts: WebServerOptions = {}) {
+  const allowedHosts = (opts.allowedHosts ?? []).map((h) => h.trim().toLowerCase()).filter(Boolean);
   return Bun.serve({
-    hostname: "127.0.0.1",
+    hostname: opts.hostname ?? "127.0.0.1",
     port,
     maxRequestBodySize: 64 * 1024 * 1024,
     async fetch(req) {
       const url = new URL(req.url);
       if (url.pathname.startsWith("/api/")) {
-        if (!isLocalRequest(req, url)) return json({ error: "Forbidden: cross-origin request" }, 403);
+        if (!isLocalRequest(req, url, allowedHosts)) return json({ error: "Forbidden: cross-origin request" }, 403);
         return handleApi(req, url);
       }
       let path: string;
