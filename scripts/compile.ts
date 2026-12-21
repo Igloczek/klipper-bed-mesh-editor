@@ -4,7 +4,7 @@
  *   bun run compile                 # current platform only
  *   bun run compile --all           # darwin-arm64, darwin-x64, linux-x64, windows-x64
  *   bun run compile --target bun-linux-x64
- *   bun run compile --target bun-linux-x64-baseline --aot   # e.g. a CPU without AVX2
+ *   bun run compile --target bun-linux-x64 --aot   # same OS, architecture and libc only
  *
  * `--aot` passes Bun's (experimental) ahead-of-time machine-code compilation.
  *

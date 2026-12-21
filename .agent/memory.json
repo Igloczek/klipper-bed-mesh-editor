@@ -1,0 +1,6 @@
+{
+  "project": "klipper-bed-mesh-editor",
+  "embedding": {
+    "model": "qwen/qwen3-embedding-8b"
+  }
+}
