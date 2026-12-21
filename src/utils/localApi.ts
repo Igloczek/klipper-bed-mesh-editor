@@ -33,7 +33,7 @@ async function call<T>(path: string, form: FormData): Promise<T> {
 
 export async function localApiAvailable(): Promise<boolean> {
   try {
-    const res = await fetch("/api/info");
+    const res = await fetch("api/info");
     return res.ok && !!(await res.json()).local;
   } catch {
     return false;
@@ -57,7 +57,7 @@ function photoForm(p: PhotoParams) {
 }
 
 export function detectCorners(p: PhotoParams) {
-  return call<{ corners: SheetCorners; width: number; height: number }>("/api/detect-corners", photoForm(p));
+  return call<{ corners: SheetCorners; width: number; height: number }>("api/detect-corners", photoForm(p));
 }
 
 export function correct(p: PhotoParams & { mesh: string; corners: SheetCorners | null; session: string; maxDelta?: number }) {
@@ -66,7 +66,7 @@ export function correct(p: PhotoParams & { mesh: string; corners: SheetCorners |
   if (p.corners) form.append("corners", JSON.stringify(p.corners));
   if (p.session) form.append("session", p.session);
   if (p.maxDelta !== undefined) form.append("maxDelta", String(p.maxDelta));
-  return call<CorrectionResponse>("/api/correct", form);
+  return call<CorrectionResponse>("api/correct", form);
 }
 
 // ---- ladder test (types are structural copies; the UI must not import src/core/ladder/analyze)
@@ -94,7 +94,7 @@ export interface LadderGenerateParams {
 }
 
 export async function ladderGenerate(p: LadderGenerateParams): Promise<{ layout: LadderLayoutJson; threemf: string }> {
-  const res = await fetch("/api/ladder/generate", {
+  const res = await fetch("api/ladder/generate", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(p),
@@ -117,7 +117,7 @@ export function ladderPrepare(gcode: File, layout: LadderLayoutJson) {
   const form = new FormData();
   form.append("gcode", gcode);
   form.append("layout", JSON.stringify(layout));
-  return call<LadderPrepareResponse>("/api/ladder/prepare", form);
+  return call<LadderPrepareResponse>("api/ladder/prepare", form);
 }
 
 export interface LadderZoneJson {
@@ -155,5 +155,5 @@ export function ladderAnalyze(p: { image: File; layout: LadderLayoutJson; mesh: 
   form.append("mesh", p.mesh);
   if (p.session) form.append("session", p.session);
   if (p.maxDelta !== undefined) form.append("maxDelta", String(p.maxDelta));
-  return call<LadderAnalyzeResponse>("/api/ladder/analyze", form);
+  return call<LadderAnalyzeResponse>("api/ladder/analyze", form);
 }
