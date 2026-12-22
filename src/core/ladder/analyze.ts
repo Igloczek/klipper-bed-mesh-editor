@@ -810,7 +810,38 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout, ring: Scr
     // brings plastic within 1.2× of the screen, so a ratio to the plastic alone is not enough). A
     // partly torn or shadowed true band one cell in reads between "band" and "bare screen", so the inside vote below
     // cannot catch that case alone.
-    const innerLevel = median(result.flatMap((r) => r.cells.map((c) => c.inner)));
+    // The reference is the first PATCHES' level: cells at the screen's own level (missing / see-through patches, or
+    // the bare screen past a misplaced edge) are left out (council B round 7: with ~40 % of the too-high patches
+    // peeled, the median of all cells was bare screen, the misplaced side never read brighter, wrong sign in 8 zones).
+    const allCells = result.flatMap((r) => r.cells);
+    const plasticCells = ring ? allCells.filter((c) => c.innerScreen < BAND_SCREEN_LEVEL) : allCells;
+    const refCells = plasticCells.length >= allCells.length / 4 ? plasticCells : allCells;
+    const innerLevel = median(refCells.map((c) => c.inner));
+    // The patches' own illumination: a log-linear plane over the reference cells' inner levels, refitted twice
+    // without the cells above 1.07× it, so a light ramp across the sheet does not lower the misplaced side's bare
+    // screen to the sheet-wide median (council B round 7: the raw floor let a 20–30 % ramp through, less with
+    // lighter plastic). Used only where it is below the median: patches brighter in one zone column tilt it too
+    // (the round-6 "screen falling to 0.85" test).
+    const sw = layout.sheet.x1 - layout.sheet.x0;
+    const scx = (layout.sheet.x0 + layout.sheet.x1) / 2, scy = (layout.sheet.y0 + layout.sheet.y1) / 2;
+    const cellTerms = new Map<object, number[]>();
+    for (const r of result)
+      for (const c of r.cells) {
+        const m = (c.s0 + c.s1) / 2;
+        const [x, y] = r.vertical ? [r.pos, m] : [m, r.pos];
+        cellTerms.set(c, [1, (x - scx) / sw, (y - scy) / sw]);
+      }
+    const fitCells = (cs: typeof allCells) => leastSquares(cs.map((c) => cellTerms.get(c)!), cs.map((c) => Math.log(c.inner)));
+    let planeCells = refCells;
+    let plane = fitCells(planeCells);
+    const planeAt = (c: (typeof allCells)[number]) =>
+      plane ? Math.exp(cellTerms.get(c)!.reduce((a, t, k) => a + t * plane![k], 0)) : innerLevel;
+    for (let it = 0; it < 2 && plane; it++) {
+      const kept = planeCells.filter((c) => c.inner <= BAND_INNER_RAW_MIN * planeAt(c));
+      if (kept.length < allCells.length / 4) break;
+      planeCells = kept;
+      plane = fitCells(planeCells);
+    }
     // A cell is bare screen when brighter than the other sides' first patches AND (when measured) at the screen's
     // own level: either alone falsely refused correct sheets (a 40 % light ramp put one side at 1.19× the plain
     // median; a 0.7× grey surround makes the ring read low on two sides). Counted per cell, not per segment: past a misplaced
@@ -822,7 +853,7 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout, ring: Scr
     // 6/6 zones wrong).
     type Cell = (typeof result)[number]["cells"][number];
     const bareCell = (c: Cell) =>
-      ring ? c.innerScreen >= BAND_SCREEN_LEVEL && c.inner > BAND_INNER_RAW_MIN * innerLevel : c.inner > BAND_INNER_SCREEN_RATIO * innerLevel;
+      ring ? c.innerScreen >= BAND_SCREEN_LEVEL && c.inner > BAND_INNER_RAW_MIN * Math.min(innerLevel, planeAt(c)) : c.inner > BAND_INNER_SCREEN_RATIO * innerLevel;
     // Share of the cells that are bare OR show the band: a cell failing both is something else lying there, and
     // counting it let a dark object over one zone row of three hide the misplaced edge (council A' round 5: 8/12
     // bare, wrong sign in 7 zones).
