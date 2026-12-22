@@ -38,6 +38,8 @@ export interface SynthOptions {
   gain?: (patch: LadderLayout["patches"][number]) => number;
   /** Dark surround at these bed coordinates (an object beside the sheet, e.g. a bezel). */
   dark?: (x: number, y: number) => boolean;
+  /** Bare screen at these bed coordinates (e.g. a torn-off piece of the frame band). */
+  bright?: (x: number, y: number) => boolean;
 }
 
 function hash(a: number, b: number, seed: number) {
@@ -105,6 +107,7 @@ export function renderLadderPhoto(layout: LadderLayout, closeness: (x: number, y
         col = screen;
         const p = applyHomography(h, { x, y });
         if (opts.dark?.(p.x, p.y)) return [28, 28, 30];
+        if (opts.bright?.(p.x, p.y)) return screen;
         const fr = layout.frame;
         const z = zoneOf(p.x, p.y);
         const st = z && patchesByZone.get(z.zy * zonesX + z.zx)!.find((q) => p.x >= q.rect.x0 && p.x < q.rect.x1 && p.y >= q.rect.y0 && p.y < q.rect.y1);

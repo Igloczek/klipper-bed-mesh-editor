@@ -140,4 +140,33 @@ describe("band anchor per zone segment (council B, PR #20)", () => {
     expect(r.summary.uncertain).toBe(r.zones.length);
     expect(r.deltas.flat().every((v) => v === 0)).toBe(true);
   });
+  it("the same with the true band torn off along 2 of 3 segments of the right side: refused, one cell-inside segment and the implausibly dark fitted band suffice (council B round 3)", () => {
+    const sx = layout.sheet;
+    const c = { frontLeft: { x: 260, y: 1400 }, frontRight: { x: 1560, y: 1380 }, backRight: { x: 1500, y: 110 }, backLeft: { x: 300, y: 90 } };
+    const h = solveHomography(
+      [{ x: sx.x0, y: sx.y0 }, { x: sx.x1, y: sx.y0 }, { x: sx.x1, y: sx.y1 }, { x: sx.x0, y: sx.y1 }],
+      [c.frontLeft, c.frontRight, c.backRight, c.backLeft],
+    )!;
+    const P = (x: number, y: number) => applyHomography(h, { x, y });
+    const d = layout.patch;
+    const corners = { frontLeft: P(sx.x0 + d, sx.y0), frontRight: P(sx.x1 + d, sx.y0), backRight: P(sx.x1 + d, sx.y1), backLeft: P(sx.x0 + d, sx.y1) };
+    const tear = { x0: F.x0 + d, x1: F.x1 + d, y0: F.y0, y1: F.y1 };
+    const edge = layout.block.x1 + d;
+    const x1z0 = layout.zones.find((z) => z.zx === 0)!.rect.x1;
+    const rowsTorn = [0, 1];
+    const torn = layout.patches.filter((p) => p.zx === 0 && p.zy === 1 && p.j === 1).sort((a, b) => a.offset - b.offset)[0];
+    const img = renderLadderPhoto(layout, (x) => (x < x1z0 ? -0.06 : 0.02), {
+      gain: (p) => (p.zx !== 0 ? 1 : 1.1 ** (offsets.indexOf(p.offset) - offsets.length + 1)),
+      dark: (x) => x > edge + 1 && x < edge + 7,
+      // A majority vote one cell inside the right side read 1/3; the fitted right "band" is the black strip against
+      // the bare screen between the edges, 0.11 (a printed band reads 0.69–0.89).
+      bright: (x, y) => x >= layout.block.x1 && x < sx.x1 + 0.01 && rowsTorn.some((zy) => { const r = layout.zones.find((z) => z.zx === 0 && z.zy === zy)!.rect; return y >= r.y0 && y < r.y1; }),
+      missing: (p, x, y) => p === torn || (x >= tear.x0 && x < tear.x1 && y >= tear.y0 && y < tear.y1),
+    });
+    const r = analyzeLadder({ image: img, layout, mesh, corners, annotate: false });
+    expect(r.registration!.applied).toBe(false);
+    expect(r.registration!.note).toMatch(/outer band is not where/);
+    expect(r.summary.uncertain).toBe(r.zones.length);
+    expect(r.deltas.flat().every((v) => v === 0)).toBe(true);
+  });
 });

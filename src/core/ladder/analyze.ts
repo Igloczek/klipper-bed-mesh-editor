@@ -362,6 +362,13 @@ const LATTICE_MIN_CONTRAST = 0.1;
  * sample ~5% darker, so not lower than this).
  */
 const BAND_MIN_CONTRAST = 0.08;
+/** One cell inside a side, any zone segment with band/inner below this (or the weakest passing band) shows the true band there (real photos ≥ 0.90). */
+const BAND_INSIDE_MAX_RATIO = 0.85;
+/**
+ * The band is plastic two layers thick: band/inner at least this (real photos 0.69–0.89; 0.48 at gamma 2). Darker is something else
+ * past a misplaced edge (a dark object against the bare screen between the true and the supposed edge: 0.11).
+ */
+const BAND_MIN_RATIO = 0.3;
 /** Share of the zone segments along a side of the block where the band must show (median over the segment's cells) for that side to count. */
 const BAND_SIDE_MIN_SHARE = 0.6;
 /** Share of each axis's seams where a rib must be found. */
@@ -696,6 +703,8 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
       const cells: { s0: number; s1: number; band: number; inner: number }[] = [];
       for (const [s0, s1] of [...spans].sort((p, q) => p[0] - q[0])) {
         const edge = pos - out * inward;
+        // One cell in, the sample stays inside the first cell (a band wider than a patch would reach the true band).
+        const tMax = inward > 0 ? Math.min(outerA, inward - 0.5) : outerA;
         let bandSum = 0;
         let inSum = 0;
         let nb = 0;
@@ -708,7 +717,7 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
           const ey = vertical ? a : edge;
           const d = { dx: fx(ex, ey), dy: fy(ex, ey) };
           if (!inCut(vertical, a)) {
-            for (let t = outerB; t <= outerA; t += step) {
+            for (let t = outerB; t <= tMax; t += step) {
               const v = vertical ? at(edge + out * t + d.dx, a + d.dy) : at(a + d.dx, edge + out * t + d.dy);
               tb++;
               if (!Number.isNaN(v)) {
@@ -736,7 +745,7 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
     // offset once, so a patch row passed off as the band (whole-cell error) shows little median contrast whatever
     // the offsets' brightness order. Per cell it did not: the Latin squares put the next offset up beside each cell
     // in (n-1)/n of a column, so patches ~8 % brighter per offset step let a misplaced side pass 9/12 cells.
-    const vote = (vertical: boolean, spans: number[][], cells: { s0: number; s1: number; band: number; inner: number }[]) => {
+    const vote = (vertical: boolean, spans: number[][], cells: { s0: number; s1: number; band: number; inner: number }[], below: number, floor: number) => {
       const segs = new Map<number, { band: number[]; inner: number[]; cells: number }>();
       for (const [s0, s1] of spans) {
         const key = segOf(vertical, s0, s1);
@@ -750,31 +759,42 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
         seg.inner.push(c.inner);
       }
       let good = 0;
-      let tested = 0;
+      const ratios: number[] = [];
       for (const seg of segs.values()) {
         if (seg.band.length < Math.ceil(seg.cells / 2)) continue;
-        tested++;
-        if (median(seg.band) < (1 - BAND_MIN_CONTRAST) * median(seg.inner)) good++;
+        const ratio = median(seg.band) / median(seg.inner);
+        ratios.push(ratio);
+        if (ratio < below && ratio >= floor) good++;
       }
+      const tested = ratios.length;
       // Too few segments in view: not tested. (rectify clamps to the photo's edge pixels, so a band cropped out of
       // the photo is compared on copied border pixels rather than skipped: "not in view" is rare.)
       const inView = tested >= Math.max(1, segs.size / 2);
-      return { good, tested, inView, ok: inView && good >= BAND_SIDE_MIN_SHARE * tested };
+      return { good, tested, inView, ok: inView && good >= BAND_SIDE_MIN_SHARE * tested, ratios };
     };
-    const result = sides.map(({ name, pos, out, vertical, spans }) => {
-      const here = vote(vertical, spans, cellLevels(pos, out, vertical, spans, 0));
-      // The alternative, tested directly (council B round 2): on a whole-cell error the true band lies one cell
-      // inside some side. A median of 4 cells moves a whole offset rank when one cell is off, so one defect could
-      // still pass a patch row as the band; the true band one cell in shows whatever the defects at the edge.
-      const inside = vote(vertical, spans, cellLevels(pos, out, vertical, spans, layout.patch));
-      return { name, ...here, bandInside: inside.ok };
+    // At the fitted edge the band must also be plausibly plastic (council B round 3): past a misplaced edge the inner
+    // sample can be bare screen, the gap between the true and the supposed edge, and a dark object beyond it then
+    // reads far darker than a printed band.
+    const result = sides.map(({ name, pos, out, vertical, spans }) => ({ name, pos, out, vertical, spans, ...vote(vertical, spans, cellLevels(pos, out, vertical, spans, 0), 1 - BAND_MIN_CONTRAST, BAND_MIN_RATIO) }));
+    // The alternative, tested directly (council B round 2): on a whole-cell error the true band lies one cell inside
+    // some side. A median of 4 cells moves a whole offset rank when one cell is off, so one defect could still pass a
+    // patch row as the band; the true band one cell in shows whatever the defects at the edge. A majority of segments
+    // past half the weakest passing side's band contrast (in log, so a photo's tone curve scales both: council A'
+    // round 2, photo #12 at gamma 1.7 was refused at a fixed 0.92), or any one segment as dark as that band (council
+    // B round 3: tearing the true band on most segments of that side switched a majority vote off).
+    const passing = result.filter((r) => r.ok).map((r) => median(r.ratios));
+    const weakest = passing.length ? Math.max(...passing) : 1 - BAND_MIN_CONTRAST;
+    const insideMajority = Math.min(1 - BAND_MIN_CONTRAST, Math.sqrt(weakest));
+    const insideAny = Math.min(BAND_INSIDE_MAX_RATIO, weakest);
+    const inside = result.filter(({ pos, out, vertical, spans }) => {
+      const v = vote(vertical, spans, cellLevels(pos, out, vertical, spans, layout.patch), insideMajority, 0);
+      return v.ok || v.ratios.some((r) => r < insideAny);
     });
     const tested = result.filter((r) => r.inView);
     const failed = tested.filter((r) => !r.ok);
     // Every side in view: past a misplaced edge the sheet may end, and the dark surround would pass for the band.
     // No side is excused: with wide ribs a whole-cell error can leave the opposite side's band check passing
     // (rib 5.4, band 4.2, one cell toward the front: back 12/12 cells, front 1/12, per-cell vote).
-    const inside = result.filter((r) => r.bandInside);
     if (inside.length) {
       return none(`the frame's outer band is not where the lattice fit puts it (it shows one patch inside the ${inside.map((r) => r.name).join(" and ")} edge): the corners are off by a whole patch, so every zone is reported uncertain`, found, expected);
     }
