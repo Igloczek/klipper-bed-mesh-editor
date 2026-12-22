@@ -278,8 +278,9 @@ export function orientationStructure(image: RgbaImage, corners: SheetCorners, la
   const sums = DIHEDRAL.map((t) => {
     const c = cornersFor(t, quad);
     const rect = rectify(image, c, LADDER_ANALYSIS_SIZE);
-    const reg = registerLattice(rect, layout);
-    const sc = patchScores(rect, layout, reg.field, screenRing(image, c, LADDER_ANALYSIS_SIZE, layout));
+    const ring = screenRing(image, c, LADDER_ANALYSIS_SIZE, layout);
+    const reg = registerLattice(rect, layout, ring);
+    const sc = patchScores(rect, layout, reg.field, ring);
     // Read AND solid: a see-through film would mute a true notch as much as a missing patch does.
     fiducialRead.push(fidIdx >= 0 && !sc[fidIdx].missing && (sc[fidIdx].level ?? Infinity) <= LADDER_MAX_SMOOTH_LEVEL);
     let sum = 0;
@@ -364,6 +365,14 @@ const LATTICE_MIN_CONTRAST = 0.1;
 const BAND_MIN_CONTRAST = 0.08;
 /** One cell inside a side, a zone segment above this shows bare screen where the first patches should be: a torn-off true band (real photos ≤ 1.07, torn 1.33). */
 const BAND_INSIDE_TORN_RATIO = 1.2;
+/** At the fitted edge, a zone segment's first-patch sample above this × the median over all sides is bare screen, not plastic (synthetic misplaced edge 1.32; real photos ≤ 1.05, one torn segment 1.23). */
+const BAND_INNER_SCREEN_RATIO = 1.15;
+/** With the screen around the sheet measured (`screenRing`), a band or first-patch sample at least this share of the screen predicted there is bare screen (bare screen ~1; real plastic and band ≤ 0.88, a light filament does not reach it). */
+const BAND_SCREEN_LEVEL = 0.93;
+/** At the fitted edge, a side whose first-patch samples are bare screen in at least this share of its cells has its outline past the sheet's end (misplaced edge: every cell; peeled too-high patches along a correct edge: about half). */
+const BAND_BARE_CELL_SHARE = 0.75;
+/** One cell in, a band sample at the screen's level counts only when also this much brighter than the patches inside it (both missing: a peeled correct edge, ratio ~1; a torn band beside lighter plastic 1.19; real photos ≤ 1.12). */
+const BAND_INSIDE_SCREEN_RATIO = 1.1;
 /**
  * The band is plastic two layers thick: band/inner at least this (real photos 0.69–0.89; 0.48 at gamma 2). Darker is something else
  * past a misplaced edge (a dark object against the bare screen between the true and the supposed edge: 0.11).
@@ -484,7 +493,7 @@ function fitBilinear(pts: { x: number; y: number; v: number }[], cx: number, cy:
  * corner misregistration and mild perspective/lens error. Without a frame,
  * or when too few ribs are found, nothing is applied.
  */
-export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field: ShiftField | null; info: LatticeRegistration } {
+export function registerLattice(rect: RgbaImage, layout: LadderLayout, ring: ScreenRing | null = null): { field: ShiftField | null; info: LatticeRegistration } {
   const none = (note: string, found = 0, expected = 0) => ({ field: null, info: { found, expected, maxShiftMm: 0, residualMm: 0, applied: false, note } });
   if (!layout.frame) return none("no frame");
   const S = rect.width;
@@ -497,6 +506,7 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
     const w = Math.round((sh.y1 - y) * pxY);
     return u < 0 || w < 0 || u >= S || w >= S ? NaN : L[w * S + u];
   };
+  const screenAt = ring ? (x: number, y: number) => ring((x - sh.x0) * pxX / S - 0.5, (sh.y1 - y) * pxY / S - 0.5) : null;
   const b = layout.block;
   const xs = [...new Set(layout.patches.map((p) => p.cell.x0))].filter((v) => v > b.x0 + 1e-6).sort((p, q) => p - q);
   const ys = [...new Set(layout.patches.map((p) => p.cell.y0))].filter((v) => v > b.y0 + 1e-6).sort((p, q) => p - q);
@@ -700,7 +710,7 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
     const median = (v: number[]) => [...v].sort((p, q) => p - q)[Math.floor((v.length - 1) / 2)];
     // Band and inner levels per cell along a side, with the supposed edge moved `inward` mm into the block.
     const cellLevels = (pos: number, out: number, vertical: boolean, spans: number[][], inward: number) => {
-      const cells: { s0: number; s1: number; band: number; inner: number }[] = [];
+      const cells: { s0: number; s1: number; band: number; inner: number; bandScreen: number; innerScreen: number }[] = [];
       for (const [s0, s1] of [...spans].sort((p, q) => p[0] - q[0])) {
         const edge = pos - out * inward;
         // One cell in, the sample stays inside the first cell (a band wider than a patch would reach the true band).
@@ -711,6 +721,8 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
         let ni = 0;
         let tb = 0;
         let ti = 0;
+        let sb = 0;
+        let si = 0;
         // Clear of the seam ribs at the cell's ends.
         for (let a = s0 + rib + 0.5; a <= s1 - rib - 0.5; a += 0.5) {
           const ex = vertical ? edge : a;
@@ -723,6 +735,7 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
               if (!Number.isNaN(v)) {
                 bandSum += v;
                 nb++;
+                if (screenAt) sb += vertical ? screenAt(edge + out * t, a) : screenAt(a, edge + out * t);
               }
             }
           }
@@ -732,12 +745,13 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
             if (!Number.isNaN(v)) {
               inSum += v;
               ni++;
+              if (screenAt) si += vertical ? screenAt(edge - out * t, a) : screenAt(a, edge - out * t);
             }
           }
         }
         // A cell whose band lies (mostly) outside the rectified image cannot be checked.
         if (!tb || nb < tb / 2 || ni < ti / 2) continue;
-        cells.push({ s0, s1, band: bandSum / nb, inner: inSum / ni });
+        cells.push({ s0, s1, band: bandSum / nb, inner: inSum / ni, bandScreen: screenAt ? bandSum / sb : NaN, innerScreen: screenAt ? inSum / si : NaN });
       }
       return cells;
     };
@@ -745,11 +759,11 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
     // offset once, so a patch row passed off as the band (whole-cell error) shows little median contrast whatever
     // the offsets' brightness order. Per cell it did not: the Latin squares put the next offset up beside each cell
     // in (n-1)/n of a column, so patches ~8 % brighter per offset step let a misplaced side pass 9/12 cells.
-    const vote = (vertical: boolean, spans: number[][], cells: { s0: number; s1: number; band: number; inner: number }[], below: number, floor: number, orAbove = Infinity) => {
-      const segs = new Map<number, { band: number[]; inner: number[]; cells: number }>();
+    const vote = (vertical: boolean, spans: number[][], cells: { s0: number; s1: number; band: number; inner: number; bandScreen: number; innerScreen: number }[], below: number, floor: number, orAbove = Infinity, screenCounts = false) => {
+      const segs = new Map<number, { band: number[]; inner: number[]; bandScreen: number[]; innerScreen: number[]; cells: number }>();
       for (const [s0, s1] of spans) {
         const key = segOf(vertical, s0, s1);
-        const seg = segs.get(key) ?? { band: [], inner: [], cells: 0 };
+        const seg = segs.get(key) ?? { band: [], inner: [], bandScreen: [], innerScreen: [], cells: 0 };
         seg.cells++;
         segs.set(key, seg);
       }
@@ -757,25 +771,52 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
         const seg = segs.get(segOf(vertical, c.s0, c.s1))!;
         seg.band.push(c.band);
         seg.inner.push(c.inner);
+        seg.bandScreen.push(c.bandScreen);
+        seg.innerScreen.push(c.innerScreen);
       }
       let good = 0;
       const ratios: number[] = [];
+      const inners: number[] = [];
+      const bandScreens: number[] = [];
+      const innerScreens: number[] = [];
       for (const seg of segs.values()) {
         if (seg.band.length < Math.ceil(seg.cells / 2)) continue;
         const ratio = median(seg.band) / median(seg.inner);
         ratios.push(ratio);
-        if ((ratio < below && ratio >= floor) || ratio > orAbove) good++;
+        inners.push(median(seg.inner));
+        bandScreens.push(median(seg.bandScreen));
+        innerScreens.push(median(seg.innerScreen));
+        if ((ratio < below && ratio >= floor) || ratio > orAbove || (screenCounts && ratio > BAND_INSIDE_SCREEN_RATIO && median(seg.bandScreen) >= BAND_SCREEN_LEVEL)) good++;
       }
       const tested = ratios.length;
       // Too few segments in view: not tested. (rectify clamps to the photo's edge pixels, so a band cropped out of
       // the photo is compared on copied border pixels rather than skipped: "not in view" is rare.)
       const inView = tested >= Math.max(1, segs.size / 2);
-      return { good, tested, inView, ok: inView && good >= BAND_SIDE_MIN_SHARE * tested, ratios };
+      return { good, tested, inView, ok: inView && good >= BAND_SIDE_MIN_SHARE * tested, ratios, inners, bandScreens, innerScreens };
     };
     // At the fitted edge the band must also be plausibly plastic (council B round 3): past a misplaced edge the inner
     // sample can be bare screen, the gap between the true and the supposed edge, and a dark object beyond it then
     // reads far darker than a printed band.
-    const result = sides.map(({ name, pos, out, vertical, spans }) => ({ name, pos, out, vertical, spans, ...vote(vertical, spans, cellLevels(pos, out, vertical, spans, 0), 1 - BAND_MIN_CONTRAST, BAND_MIN_RATIO) }));
+    const result = sides.map(({ name, pos, out, vertical, spans }) => {
+      const cells = cellLevels(pos, out, vertical, spans, 0);
+      return { name, pos, out, vertical, spans, cells, ...vote(vertical, spans, cells, 1 - BAND_MIN_CONTRAST, BAND_MIN_RATIO) };
+    });
+    // And the first cell inside the fitted edge must be plastic (council B round 5): past an edge misplaced outward
+    // the sheet has ended there, so most of that side's inner samples are bare screen, well above the other sides'
+    // first patches (synthetic 1.32× the median; real photos 0.80–1.05, a torn segment 1.23, never a majority), and
+    // at the screen's own level where `screenRing` measured it (real ≤ 0.88; council A' round 4: a lighter filament
+    // brings plastic within 1.2× of the screen, so a ratio to the plastic alone is not enough). A
+    // partly torn or shadowed true band one cell in reads between "band" and "bare screen", so the inside vote below
+    // cannot catch that case alone.
+    const innerLevel = median(result.flatMap((r) => r.cells.map((c) => c.inner)));
+    // A cell is bare screen when brighter than the other sides' first patches AND (when measured) at the screen's
+    // own level: a 40 % light ramp put one side at 1.19× the median but 0.74–0.75 of the screen; a grey surround
+    // (0.7×) makes the ring read low but leaves the sides alike. Counted per cell, not per segment: past a misplaced
+    // edge every cell is bare, while too-high patches peeled along a correct edge left 50–58 % (the 40 %-missing
+    // test, a whole sheet refused per segment).
+    const bareCell = (c: (typeof result)[number]["cells"][number]) => c.inner > BAND_INNER_SCREEN_RATIO * innerLevel && (!ring || c.innerScreen >= BAND_SCREEN_LEVEL);
+    const screenInside = new Set(result.filter((r) => r.cells.length && r.cells.filter(bareCell).length >= BAND_BARE_CELL_SHARE * r.cells.length).map((r) => r.name));
+    for (const r of result) if (screenInside.has(r.name)) r.ok = false;
     // The alternative, tested directly (council B round 2): on a whole-cell error the true band lies one cell inside
     // some side. A median of 4 cells moves a whole offset rank when one cell is off, so one defect could still pass a
     // patch row as the band; the true band one cell in shows whatever the defects at the edge. A segment there counts
@@ -783,22 +824,23 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
     // both: council A' round 2, photo #12 at gamma 1.7 was refused at a fixed 0.92), or when it shows bare screen
     // where the first patches should be (> `BAND_INSIDE_TORN_RATIO`): a torn-off true band (council B rounds 3–4,
     // the band torn on 2 or 3 of 3 segments of that side defeated the vote; real photos read ≤ 1.07 one cell in).
-    // A majority of segments refuses.
+    // With the screen ring measured, a segment whose band sample is at the screen's own level counts too (council A'
+    // round 4: patches 12 % lighter put a torn band at 1.19× them). A majority of segments refuses.
     const passing = result.filter((r) => r.ok).map((r) => median(r.ratios));
     const weakest = passing.length ? Math.max(...passing) : 1 - BAND_MIN_CONTRAST;
     const insideBand = Math.min(1 - BAND_MIN_CONTRAST, Math.sqrt(weakest));
-    const inside = result.filter(({ pos, out, vertical, spans }) => vote(vertical, spans, cellLevels(pos, out, vertical, spans, layout.patch), insideBand, 0, BAND_INSIDE_TORN_RATIO).ok);
+    const inside = result.filter(({ pos, out, vertical, spans }) => vote(vertical, spans, cellLevels(pos, out, vertical, spans, layout.patch), insideBand, 0, BAND_INSIDE_TORN_RATIO, true).ok);
     const tested = result.filter((r) => r.inView);
     const failed = tested.filter((r) => !r.ok);
     // Every side in view: past a misplaced edge the sheet may end, and the dark surround would pass for the band.
     // No side is excused: with wide ribs a whole-cell error can leave the opposite side's band check passing
     // (rib 5.4, band 4.2, one cell toward the front: back 12/12 cells, front 1/12, per-cell vote).
     if (inside.length) {
-      return none(`the frame's outer band is not where the lattice fit puts it (it shows one patch inside the ${inside.map((r) => r.name).join(" and ")} edge): the corners are off by a whole patch, so every zone is reported uncertain`, found, expected);
+      return none(`the frame's outer band is not where the lattice fit puts it (it shows one patch inside the ${inside.map((r) => r.name).join(" and ")} edge): the corners are off by a whole patch, or several patches next to that edge are missing, so every zone is reported uncertain`, found, expected);
     }
     if (tested.length < 2 || failed.length) {
-      const detail = result.map((r) => `${r.name} ${r.inView ? `${r.good}/${r.tested}` : "not in view"}`).join(", ");
-      return none(`the frame's outer band is not where the lattice fit puts it (${tested.length - failed.length} of ${tested.length} sides; zone segments showing the band: ${detail}): the corners are probably off by a whole patch or more, so every zone is reported uncertain`, found, expected);
+      const detail = result.map((r) => `${r.name} ${r.inView ? `${r.good}/${r.tested}${screenInside.has(r.name) ? " (bare screen inside the edge)" : ""}` : "not in view"}`).join(", ");
+      return none(`the frame's outer band is not where the lattice fit puts it (${tested.length - failed.length} of ${tested.length} sides; zone segments showing the band: ${detail}): the corners are probably off by a whole patch or more${screenInside.size ? ", or the patches along that edge are missing" : ""}, so every zone is reported uncertain`, found, expected);
     }
   }
   const info: LatticeRegistration = { found, expected, maxShiftMm: round3(maxShiftMm), residualMm: round3(residualMm), applied: true, note: null };
@@ -2421,7 +2463,8 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
   }
 
   const rect = rectify(image, corners, LADDER_ANALYSIS_SIZE);
-  const reg = registerLattice(rect, layout);
+  const ring = screenRing(image, corners, LADDER_ANALYSIS_SIZE, layout);
+  const reg = registerLattice(rect, layout, ring);
   {
     // Check the corners (manual, or auto-oriented) against the fiducial, where the lattice registration puts it.
     const scores = orientationScores(rect, layout, reg.field);
@@ -2455,7 +2498,6 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
       }
     }
   }
-  const ring = screenRing(image, corners, LADDER_ANALYSIS_SIZE, layout);
   const scoreInfo: { ambiguousScreen?: boolean; screen?: number } = {};
   const scores = patchScores(rect, layout, reg.field, ring, scoreInfo);
   // An underexposed photo compresses screen and plastic into a few grey levels: the missing-patch tests
