@@ -816,18 +816,17 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout, ring: Scr
     // median; a 0.7× grey surround makes the ring read low on two sides). Counted per cell, not per segment: past a misplaced
     // edge every cell is bare, while too-high patches peeled along a correct edge left 50–58 % (the 40 %-missing
     // test, a whole sheet refused per segment).
-    // With a ring, the relative part is taken in screen units (council B round 6: a 20 % light ramp toward the
-    // misplaced side lowered the plain median until that side's bare screen read exactly 1.15×, wrong sign again),
-    // with a lower raw floor kept (a 0.7× grey surround on one side lifts that side's plastic to 1.25 in screen units).
-    const innerScreenLevel = ring ? median(result.flatMap((r) => r.cells.map((c) => c.innerScreen))) : NaN;
-    const bareCell = (c: (typeof result)[number]["cells"][number]) =>
-      ring
-        ? c.innerScreen > BAND_INNER_SCREEN_RATIO * innerScreenLevel && c.innerScreen >= BAND_SCREEN_LEVEL && c.inner > BAND_INNER_RAW_MIN * innerLevel
-        : c.inner > BAND_INNER_SCREEN_RATIO * innerLevel;
+    // With a ring the relative part is only a lower raw floor (council B round 6: a 20 % light ramp toward the
+    // misplaced side lowered the median until that side's bare screen read exactly 1.15×; council A' round 6: a
+    // relative test in screen units instead let a 0.8× surround behind the back side lift every side's plastic,
+    // 6/6 zones wrong).
+    type Cell = (typeof result)[number]["cells"][number];
+    const bareCell = (c: Cell) =>
+      ring ? c.innerScreen >= BAND_SCREEN_LEVEL && c.inner > BAND_INNER_RAW_MIN * innerLevel : c.inner > BAND_INNER_SCREEN_RATIO * innerLevel;
     // Share of the cells that are bare OR show the band: a cell failing both is something else lying there, and
     // counting it let a dark object over one zone row of three hide the misplaced edge (council A' round 5: 8/12
     // bare, wrong sign in 7 zones).
-    const showsBand = (c: (typeof result)[number]["cells"][number]) => c.band / c.inner < 1 - BAND_MIN_CONTRAST && c.band / c.inner >= BAND_MIN_RATIO;
+    const showsBand = (c: Cell) => c.band / c.inner < 1 - BAND_MIN_CONTRAST && c.band / c.inner >= BAND_MIN_RATIO;
     const screenInside = new Set(
       result
         .filter((r) => {
