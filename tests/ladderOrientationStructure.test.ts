@@ -62,8 +62,19 @@ describe("orientation by Latin-square structure: a 180° reading is decided by t
     }
   });
 
+  it("the same with the true notch covered by something opaque instead of see-through: refused (council A')", () => {
+    // Covered, the true reading's fiducial patch reads solid, and its notch scores −0.85 (darker than its
+    // reference strip). Counted as evidence against itself, the 180° reading was accepted: zones needing +0.027
+    // read −0.011/−0.013. A notch filled with plastic of normal thickness (score ~0) stays the gap below.
+    const covered = renderLadderPhoto(layout, field, { dark: (x, y) => inR(F, x, y), missing: (_p, x, y) => inR(rot180, x, y) || inR(mirror, x, y) });
+    const r = analyzeLadder({ image: covered, layout, mesh, corners: turned, annotate: false });
+    expect(r.orientation.agreesWithCorners).toBe(false);
+    expect(r.summary.uncertain).toBe(r.zones.length);
+    expect(r.deltas.flat().every((v) => v === 0)).toBe(true);
+  });
+
   // Pre-existing gap in the plain-margin rule (not the structure path), out of scope for this change and
-  // reported separately: with only the 180° tear, the wrong reading's fake notch beats every rival by > 0.1
+  // reported separately (the same holds for a notch filled with plastic of normal thickness): with only the 180° tear, the wrong reading's fake notch beats every rival by > 0.1
   // because the true reading's fiducial patch is see-through, and the sheet is read 180° wrong at confidence 1.
   it.skip("plain margin: 180°-turned corners, see-through fiducial patch, one fake notch: refused", () => {
     const r = analyzeLadder({ image: render([rot180]), layout, mesh, corners: turned, annotate: false });
@@ -98,7 +109,34 @@ describe("band anchor per zone segment (council B, PR #20)", () => {
     });
     const r = analyzeLadder({ image: img, layout, mesh, corners, annotate: false });
     expect(r.registration!.applied).toBe(false);
-    expect(r.registration!.note).toMatch(/outer band is not where/);
+    expect(r.registration!.note).toMatch(/outer band/);
+    expect(r.summary.uncertain).toBe(r.zones.length);
+    expect(r.deltas.flat().every((v) => v === 0)).toBe(true);
+  });
+  it("the same plus one torn lowest-offset patch beside the misplaced side: refused, because the true band shows one cell inside the other side (council B round 2)", () => {
+    const sx = layout.sheet;
+    const c = { frontLeft: { x: 260, y: 1400 }, frontRight: { x: 1560, y: 1380 }, backRight: { x: 1500, y: 110 }, backLeft: { x: 300, y: 90 } };
+    const h = solveHomography(
+      [{ x: sx.x0, y: sx.y0 }, { x: sx.x1, y: sx.y0 }, { x: sx.x1, y: sx.y1 }, { x: sx.x0, y: sx.y1 }],
+      [c.frontLeft, c.frontRight, c.backRight, c.backLeft],
+    )!;
+    const P = (x: number, y: number) => applyHomography(h, { x, y });
+    const d = layout.patch;
+    const corners = { frontLeft: P(sx.x0 + d, sx.y0), frontRight: P(sx.x1 + d, sx.y0), backRight: P(sx.x1 + d, sx.y1), backLeft: P(sx.x0 + d, sx.y1) };
+    const tear = { x0: F.x0 + d, x1: F.x1 + d, y0: F.y0, y1: F.y1 };
+    const edge = layout.block.x1 + d;
+    const x1z0 = layout.zones.find((z) => z.zx === 0)!.rect.x1;
+    // One more defect in a second zone segment of the misplaced left side: a median of 4 cells moves a whole
+    // offset rank, and the per-segment vote passed again (every read zone wrong sign, 191 mesh points).
+    const torn = layout.patches.filter((p) => p.zx === 0 && p.zy === 1 && p.j === 1).sort((a, b) => a.offset - b.offset)[0];
+    const img = renderLadderPhoto(layout, (x) => (x < x1z0 ? -0.06 : 0.02), {
+      gain: (p) => (p.zx !== 0 ? 1 : 1.1 ** (offsets.indexOf(p.offset) - offsets.length + 1)),
+      dark: (x) => x > edge + 1 && x < edge + 7,
+      missing: (p, x, y) => p === torn || (x >= tear.x0 && x < tear.x1 && y >= tear.y0 && y < tear.y1),
+    });
+    const r = analyzeLadder({ image: img, layout, mesh, corners, annotate: false });
+    expect(r.registration!.applied).toBe(false);
+    expect(r.registration!.note).toMatch(/outer band is not where.*one patch inside the right edge/);
     expect(r.summary.uncertain).toBe(r.zones.length);
     expect(r.deltas.flat().every((v) => v === 0)).toBe(true);
   });

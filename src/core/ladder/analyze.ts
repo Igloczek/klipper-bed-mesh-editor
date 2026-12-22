@@ -252,6 +252,8 @@ export function orientationScores(rect: RgbaImage, layout: LadderLayout, shift: 
 const STRUCTURE_FIDUCIAL_MIN_MARGIN = 0.075;
 /** …and score at least this multiple of the best of them. */
 const STRUCTURE_FIDUCIAL_RATIO = 2;
+/** A remaining rival whose notch score is below this is covered, not plain: its reading proves nothing. */
+const STRUCTURE_RIVAL_MIN_SCORE = -0.05;
 /** Per-zone ln F is clamped to this range (one striking zone must not decide alone). */
 const STRUCTURE_LN_F = [-2.3, 4.6] as const;
 
@@ -689,13 +691,11 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
       return z ? (vertical ? z.zy : z.zx) : -1;
     };
     const median = (v: number[]) => [...v].sort((p, q) => p - q)[Math.floor((v.length - 1) / 2)];
-    const result = sides.map(({ name, pos, out, vertical, spans }) => {
-      const segs = new Map<number, { band: number[]; inner: number[]; cells: number }>();
+    // Band and inner levels per cell along a side, with the supposed edge moved `inward` mm into the block.
+    const cellLevels = (pos: number, out: number, vertical: boolean, spans: number[][], inward: number) => {
+      const cells: { s0: number; s1: number; band: number; inner: number }[] = [];
       for (const [s0, s1] of [...spans].sort((p, q) => p[0] - q[0])) {
-        const key = segOf(vertical, s0, s1);
-        const seg = segs.get(key) ?? { band: [], inner: [], cells: 0 };
-        segs.set(key, seg);
-        seg.cells++;
+        const edge = pos - out * inward;
         let bandSum = 0;
         let inSum = 0;
         let nb = 0;
@@ -704,12 +704,12 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
         let ti = 0;
         // Clear of the seam ribs at the cell's ends.
         for (let a = s0 + rib + 0.5; a <= s1 - rib - 0.5; a += 0.5) {
-          const ex = vertical ? pos : a;
-          const ey = vertical ? a : pos;
+          const ex = vertical ? edge : a;
+          const ey = vertical ? a : edge;
           const d = { dx: fx(ex, ey), dy: fy(ex, ey) };
           if (!inCut(vertical, a)) {
             for (let t = outerB; t <= outerA; t += step) {
-              const v = vertical ? at(pos + out * t + d.dx, a + d.dy) : at(a + d.dx, pos + out * t + d.dy);
+              const v = vertical ? at(edge + out * t + d.dx, a + d.dy) : at(a + d.dx, edge + out * t + d.dy);
               tb++;
               if (!Number.isNaN(v)) {
                 bandSum += v;
@@ -718,7 +718,7 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
             }
           }
           for (let t = rib + 0.5; t <= rib + 3; t += step) {
-            const v = vertical ? at(pos - out * t + d.dx, a + d.dy) : at(a + d.dx, pos - out * t + d.dy);
+            const v = vertical ? at(edge - out * t + d.dx, a + d.dy) : at(a + d.dx, edge - out * t + d.dy);
             ti++;
             if (!Number.isNaN(v)) {
               inSum += v;
@@ -728,14 +728,27 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
         }
         // A cell whose band lies (mostly) outside the rectified image cannot be checked.
         if (!tb || nb < tb / 2 || ni < ti / 2) continue;
-        seg.band.push(bandSum / nb);
-        seg.inner.push(inSum / ni);
+        cells.push({ s0, s1, band: bandSum / nb, inner: inSum / ni });
       }
-      // Voted per zone segment, on the medians of its cells (council B, PR #20): a zone's row or column holds every
-      // offset once, so a patch row passed off as the band (whole-cell error) shows no median contrast whatever the
-      // offsets' brightness order. Per cell it did: the Latin squares put the next offset up beside each cell in
-      // (n-1)/n of a column, so patches ~8 % brighter per offset step let a misplaced side pass 9/12 cells. The
-      // median still tolerates a torn or covered cell or two.
+      return cells;
+    };
+    // Voted per zone segment, on the medians of its cells (council B, PR #20): a zone's row or column holds every
+    // offset once, so a patch row passed off as the band (whole-cell error) shows little median contrast whatever
+    // the offsets' brightness order. Per cell it did not: the Latin squares put the next offset up beside each cell
+    // in (n-1)/n of a column, so patches ~8 % brighter per offset step let a misplaced side pass 9/12 cells.
+    const vote = (vertical: boolean, spans: number[][], cells: { s0: number; s1: number; band: number; inner: number }[]) => {
+      const segs = new Map<number, { band: number[]; inner: number[]; cells: number }>();
+      for (const [s0, s1] of spans) {
+        const key = segOf(vertical, s0, s1);
+        const seg = segs.get(key) ?? { band: [], inner: [], cells: 0 };
+        seg.cells++;
+        segs.set(key, seg);
+      }
+      for (const c of cells) {
+        const seg = segs.get(segOf(vertical, c.s0, c.s1))!;
+        seg.band.push(c.band);
+        seg.inner.push(c.inner);
+      }
       let good = 0;
       let tested = 0;
       for (const seg of segs.values()) {
@@ -743,16 +756,28 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
         tested++;
         if (median(seg.band) < (1 - BAND_MIN_CONTRAST) * median(seg.inner)) good++;
       }
-      // Too few segments in view: the side is not tested. (rectify clamps to the photo's edge pixels, so a band
-      // cropped out of the photo is compared on copied border pixels rather than skipped: "not in view" is rare.)
+      // Too few segments in view: not tested. (rectify clamps to the photo's edge pixels, so a band cropped out of
+      // the photo is compared on copied border pixels rather than skipped: "not in view" is rare.)
       const inView = tested >= Math.max(1, segs.size / 2);
-      return { name, good, tested, inView, ok: inView && good >= BAND_SIDE_MIN_SHARE * tested };
+      return { good, tested, inView, ok: inView && good >= BAND_SIDE_MIN_SHARE * tested };
+    };
+    const result = sides.map(({ name, pos, out, vertical, spans }) => {
+      const here = vote(vertical, spans, cellLevels(pos, out, vertical, spans, 0));
+      // The alternative, tested directly (council B round 2): on a whole-cell error the true band lies one cell
+      // inside some side. A median of 4 cells moves a whole offset rank when one cell is off, so one defect could
+      // still pass a patch row as the band; the true band one cell in shows whatever the defects at the edge.
+      const inside = vote(vertical, spans, cellLevels(pos, out, vertical, spans, layout.patch));
+      return { name, ...here, bandInside: inside.ok };
     });
     const tested = result.filter((r) => r.inView);
     const failed = tested.filter((r) => !r.ok);
     // Every side in view: past a misplaced edge the sheet may end, and the dark surround would pass for the band.
     // No side is excused: with wide ribs a whole-cell error can leave the opposite side's band check passing
     // (rib 5.4, band 4.2, one cell toward the front: back 12/12 cells, front 1/12, per-cell vote).
+    const inside = result.filter((r) => r.bandInside);
+    if (inside.length) {
+      return none(`the frame's outer band is not where the lattice fit puts it (it shows one patch inside the ${inside.map((r) => r.name).join(" and ")} edge): the corners are off by a whole patch, so every zone is reported uncertain`, found, expected);
+    }
     if (tested.length < 2 || failed.length) {
       const detail = result.map((r) => `${r.name} ${r.inView ? `${r.good}/${r.tested}` : "not in view"}`).join(", ");
       return none(`the frame's outer band is not where the lattice fit puts it (${tested.length - failed.length} of ${tested.length} sides; zone segments showing the band: ${detail}): the corners are probably off by a whole patch or more, so every zone is reported uncertain`, found, expected);
@@ -2399,7 +2424,9 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
     // identity and mirror positions was accepted once the mirrors were excluded, and lowered zones needing +0.025).
     if (!orientation.agreesWithCorners && !outlineProblem && reg.info.applied && best === 0 && scores[0] >= MANUAL_FIDUCIAL_MIN_SCORE) {
       const st = orientationStructure(image, corners, layout);
-      if (st && st.allowed.every((a, o) => o === 0 || !a || st.fiducialRead[o])) {
+      // A rival's fiducial window clearly darker than its reference strip (score < STRUCTURE_RIVAL_MIN_SCORE) has
+      // something lying on it (a fold, a blob): it shows no notch whether or not it is the true reading (council A').
+      if (st && st.allowed.every((a, o) => o === 0 || !a || (st.fiducialRead[o] && scores[o] >= STRUCTURE_RIVAL_MIN_SCORE))) {
         const rivals = scores.map((v, o) => (o > 0 && st.allowed[o] ? v : -Infinity));
         const m2 = scores[0] - Math.max(...rivals);
         // Fewer rivals, so a smaller absolute margin, but the notch must still score twice the best of them
