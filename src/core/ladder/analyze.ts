@@ -371,6 +371,8 @@ const BAND_INNER_SCREEN_RATIO = 1.15;
 const BAND_SCREEN_LEVEL = 0.93;
 /** At the fitted edge, a side whose first-patch samples are bare screen in at least this share of its cells has its outline past the sheet's end (misplaced edge: every cell; peeled too-high patches along a correct edge: about half). */
 const BAND_BARE_CELL_SHARE = 0.75;
+/** With a ring, a bare cell must still be this much brighter than the median first patch in raw brightness: a 0.7× grey surround on one side makes the ring read low there and plastic reach 1.25 in screen units, but only ~1.0 raw (a 20–25 % ramp toward a misplaced side leaves its bare screen 1.10–1.15). */
+const BAND_INNER_RAW_MIN = 1.07;
 /** One cell in, a band sample at the screen's level counts only when also this much brighter than the patches inside it (both missing: a peeled correct edge, ratio ~1; a torn band beside lighter plastic 1.19; real photos ≤ 1.12). */
 const BAND_INSIDE_SCREEN_RATIO = 1.1;
 /**
@@ -810,12 +812,31 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout, ring: Scr
     // cannot catch that case alone.
     const innerLevel = median(result.flatMap((r) => r.cells.map((c) => c.inner)));
     // A cell is bare screen when brighter than the other sides' first patches AND (when measured) at the screen's
-    // own level: a 40 % light ramp put one side at 1.19× the median but 0.74–0.75 of the screen; a grey surround
-    // (0.7×) makes the ring read low but leaves the sides alike. Counted per cell, not per segment: past a misplaced
+    // own level: either alone falsely refused correct sheets (a 40 % light ramp put one side at 1.19× the plain
+    // median; a 0.7× grey surround makes the ring read low on two sides). Counted per cell, not per segment: past a misplaced
     // edge every cell is bare, while too-high patches peeled along a correct edge left 50–58 % (the 40 %-missing
     // test, a whole sheet refused per segment).
-    const bareCell = (c: (typeof result)[number]["cells"][number]) => c.inner > BAND_INNER_SCREEN_RATIO * innerLevel && (!ring || c.innerScreen >= BAND_SCREEN_LEVEL);
-    const screenInside = new Set(result.filter((r) => r.cells.length && r.cells.filter(bareCell).length >= BAND_BARE_CELL_SHARE * r.cells.length).map((r) => r.name));
+    // With a ring, the relative part is taken in screen units (council B round 6: a 20 % light ramp toward the
+    // misplaced side lowered the plain median until that side's bare screen read exactly 1.15×, wrong sign again),
+    // with a lower raw floor kept (a 0.7× grey surround on one side lifts that side's plastic to 1.25 in screen units).
+    const innerScreenLevel = ring ? median(result.flatMap((r) => r.cells.map((c) => c.innerScreen))) : NaN;
+    const bareCell = (c: (typeof result)[number]["cells"][number]) =>
+      ring
+        ? c.innerScreen > BAND_INNER_SCREEN_RATIO * innerScreenLevel && c.innerScreen >= BAND_SCREEN_LEVEL && c.inner > BAND_INNER_RAW_MIN * innerLevel
+        : c.inner > BAND_INNER_SCREEN_RATIO * innerLevel;
+    // Share of the cells that are bare OR show the band: a cell failing both is something else lying there, and
+    // counting it let a dark object over one zone row of three hide the misplaced edge (council A' round 5: 8/12
+    // bare, wrong sign in 7 zones).
+    const showsBand = (c: (typeof result)[number]["cells"][number]) => c.band / c.inner < 1 - BAND_MIN_CONTRAST && c.band / c.inner >= BAND_MIN_RATIO;
+    const screenInside = new Set(
+      result
+        .filter((r) => {
+          const bare = r.cells.filter(bareCell).length;
+          const counted = r.cells.filter((c) => bareCell(c) || showsBand(c)).length;
+          return counted > 0 && bare >= BAND_BARE_CELL_SHARE * counted;
+        })
+        .map((r) => r.name),
+    );
     for (const r of result) if (screenInside.has(r.name)) r.ok = false;
     // The alternative, tested directly (council B round 2): on a whole-cell error the true band lies one cell inside
     // some side. A median of 4 cells moves a whole offset rank when one cell is off, so one defect could still pass a

@@ -266,6 +266,107 @@ describe("band anchor per zone segment (council B, PR #20)", () => {
     expect(r.deltas.flat().every((v) => v === 0)).toBe(true);
   });
 
+  it.each([[0.2, 1], [0, 0.85]] as const)("a partly torn true band under a light ramp of %p toward the misplaced side, or a screen falling to %p before the bezel: refused (council B round 6)", (ramp, edgeFall) => {
+    // The ramp lowered the plain median of the first-patch levels until the misplaced side's bare screen read
+    // exactly 1.15× it (wrong sign in 7 zones); in screen units it still reads 1.3×.
+    const sx = layout.sheet;
+    const c = { frontLeft: { x: 260, y: 1400 }, frontRight: { x: 1560, y: 1380 }, backRight: { x: 1500, y: 110 }, backLeft: { x: 300, y: 90 } };
+    const sheetCorners = [{ x: sx.x0, y: sx.y0 }, { x: sx.x1, y: sx.y0 }, { x: sx.x1, y: sx.y1 }, { x: sx.x0, y: sx.y1 }];
+    const imageCorners = [c.frontLeft, c.frontRight, c.backRight, c.backLeft];
+    const h = solveHomography(sheetCorners, imageCorners)!;
+    const hinv = solveHomography(imageCorners, sheetCorners)!;
+    const P = (x: number, y: number) => applyHomography(h, { x, y });
+    const d = layout.patch;
+    const corners = { frontLeft: P(sx.x0 + d, sx.y0), frontRight: P(sx.x1 + d, sx.y0), backRight: P(sx.x1 + d, sx.y1), backLeft: P(sx.x0 + d, sx.y1) };
+    const tear = { x0: F.x0 + d, x1: F.x1 + d, y0: F.y0, y1: F.y1 };
+    const edge = layout.block.x1 + d;
+    const x1z0 = layout.zones.find((z) => z.zx === 0)!.rect.x1;
+    const lastZx = layout.params.zonesX - 1;
+    const lastJ = Math.max(...layout.patches.map((q) => q.j));
+    const rightCells = layout.patches.filter((p) => p.zx === lastZx && p.j === lastJ).map((p) => p.cell);
+    const frac = (y: number) => { const cell = rightCells.find((r) => y >= r.y0 && y < r.y1); return cell ? (y - cell.y0) / (cell.y1 - cell.y0) : -1; };
+    const torn = layout.patches.filter((p) => p.zx === 0 && p.zy === 1 && p.j === 1).sort((a, b) => a.offset - b.offset)[0];
+    const img = renderLadderPhoto(layout, (x) => (x < x1z0 ? -0.06 : 0.02), {
+      gain: (p) => (p.zx === 0 ? 1.1 ** (offsets.indexOf(p.offset) - offsets.length + 1) : 1),
+      bandFactor: 0.88,
+      dark: (x) => x > edge + 1 && x < edge + 7,
+      darkLevel: 100,
+      bright: (x, y) => x >= layout.block.x1 && x < sx.x1 + 0.01 && frac(y) >= 0.3 && frac(y) < 0.7 && [0, 1].some((zy) => { const r = layout.zones.find((z) => z.zx === 0 && z.zy === zy)!.rect; return y >= r.y0 && y < r.y1; }),
+      missing: (p, x, y) => p === torn || (x >= tear.x0 && x < tear.x1 && y >= tear.y0 && y < tear.y1),
+    });
+    for (let y = 0; y < img.height; y++)
+      for (let x = 0; x < img.width; x++) {
+        const q = applyHomography(hinv, { x, y });
+        const f = (1 - ramp * Math.max(0, Math.min(1, (q.x - sx.x0) / (edge + 10 - sx.x0)))) * (1 - (1 - edgeFall) * Math.max(0, Math.min(1, (q.x - (edge - 30)) / 30)));
+        const o = (y * img.width + x) * 4;
+        for (let k = 0; k < 3; k++) img.data[o + k] = Math.round(img.data[o + k] * f);
+      }
+    const r = analyzeLadder({ image: img, layout, mesh, corners, annotate: false });
+    expect(r.registration!.applied).toBe(false);
+    expect(r.registration!.note).toMatch(/outer band is not where/);
+    expect(r.summary.uncertain).toBe(r.zones.length);
+    expect(r.deltas.flat().every((v) => v === 0)).toBe(true);
+  });
+
+  it.each([[0, 3.5, null, 0.62], [2, 0, 4, 0.88]] as const)("a dark object also over the first patches inside the misplaced edge in zone row %p (band torn from %p to %p mm, band factor %p): refused (council A' round 5)", (row, from, to, bf) => {
+    // The covered cells are neither bare nor band; counted, they left 8 of 12 bare (under 75 %), 7 zones wrong sign.
+    const sx = layout.sheet;
+    const c = { frontLeft: { x: 260, y: 1400 }, frontRight: { x: 1560, y: 1380 }, backRight: { x: 1500, y: 110 }, backLeft: { x: 300, y: 90 } };
+    const sheetCorners = [{ x: sx.x0, y: sx.y0 }, { x: sx.x1, y: sx.y0 }, { x: sx.x1, y: sx.y1 }, { x: sx.x0, y: sx.y1 }];
+    const imageCorners = [c.frontLeft, c.frontRight, c.backRight, c.backLeft];
+    const h = solveHomography(sheetCorners, imageCorners)!;
+    const hinv = solveHomography(imageCorners, sheetCorners)!;
+    const P = (x: number, y: number) => applyHomography(h, { x, y });
+    const d = layout.patch;
+    const corners = { frontLeft: P(sx.x0 + d, sx.y0), frontRight: P(sx.x1 + d, sx.y0), backRight: P(sx.x1 + d, sx.y1), backLeft: P(sx.x0 + d, sx.y1) };
+    const tear = { x0: F.x0 + d, x1: F.x1 + d, y0: F.y0, y1: F.y1 };
+    const bx = layout.block.x1;
+    const edge = bx + d;
+    const x1z0 = layout.zones.find((z) => z.zx === 0)!.rect.x1;
+    const zr = (zy: number) => layout.zones.find((z) => z.zx === 0 && z.zy === zy)!.rect;
+    const torn = layout.patches.filter((p) => p.zx === 0 && p.zy === 1 && p.j === 1).sort((a, b) => a.offset - b.offset)[0];
+    const img = renderLadderPhoto(layout, (x) => (x < x1z0 ? -0.06 : 0.02), {
+      gain: (p) => (p.zx === 0 && p.j === 0 ? 0.6 : 1),
+      bandFactor: bf,
+      dark: (x) => x > edge + 1 && x < edge + 7,
+      darkLevel: 100,
+      bright: (x, y) => x >= bx + from && x < (to === null ? sx.x1 + 0.01 : bx + to) && [0, 1].some((zy) => y >= zr(zy).y0 && y < zr(zy).y1),
+      missing: (p, x, y) => p === torn || (x >= tear.x0 && x < tear.x1 && y >= tear.y0 && y < tear.y1),
+    });
+    for (let y = 0; y < img.height; y++)
+      for (let x = 0; x < img.width; x++) {
+        const q = applyHomography(hinv, { x, y });
+        if (q.x < bx + 11 || q.x > edge + 1 || q.y < zr(row).y0 || q.y >= zr(row).y1) continue;
+        const o = (y * img.width + x) * 4;
+        img.data[o] = 100;
+        img.data[o + 1] = 100;
+        img.data[o + 2] = 102;
+      }
+    const r = analyzeLadder({ image: img, layout, mesh, corners, annotate: false });
+    expect(r.registration!.applied).toBe(false);
+    expect(r.registration!.note).toMatch(/outer band is not where/);
+    expect(r.summary.uncertain).toBe(r.zones.length);
+    expect(r.deltas.flat().every((v) => v === 0)).toBe(true);
+  });
+
+  it.each(["right", "front"] as const)("no false refusal: correct corners, the screen around the %p side 0.7× the screen behind the sheet", (side) => {
+    // The ring reads low there, so that side's plastic reaches 1.25 of the median in screen units; raw it stays ~1.
+    const sx = layout.sheet;
+    const c = { frontLeft: { x: 260, y: 1400 }, frontRight: { x: 1560, y: 1380 }, backRight: { x: 1500, y: 110 }, backLeft: { x: 300, y: 90 } };
+    const hinv = solveHomography([c.frontLeft, c.frontRight, c.backRight, c.backLeft], [{ x: sx.x0, y: sx.y0 }, { x: sx.x1, y: sx.y0 }, { x: sx.x1, y: sx.y1 }, { x: sx.x0, y: sx.y1 }])!;
+    const img = renderLadderPhoto(layout, () => 0.02, { bandFactor: 0.88 });
+    for (let y = 0; y < img.height; y++)
+      for (let x = 0; x < img.width; x++) {
+        const q = applyHomography(hinv, { x, y });
+        if (side === "right" ? q.x <= sx.x1 : q.y >= sx.y0) continue;
+        const o = (y * img.width + x) * 4;
+        for (let k = 0; k < 3; k++) img.data[o + k] = Math.round(img.data[o + k] * 0.7);
+      }
+    const r = analyzeLadder({ image: img, layout, mesh, corners: c, annotate: false });
+    expect(r.registration!.applied).toBe(true);
+    expect(r.deltas.flat().every((v) => v >= 0)).toBe(true);
+  });
+
   it("no false refusal: correct corners, real-like band contrast, 3 of 4 second-column patches missing in one left zone (council B round 4)", () => {
     const c = { frontLeft: { x: 260, y: 1400 }, frontRight: { x: 1560, y: 1380 }, backRight: { x: 1500, y: 110 }, backLeft: { x: 300, y: 90 } };
     const gone = layout.patches.filter((p) => p.zx === 0 && p.zy === 1 && p.j === 1 && p.i < 3);
