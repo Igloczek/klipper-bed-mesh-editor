@@ -2,7 +2,7 @@
   "packageManager": "bun@1.5.0",
   "name": "klipper-bed-mesh",
   "private": true,
-  "version": "1.5.4",
+  "version": "1.5.5",
   "type": "module",
   "scripts": {
     "dev": "vite",

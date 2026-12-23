@@ -140,7 +140,11 @@ export interface LadderAnalysis {
   zones: ZoneResult[];
   corners: SheetCorners;
   cornersSource: "auto" | "manual";
-  orientation: { score: number; margin: number; agreesWithCorners: boolean };
+  /**
+   * byStructure: the fiducial alone was not clear, but the Latin squares excluded this many of the 8 readings
+   * (orientationStructure) and the notch clearly beat the rest.
+   */
+  orientation: { score: number; margin: number; agreesWithCorners: boolean; byStructure?: number };
   /** Frame lattice registration (null without a frame). */
   registration: LatticeRegistration | null;
   annotatedPng?: Uint8Array;
@@ -191,7 +195,7 @@ function rectPx(layout: LadderLayout, r: Rect, S: number, insetX = 0, insetY = 0
 }
 
 /** The 8 ways canonical (u, w) can sit in an image-aligned rectification (a, b). */
-const DIHEDRAL: ((u: number, w: number) => [number, number])[] = [
+export const DIHEDRAL: ((u: number, w: number) => [number, number])[] = [
   (u, w) => [u, w],
   (u, w) => [1 - u, w],
   (u, w) => [u, 1 - w],
@@ -222,7 +226,7 @@ function meanIn(L: Float32Array, S: number, t: (u: number, w: number) => [number
  * Score each of the 8 orientations by how much brighter (= empty, the screen
  * shows through) the fiducial window is than the strip next to it.
  */
-function orientationScores(rect: RgbaImage, layout: LadderLayout, shift: ShiftField | null = null): number[] {
+export function orientationScores(rect: RgbaImage, layout: LadderLayout, shift: ShiftField | null = null): number[] {
   const S = rect.width;
   const L = luma(rect);
   // Where the lattice registration puts the fiducial (the shift is ~0 on a rotated/mirrored sheet: the lattice is symmetric).
@@ -244,7 +248,69 @@ function orientationScores(rect: RgbaImage, layout: LadderLayout, shift: ShiftFi
   });
 }
 
-function cornersFor(t: (u: number, w: number) => [number, number], quad: { tl: P; tr: P; br: P; bl: P }): SheetCorners {
+/** With the Latin squares excluding the mirrored readings, the notch must beat the remaining ones by this much… */
+const STRUCTURE_FIDUCIAL_MIN_MARGIN = 0.075;
+/** …and score at least this multiple of the best of them. */
+const STRUCTURE_FIDUCIAL_RATIO = 2;
+/** A remaining rival whose notch score is below this is covered, not plain: its reading proves nothing. */
+const STRUCTURE_RIVAL_MIN_SCORE = -0.05;
+/** Per-zone ln F is clamped to this range (one striking zone must not decide alone). */
+const STRUCTURE_LN_F = [-2.3, 4.6] as const;
+
+/**
+ * How well each of the 8 readings of the sheet (DIHEDRAL, same indices as orientationScores) fits the
+ * zones' Latin squares: per zone, the one-way ANOVA F of the patches' log brightness grouped by the offset
+ * that reading assigns them (patches printed at one offset share a thickness, so a brightness, under the
+ * backlight), ln F summed over the zones. Read as printed this is large; a reading that scrambles the offsets
+ * scores about 0 per zone. A reading is excluded when it scores more than 2·√zones + 2 below the best, and
+ * only when the best is that far above 0 itself (else null: the squares say nothing, e.g. a sheet whose
+ * patches all look alike). Readings that map every square onto itself (the default squares are symmetric
+ * under the 180° turn and both transposes) score alike: only the fiducial tells those apart.
+ * Costs a rectification, lattice registration and patch scoring per reading.
+ */
+export function orientationStructure(image: RgbaImage, corners: SheetCorners, layout: LadderLayout): { sums: number[]; allowed: boolean[]; excluded: number; fiducialRead: boolean[] } | null {
+  const quad = { tl: corners.backLeft, tr: corners.backRight, br: corners.frontRight, bl: corners.frontLeft };
+  const offsets = layout.params.offsets;
+  const byZone = layout.zones.map((z) => layout.patches.map((p, i) => (p.zx === z.zx && p.zy === z.zy ? i : -1)).filter((i) => i >= 0));
+  const f = layout.fiducial;
+  const fidIdx = layout.patches.findIndex((p) => p.cell.x0 <= f.x0 && p.cell.x1 >= f.x1 && p.cell.y0 <= f.y0 && p.cell.y1 >= f.y1);
+  const fiducialRead: boolean[] = [];
+  const sums = DIHEDRAL.map((t) => {
+    const c = cornersFor(t, quad);
+    const rect = rectify(image, c, LADDER_ANALYSIS_SIZE);
+    const ring = screenRing(image, c, LADDER_ANALYSIS_SIZE, layout);
+    const reg = registerLattice(rect, layout, ring ?? screenRing(image, c, LADDER_ANALYSIS_SIZE, layout, 2), !ring);
+    const sc = patchScores(rect, layout, reg.field, ring);
+    // Read AND solid: a see-through film would mute a true notch as much as a missing patch does.
+    fiducialRead.push(fidIdx >= 0 && !sc[fidIdx].missing && (sc[fidIdx].level ?? Infinity) <= LADDER_MAX_SMOOTH_LEVEL);
+    let sum = 0;
+    for (const idx of byZone) {
+      const groups = offsets.map((o) => idx.filter((i) => layout.patches[i].offset === o && !sc[i].missing && sc[i].bright !== undefined && sc[i].bright! > 0).map((i) => Math.log(sc[i].bright!)));
+      const all = groups.flat();
+      const k = groups.filter((g) => g.length).length;
+      if (k < 2 || all.length - k < 2) continue;
+      const mean = all.reduce((a, b) => a + b, 0) / all.length;
+      let ssb = 0;
+      let ssw = 0;
+      for (const g of groups) {
+        if (!g.length) continue;
+        const gm = g.reduce((a, b) => a + b, 0) / g.length;
+        ssb += g.length * (gm - mean) ** 2;
+        for (const v of g) ssw += (v - gm) ** 2;
+      }
+      const f = ssb / (k - 1) / Math.max(1e-12, ssw / (all.length - k));
+      sum += Math.max(STRUCTURE_LN_F[0], Math.min(STRUCTURE_LN_F[1], Math.log(Math.max(1e-6, f))));
+    }
+    return sum;
+  });
+  const tau = 2 * Math.sqrt(layout.zones.length) + 2;
+  const top = Math.max(...sums);
+  if (!(top > tau)) return null;
+  const allowed = sums.map((v) => v >= top - tau);
+  return { sums: sums.map(round2), allowed, excluded: allowed.filter((a) => !a).length, fiducialRead };
+}
+
+export function cornersFor(t: (u: number, w: number) => [number, number], quad: { tl: P; tr: P; br: P; bl: P }): SheetCorners {
   const pick = (u: number, w: number): P => {
     const [a, b] = t(u, w);
     if (a < 0.5) return b < 0.5 ? quad.tl : quad.bl;
@@ -297,6 +363,25 @@ const LATTICE_MIN_CONTRAST = 0.1;
  * sample ~5% darker, so not lower than this).
  */
 const BAND_MIN_CONTRAST = 0.08;
+/** One cell inside a side, a zone segment above this shows bare screen where the first patches should be: a torn-off true band (real photos ≤ 1.07, torn 1.33). */
+const BAND_INSIDE_TORN_RATIO = 1.2;
+/** At the fitted edge, a zone segment's first-patch sample above this × the median over all sides is bare screen, not plastic (synthetic misplaced edge 1.32; real photos ≤ 1.05, one torn segment 1.23). */
+const BAND_INNER_SCREEN_RATIO = 1.15;
+/** With the screen around the sheet measured (`screenRing`), a band or first-patch sample at least this share of the screen predicted there is bare screen (bare screen ~1; real plastic and band ≤ 0.88, a light filament does not reach it). */
+const BAND_SCREEN_LEVEL = 0.93;
+/** At the fitted edge, a side whose first-patch samples are bare screen in at least this share of its cells has its outline past the sheet's end (misplaced edge: every cell; peeled too-high patches along a correct edge: about half). */
+const BAND_BARE_CELL_SHARE = 0.75;
+/** With a ring, a bare cell must still be this much brighter than the median first patch in raw brightness: a 0.7× grey surround on one side makes the ring read low there and plastic reach 1.25 in screen units, but only ~1.0 raw (a 20–25 % ramp toward a misplaced side leaves its bare screen 1.10–1.15). */
+const BAND_INNER_RAW_MIN = 1.07;
+/** One cell in, a band sample at the screen's level counts only when also this much brighter than the patches inside it (both missing: a peeled correct edge, ratio ~1; a torn band beside lighter plastic 1.19; real photos ≤ 1.12). */
+const BAND_INSIDE_SCREEN_RATIO = 1.1;
+/**
+ * The band is plastic two layers thick: band/inner at least this (real photos 0.69–0.89; 0.48 at gamma 2). Darker is something else
+ * past a misplaced edge (a dark object against the bare screen between the true and the supposed edge: 0.11).
+ */
+const BAND_MIN_RATIO = 0.3;
+/** Share of the zone segments along a side of the block where the band must show (median over the segment's cells) for that side to count. */
+const BAND_SIDE_MIN_SHARE = 0.6;
 /** Share of each axis's seams where a rib must be found. */
 const LATTICE_MIN_FOUND = 0.85;
 /** Ribs count as absent on an axis only when fewer than this share of its seams were found. */
@@ -410,7 +495,7 @@ function fitBilinear(pts: { x: number; y: number; v: number }[], cx: number, cy:
  * corner misregistration and mild perspective/lens error. Without a frame,
  * or when too few ribs are found, nothing is applied.
  */
-export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field: ShiftField | null; info: LatticeRegistration } {
+export function registerLattice(rect: RgbaImage, layout: LadderLayout, ring: ScreenRing | null = null, partialRing = false): { field: ShiftField | null; info: LatticeRegistration } {
   const none = (note: string, found = 0, expected = 0) => ({ field: null, info: { found, expected, maxShiftMm: 0, residualMm: 0, applied: false, note } });
   if (!layout.frame) return none("no frame");
   const S = rect.width;
@@ -423,6 +508,7 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
     const w = Math.round((sh.y1 - y) * pxY);
     return u < 0 || w < 0 || u >= S || w >= S ? NaN : L[w * S + u];
   };
+  const screenAt = ring ? (x: number, y: number) => ring((x - sh.x0) * pxX / S - 0.5, (sh.y1 - y) * pxY / S - 0.5) : null;
   const b = layout.block;
   const xs = [...new Set(layout.patches.map((p) => p.cell.x0))].filter((v) => v > b.x0 + 1e-6).sort((p, q) => p - q);
   const ys = [...new Set(layout.patches.map((p) => p.cell.y0))].filter((v) => v > b.y0 + 1e-6).sort((p, q) => p - q);
@@ -603,58 +689,216 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout): { field:
   // From past half a rib: on a whole-cell error a seam's rib sits right outside the supposed edge.
   const outerB = Math.max(Math.min(1.2, band / 2), (layout.params.rib ?? 0) / 2 + 0.3);
   if (outerA > outerB + 0.2) {
-    let good = 0;
-    let tested = 0;
-    const edges: [number, number, boolean, number][] = [
-      [b.x0, -1, true, 0],
-      [b.x1, 1, true, 0],
-      [b.y0, -1, false, 0],
-      [b.y1, 1, false, 0],
+    // Per side and per cell along it: a torn sheet loses its band in places (real v1.5.3 photo of 2026-12-19:
+    // two front patches crumpled over the front band, part of it missing), while a whole-cell error moves
+    // the whole side. A side counts when most of its cells show the band.
+    const sides: { name: string; pos: number; out: number; vertical: boolean; spans: number[][] }[] = [
+      { name: "left", pos: b.x0, out: -1, vertical: true, spans: rowsY },
+      { name: "right", pos: b.x1, out: 1, vertical: true, spans: rowsY },
+      { name: "front", pos: b.y0, out: -1, vertical: false, spans: colsX },
+      { name: "back", pos: b.y1, out: 1, vertical: false, spans: colsX },
     ];
     // Band cuts (v1.5.1) are one layer thick: leave them (and 0.5 mm around) out of the band sample.
     const cuts = layout.frame?.bandCuts ? [...layout.frame.bandCuts.layer1, ...layout.frame.bandCuts.layer2] : [];
     // Side cuts (left/right band) are wider than tall; front/back cuts are taller than wide (bandCut < band).
     const inCut = (vertical: boolean, a: number) =>
       cuts.some((c) => (vertical ? c.x1 - c.x0 > c.y1 - c.y0 && a > c.y0 - 0.5 && a < c.y1 + 0.5 : c.y1 - c.y0 > c.x1 - c.x0 && a > c.x0 - 0.5 && a < c.x1 + 0.5));
-    for (const [pos, out, vertical] of edges) {
-      let bandSum = 0;
-      let inSum = 0;
-      let nb = 0;
-      let ni = 0;
-      let tb = 0;
-      let ti = 0;
-      const a0 = vertical ? b.y0 : b.x0;
-      const a1 = vertical ? b.y1 : b.x1;
-      for (let a = a0 + 0.1 * (a1 - a0); a <= a1 - 0.1 * (a1 - a0); a += 1) {
-        const ex = vertical ? pos : a;
-        const ey = vertical ? a : pos;
-        const d = { dx: fx(ex, ey), dy: fy(ex, ey) };
-        const skipBand = inCut(vertical, a);
-        for (let t = outerB; t <= outerA && !skipBand; t += step) {
-          const v = vertical ? at(pos + out * t + d.dx, a + d.dy) : at(a + d.dx, pos + out * t + d.dy);
-          tb++;
-          if (!Number.isNaN(v)) {
-            bandSum += v;
-            nb++;
+    // Zone segments along a side: the zone (column of zones for the front/back sides, row for left/right) holding each cell.
+    const segOf = (vertical: boolean, s0: number, s1: number) => {
+      const m = (s0 + s1) / 2;
+      const z = layout.zones.find((q) => (vertical ? m >= q.rect.y0 && m < q.rect.y1 : m >= q.rect.x0 && m < q.rect.x1));
+      return z ? (vertical ? z.zy : z.zx) : -1;
+    };
+    const median = (v: number[]) => [...v].sort((p, q) => p - q)[Math.floor((v.length - 1) / 2)];
+    // Band and inner levels per cell along a side, with the supposed edge moved `inward` mm into the block.
+    const cellLevels = (pos: number, out: number, vertical: boolean, spans: number[][], inward: number) => {
+      const cells: { s0: number; s1: number; band: number; inner: number; bandScreen: number; innerScreen: number }[] = [];
+      for (const [s0, s1] of [...spans].sort((p, q) => p[0] - q[0])) {
+        const edge = pos - out * inward;
+        // One cell in, the sample stays inside the first cell (a band wider than a patch would reach the true band).
+        const tMax = inward > 0 ? Math.min(outerA, inward - 0.5) : outerA;
+        let bandSum = 0;
+        let inSum = 0;
+        let nb = 0;
+        let ni = 0;
+        let tb = 0;
+        let ti = 0;
+        let sb = 0;
+        let si = 0;
+        // Clear of the seam ribs at the cell's ends.
+        for (let a = s0 + rib + 0.5; a <= s1 - rib - 0.5; a += 0.5) {
+          const ex = vertical ? edge : a;
+          const ey = vertical ? a : edge;
+          const d = { dx: fx(ex, ey), dy: fy(ex, ey) };
+          if (!inCut(vertical, a)) {
+            for (let t = outerB; t <= tMax; t += step) {
+              const v = vertical ? at(edge + out * t + d.dx, a + d.dy) : at(a + d.dx, edge + out * t + d.dy);
+              tb++;
+              if (!Number.isNaN(v)) {
+                bandSum += v;
+                nb++;
+                if (screenAt) sb += vertical ? screenAt(edge + out * t, a) : screenAt(a, edge + out * t);
+              }
+            }
+          }
+          for (let t = rib + 0.5; t <= rib + 3; t += step) {
+            const v = vertical ? at(edge - out * t + d.dx, a + d.dy) : at(a + d.dx, edge - out * t + d.dy);
+            ti++;
+            if (!Number.isNaN(v)) {
+              inSum += v;
+              ni++;
+              if (screenAt) si += vertical ? screenAt(edge - out * t, a) : screenAt(a, edge - out * t);
+            }
           }
         }
-        for (let t = rib + 0.5; t <= rib + 3; t += step) {
-          const v = vertical ? at(pos - out * t + d.dx, a + d.dy) : at(a + d.dx, pos - out * t + d.dy);
-          ti++;
-          if (!Number.isNaN(v)) {
-            inSum += v;
-            ni++;
-          }
-        }
+        // A cell whose band lies (mostly) outside the rectified image cannot be checked.
+        if (!tb || nb < tb / 2 || ni < ti / 2) continue;
+        cells.push({ s0, s1, band: bandSum / nb, inner: inSum / ni, bandScreen: screenAt ? bandSum / sb : NaN, innerScreen: screenAt ? inSum / si : NaN });
       }
-      // A side whose band lies (mostly) outside the rectified image cannot be checked.
-      if (nb < tb / 2 || ni < ti / 2) continue;
-      tested++;
-      if (bandSum / nb < (1 - BAND_MIN_CONTRAST) * (inSum / ni)) good++;
+      return cells;
+    };
+    // Voted per zone segment, on the medians of its cells (council B, PR #20): a zone's row or column holds every
+    // offset once, so a patch row passed off as the band (whole-cell error) shows little median contrast whatever
+    // the offsets' brightness order. Per cell it did not: the Latin squares put the next offset up beside each cell
+    // in (n-1)/n of a column, so patches ~8 % brighter per offset step let a misplaced side pass 9/12 cells.
+    const vote = (vertical: boolean, spans: number[][], cells: { s0: number; s1: number; band: number; inner: number; bandScreen: number; innerScreen: number }[], below: number, floor: number, orAbove = Infinity, screenCounts = false) => {
+      const segs = new Map<number, { band: number[]; inner: number[]; bandScreen: number[]; innerScreen: number[]; cells: number }>();
+      for (const [s0, s1] of spans) {
+        const key = segOf(vertical, s0, s1);
+        const seg = segs.get(key) ?? { band: [], inner: [], bandScreen: [], innerScreen: [], cells: 0 };
+        seg.cells++;
+        segs.set(key, seg);
+      }
+      for (const c of cells) {
+        const seg = segs.get(segOf(vertical, c.s0, c.s1))!;
+        seg.band.push(c.band);
+        seg.inner.push(c.inner);
+        seg.bandScreen.push(c.bandScreen);
+        seg.innerScreen.push(c.innerScreen);
+      }
+      let good = 0;
+      const ratios: number[] = [];
+      const inners: number[] = [];
+      const bandScreens: number[] = [];
+      const innerScreens: number[] = [];
+      for (const seg of segs.values()) {
+        if (seg.band.length < Math.ceil(seg.cells / 2)) continue;
+        const ratio = median(seg.band) / median(seg.inner);
+        ratios.push(ratio);
+        inners.push(median(seg.inner));
+        bandScreens.push(median(seg.bandScreen));
+        innerScreens.push(median(seg.innerScreen));
+        if ((ratio < below && ratio >= floor) || ratio > orAbove || (screenCounts && ratio > BAND_INSIDE_SCREEN_RATIO && median(seg.bandScreen) >= BAND_SCREEN_LEVEL)) good++;
+      }
+      const tested = ratios.length;
+      // Too few segments in view: not tested. (rectify clamps to the photo's edge pixels, so a band cropped out of
+      // the photo is compared on copied border pixels rather than skipped: "not in view" is rare.)
+      const inView = tested >= Math.max(1, segs.size / 2);
+      return { good, tested, inView, ok: inView && good >= BAND_SIDE_MIN_SHARE * tested, ratios, inners, bandScreens, innerScreens };
+    };
+    // At the fitted edge the band must also be plausibly plastic (council B round 3): past a misplaced edge the inner
+    // sample can be bare screen, the gap between the true and the supposed edge, and a dark object beyond it then
+    // reads far darker than a printed band.
+    const result = sides.map(({ name, pos, out, vertical, spans }) => {
+      const cells = cellLevels(pos, out, vertical, spans, 0);
+      return { name, pos, out, vertical, spans, cells, ...vote(vertical, spans, cells, 1 - BAND_MIN_CONTRAST, BAND_MIN_RATIO) };
+    });
+    // And the first cell inside the fitted edge must be plastic (council B round 5): past an edge misplaced outward
+    // the sheet has ended there, so most of that side's inner samples are bare screen, well above the other sides'
+    // first patches (synthetic 1.32× the median; real photos 0.80–1.05, a torn segment 1.23, never a majority), and
+    // at the screen's own level where `screenRing` measured it (real ≤ 0.88; council A' round 4: a lighter filament
+    // brings plastic within 1.2× of the screen, so a ratio to the plastic alone is not enough). A
+    // partly torn or shadowed true band one cell in reads between "band" and "bare screen", so the inside vote below
+    // cannot catch that case alone.
+    // The reference is the first PATCHES' level: cells at the screen's own level (missing / see-through patches, or
+    // the bare screen past a misplaced edge) are left out (council B round 7: with ~40 % of the too-high patches
+    // peeled, the median of all cells was bare screen, the misplaced side never read brighter, wrong sign in 8 zones).
+    const allCells = result.flatMap((r) => r.cells);
+    const plasticCells = ring ? allCells.filter((c) => c.innerScreen < BAND_SCREEN_LEVEL) : allCells;
+    const refCells = plasticCells.length >= allCells.length / 4 ? plasticCells : allCells;
+    const innerLevel = median(refCells.map((c) => c.inner));
+    // The patches' own illumination: a log-linear plane over the reference cells' inner levels, refitted twice
+    // without the cells above 1.07× it, so a light ramp across the sheet does not lower the misplaced side's bare
+    // screen to the sheet-wide median (council B round 7: the raw floor let a 20–30 % ramp through, less with
+    // lighter plastic). Used only where it is below the median: patches brighter in one zone column tilt it too
+    // (the round-6 "screen falling to 0.85" test).
+    const sw = layout.sheet.x1 - layout.sheet.x0;
+    const scx = (layout.sheet.x0 + layout.sheet.x1) / 2, scy = (layout.sheet.y0 + layout.sheet.y1) / 2;
+    const cellTerms = new Map<object, number[]>();
+    for (const r of result)
+      for (const c of r.cells) {
+        const m = (c.s0 + c.s1) / 2;
+        const [x, y] = r.vertical ? [r.pos, m] : [m, r.pos];
+        cellTerms.set(c, [1, (x - scx) / sw, (y - scy) / sw]);
+      }
+    const fitCells = (cs: typeof allCells) => leastSquares(cs.map((c) => cellTerms.get(c)!), cs.map((c) => Math.log(c.inner)));
+    let planeCells = refCells;
+    let plane = fitCells(planeCells);
+    const planeAt = (c: (typeof allCells)[number]) =>
+      plane ? Math.exp(cellTerms.get(c)!.reduce((a, t, k) => a + t * plane![k], 0)) : innerLevel;
+    for (let it = 0; it < 2 && plane; it++) {
+      const kept = planeCells.filter((c) => c.inner <= BAND_INNER_RAW_MIN * planeAt(c));
+      if (kept.length < allCells.length / 4) break;
+      planeCells = kept;
+      plane = fitCells(planeCells);
     }
+    // A cell is bare screen when brighter than the other sides' first patches AND (when measured) at the screen's
+    // own level: either alone falsely refused correct sheets (a 40 % light ramp put one side at 1.19× the plain
+    // median; a 0.7× grey surround makes the ring read low on two sides). Counted per cell, not per segment: past a misplaced
+    // edge every cell is bare, while too-high patches peeled along a correct edge left 50–58 % (the 40 %-missing
+    // test, a whole sheet refused per segment).
+    // With a ring the relative part is only a lower raw floor (council B round 6: a 20 % light ramp toward the
+    // misplaced side lowered the median until that side's bare screen read exactly 1.15×; council A' round 6: a
+    // relative test in screen units instead let a 0.8× surround behind the back side lift every side's plastic,
+    // 6/6 zones wrong).
+    type Cell = (typeof result)[number]["cells"][number];
+    // A ring from two sides only predicts the screen across them without curvature (council B round 9: a screen
+    // 10–15 % dimmer mid-sheet than along the front and back put the misplaced side's bare screen at 0.88 of the
+    // prediction, wrong sign in 7 zones): a raw 1.15× rule against min(median, plane) applies as well, so it
+    // refuses whatever the no-ring rule refused.
+    const rawLevel = median(allCells.map((c) => c.inner));
+    const bareCell = (c: Cell) =>
+      ring
+        ? (c.innerScreen >= BAND_SCREEN_LEVEL && c.inner > BAND_INNER_RAW_MIN * Math.min(innerLevel, planeAt(c))) || (partialRing && c.inner > BAND_INNER_SCREEN_RATIO * Math.min(rawLevel, innerLevel, planeAt(c)))
+        : c.inner > BAND_INNER_SCREEN_RATIO * innerLevel;
+    // Share of the cells that are bare OR show the band: a cell failing both is something else lying there, and
+    // counting it let a dark object over one zone row of three hide the misplaced edge (council A' round 5: 8/12
+    // bare, wrong sign in 7 zones).
+    const showsBand = (c: Cell) => c.band / c.inner < 1 - BAND_MIN_CONTRAST && c.band / c.inner >= BAND_MIN_RATIO;
+    const screenInside = new Set(
+      result
+        .filter((r) => {
+          const bare = r.cells.filter(bareCell).length;
+          const counted = r.cells.filter((c) => bareCell(c) || showsBand(c)).length;
+          return counted > 0 && bare >= BAND_BARE_CELL_SHARE * counted;
+        })
+        .map((r) => r.name),
+    );
+    for (const r of result) if (screenInside.has(r.name)) r.ok = false;
+    // The alternative, tested directly (council B round 2): on a whole-cell error the true band lies one cell inside
+    // some side. A median of 4 cells moves a whole offset rank when one cell is off, so one defect could still pass a
+    // patch row as the band; the true band one cell in shows whatever the defects at the edge. A segment there counts
+    // when it is darker than half the weakest passing side's band contrast (in log, so a photo's tone curve scales
+    // both: council A' round 2, photo #12 at gamma 1.7 was refused at a fixed 0.92), or when it shows bare screen
+    // where the first patches should be (> `BAND_INSIDE_TORN_RATIO`): a torn-off true band (council B rounds 3–4,
+    // the band torn on 2 or 3 of 3 segments of that side defeated the vote; real photos read ≤ 1.07 one cell in).
+    // With the screen ring measured, a segment whose band sample is at the screen's own level counts too (council A'
+    // round 4: patches 12 % lighter put a torn band at 1.19× them). A majority of segments refuses.
+    const passing = result.filter((r) => r.ok).map((r) => median(r.ratios));
+    const weakest = passing.length ? Math.max(...passing) : 1 - BAND_MIN_CONTRAST;
+    const insideBand = Math.min(1 - BAND_MIN_CONTRAST, Math.sqrt(weakest));
+    const inside = result.filter(({ pos, out, vertical, spans }) => vote(vertical, spans, cellLevels(pos, out, vertical, spans, layout.patch), insideBand, 0, BAND_INSIDE_TORN_RATIO, true).ok);
+    const tested = result.filter((r) => r.inView);
+    const failed = tested.filter((r) => !r.ok);
     // Every side in view: past a misplaced edge the sheet may end, and the dark surround would pass for the band.
-    if (tested < 2 || good < tested) {
-      return none(`the frame's outer band is not where the lattice fit puts it (${good} of ${tested} sides): the corners are probably off by a whole patch or more, so every zone is reported uncertain`, found, expected);
+    // No side is excused: with wide ribs a whole-cell error can leave the opposite side's band check passing
+    // (rib 5.4, band 4.2, one cell toward the front: back 12/12 cells, front 1/12, per-cell vote).
+    if (inside.length) {
+      return none(`the frame's outer band is not where the lattice fit puts it (it shows one patch inside the ${inside.map((r) => r.name).join(" and ")} edge): the corners are off by a whole patch, or several patches next to that edge are missing, so every zone is reported uncertain`, found, expected);
+    }
+    if (tested.length < 2 || failed.length) {
+      const detail = result.map((r) => `${r.name} ${r.inView ? `${r.good}/${r.tested}${screenInside.has(r.name) ? " (bare screen inside the edge)" : ""}` : "not in view"}`).join(", ");
+      return none(`the frame's outer band is not where the lattice fit puts it (${tested.length - failed.length} of ${tested.length} sides; zone segments showing the band: ${detail}): the corners are probably off by a whole patch or more${screenInside.size ? ", or the patches along that edge are missing" : ""}, so every zone is reported uncertain`, found, expected);
     }
   }
   const info: LatticeRegistration = { found, expected, maxShiftMm: round3(maxShiftMm), residualMm: round3(residualMm), applied: true, note: null };
@@ -806,9 +1050,10 @@ const RING_PLASTIC_RATIO = 0.85;
  * compared with the screen it actually shows instead of a level guessed from the windows. Samples darker than the
  * fit (the bezel, an object on the screen, the band's rim) are dropped, 4 passes, after a first cut at 0.6× the
  * 90th percentile. null (the windows are used, as
- * before) when fewer than 3 sides keep 12 positions each — a tightly cropped photo.
+ * before) when fewer than `minSides` sides keep 12 positions each — a tightly cropped photo. With 2 sides (the band
+ * check's fallback) the fit has no curvature across them.
  */
-export function screenRing(image: RgbaImage, corners: SheetCorners, size: number, layout: LadderLayout): ScreenRing | null {
+export function screenRing(image: RgbaImage, corners: SheetCorners, size: number, layout: LadderLayout, minSides = 3): ScreenRing | null {
   const s = size - 1;
   const h = solveHomography(
     [
@@ -859,7 +1104,10 @@ export function screenRing(image: RgbaImage, corners: SheetCorners, size: number
       pts.push({ x: px / size - 0.5, y: py / size - 0.5, v: Math.log(Math.max(1, vals[vals.length >> 1])), side });
     }
   if (pts.length < 36) return null;
-  const terms = (x: number, y: number) => [1, x, y, x * x, y * y];
+  // Two sides only (the band check's fallback): no curvature across them.
+  const basis = (sides: number[]): ((x: number, y: number) => number[]) =>
+    sides.length > 2 ? RING_FULL : sides.every((k) => k % 2 === 0) ? RING_ALONG_X : sides.every((k) => k % 2 === 1) ? RING_ALONG_Y : RING_PLANE;
+  let terms = RING_FULL;
   // The screen is the brightest thing around the sheet: start from the samples within 0.6× of the 90th percentile
   // (a black bezel along one side would otherwise bend the whole fit, real photo B).
   const top = percentile(pts.map((p) => p.v).sort((a, b) => a - b), 0.9);
@@ -868,7 +1116,8 @@ export function screenRing(image: RgbaImage, corners: SheetCorners, size: number
   for (let it = 0; it < 4; it++) {
     const use = pts.filter((_, i) => keep[i]);
     const sides = [0, 1, 2, 3].filter((k) => use.filter((p) => p.side === k).length >= 12);
-    if (sides.length < 3) return null;
+    if (sides.length < minSides) return null;
+    terms = basis(sides);
     coef = leastSquares(use.map((p) => terms(p.x, p.y)), use.map((p) => p.v));
     if (!coef) return null;
     const c = coef;
@@ -878,10 +1127,22 @@ export function screenRing(image: RgbaImage, corners: SheetCorners, size: number
     keep = res.map((r, i) => r > -spread && r < 2 * spread && pts[i].v >= top + Math.log(0.6));
   }
   const use = pts.filter((_, i) => keep[i]);
-  if ([0, 1, 2, 3].filter((k) => use.filter((p) => p.side === k).length >= 12).length < 3) return null;
+  const sides = [0, 1, 2, 3].filter((k) => use.filter((p) => p.side === k).length >= 12);
+  if (sides.length < minSides) return null;
+  // The last pass may have gained or lost a side: the returned fit must use the basis of the sides it keeps.
+  if (basis(sides) !== terms) {
+    terms = basis(sides);
+    coef = leastSquares(use.map((p) => terms(p.x, p.y)), use.map((p) => p.v));
+    if (!coef) return null;
+  }
   const c = coef!;
   return (x, y) => Math.exp(terms(x, y).reduce((a, t, k) => a + t * c[k], 0));
 }
+
+const RING_FULL = (x: number, y: number) => [1, x, y, x * x, y * y];
+const RING_ALONG_X = (x: number, y: number) => [1, x, y, x * x];
+const RING_ALONG_Y = (x: number, y: number) => [1, x, y, y * y];
+const RING_PLANE = (x: number, y: number) => [1, x, y];
 
 /** Least squares by the normal equations (Gaussian elimination, partial pivoting); null when singular. */
 function leastSquares(rows: number[][], v: number[]): number[] | null {
@@ -2277,7 +2538,10 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
   }
 
   const rect = rectify(image, corners, LADDER_ANALYSIS_SIZE);
-  const reg = registerLattice(rect, layout);
+  const ring = screenRing(image, corners, LADDER_ANALYSIS_SIZE, layout);
+  // The band check also takes a ring from two sides: past a misplaced edge the ring on the trailing side lies on
+  // the sheet itself, so a bezel along the misplaced side left no ring and the weaker no-ring rule.
+  const reg = registerLattice(rect, layout, ring ?? screenRing(image, corners, LADDER_ANALYSIS_SIZE, layout, 2), !ring);
   {
     // Check the corners (manual, or auto-oriented) against the fiducial, where the lattice registration puts it.
     const scores = orientationScores(rect, layout, reg.field);
@@ -2286,8 +2550,31 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
     const margin = scores[0] - sorted[1];
     // Identity must clearly win: a fiducial that is not where the corners put it scores near 0 everywhere.
     orientation = { score: round3(scores[0]), margin: round3(margin), agreesWithCorners: !outlineProblem && best === 0 && scores[0] >= MANUAL_FIDUCIAL_MIN_SCORE && margin >= MANUAL_FIDUCIAL_MIN_MARGIN };
+    // The notch alone is ambiguous when a patch elsewhere is torn in half (real v1.5.3 photo of 2026-12-19: a
+    // front-right patch torn across scored 0.14 against the notch's 0.19, in the mirrored reading). The Latin
+    // squares tell mirrored readings apart: read as printed, patches of one offset in a zone share a thickness,
+    // so a brightness; mirrored, the offsets are scrambled. The notch then only has to beat the readings the
+    // squares cannot exclude (with the default squares: the 180° turn and the two transposes).
+    // Only with the lattice registered (the fallback without ribs keeps the council's plain fiducial bar: there the
+    // corners alone place the windows). A remaining rival counts as evidence against itself only when its own
+    // fiducial patch was read: a rival whose fiducial patch is missing would show no notch even if it were the
+    // true reading (review: a 180° error with the true fiducial patch see-through and notch-like tears at the
+    // identity and mirror positions was accepted once the mirrors were excluded, and lowered zones needing +0.025).
+    if (!orientation.agreesWithCorners && !outlineProblem && reg.info.applied && best === 0 && scores[0] >= MANUAL_FIDUCIAL_MIN_SCORE) {
+      const st = orientationStructure(image, corners, layout);
+      // A rival's fiducial window clearly darker than its reference strip (score < STRUCTURE_RIVAL_MIN_SCORE) has
+      // something lying on it (a fold, a blob): it shows no notch whether or not it is the true reading (council A').
+      if (st && st.allowed.every((a, o) => o === 0 || !a || (st.fiducialRead[o] && scores[o] >= STRUCTURE_RIVAL_MIN_SCORE))) {
+        const rivals = scores.map((v, o) => (o > 0 && st.allowed[o] ? v : -Infinity));
+        const m2 = scores[0] - Math.max(...rivals);
+        // Fewer rivals, so a smaller absolute margin, but the notch must still score twice the best of them
+        // (the photo above at half resolution: 0.168 against a transpose's 0.072).
+        if (st.allowed[0] && m2 >= STRUCTURE_FIDUCIAL_MIN_MARGIN && scores[0] >= STRUCTURE_FIDUCIAL_RATIO * Math.max(0, ...rivals)) {
+          orientation = { score: round3(scores[0]), margin: round3(m2), agreesWithCorners: true, byStructure: st.excluded };
+        }
+      }
+    }
   }
-  const ring = screenRing(image, corners, LADDER_ANALYSIS_SIZE, layout);
   const scoreInfo: { ambiguousScreen?: boolean; screen?: number } = {};
   const scores = patchScores(rect, layout, reg.field, ring, scoreInfo);
   // An underexposed photo compresses screen and plastic into a few grey levels: the missing-patch tests
