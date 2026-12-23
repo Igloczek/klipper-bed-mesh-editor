@@ -279,7 +279,7 @@ export function orientationStructure(image: RgbaImage, corners: SheetCorners, la
     const c = cornersFor(t, quad);
     const rect = rectify(image, c, LADDER_ANALYSIS_SIZE);
     const ring = screenRing(image, c, LADDER_ANALYSIS_SIZE, layout);
-    const reg = registerLattice(rect, layout, ring ?? screenRing(image, c, LADDER_ANALYSIS_SIZE, layout, 2));
+    const reg = registerLattice(rect, layout, ring ?? screenRing(image, c, LADDER_ANALYSIS_SIZE, layout, 2), !ring);
     const sc = patchScores(rect, layout, reg.field, ring);
     // Read AND solid: a see-through film would mute a true notch as much as a missing patch does.
     fiducialRead.push(fidIdx >= 0 && !sc[fidIdx].missing && (sc[fidIdx].level ?? Infinity) <= LADDER_MAX_SMOOTH_LEVEL);
@@ -495,7 +495,7 @@ function fitBilinear(pts: { x: number; y: number; v: number }[], cx: number, cy:
  * corner misregistration and mild perspective/lens error. Without a frame,
  * or when too few ribs are found, nothing is applied.
  */
-export function registerLattice(rect: RgbaImage, layout: LadderLayout, ring: ScreenRing | null = null): { field: ShiftField | null; info: LatticeRegistration } {
+export function registerLattice(rect: RgbaImage, layout: LadderLayout, ring: ScreenRing | null = null, partialRing = false): { field: ShiftField | null; info: LatticeRegistration } {
   const none = (note: string, found = 0, expected = 0) => ({ field: null, info: { found, expected, maxShiftMm: 0, residualMm: 0, applied: false, note } });
   if (!layout.frame) return none("no frame");
   const S = rect.width;
@@ -852,8 +852,15 @@ export function registerLattice(rect: RgbaImage, layout: LadderLayout, ring: Scr
     // relative test in screen units instead let a 0.8× surround behind the back side lift every side's plastic,
     // 6/6 zones wrong).
     type Cell = (typeof result)[number]["cells"][number];
+    // A ring from two sides only predicts the screen across them without curvature (council B round 9: a screen
+    // 10–15 % dimmer mid-sheet than along the front and back put the misplaced side's bare screen at 0.88 of the
+    // prediction, wrong sign in 7 zones): a raw 1.15× rule against min(median, plane) applies as well, so it
+    // refuses whatever the no-ring rule refused.
+    const rawLevel = median(allCells.map((c) => c.inner));
     const bareCell = (c: Cell) =>
-      ring ? c.innerScreen >= BAND_SCREEN_LEVEL && c.inner > BAND_INNER_RAW_MIN * Math.min(innerLevel, planeAt(c)) : c.inner > BAND_INNER_SCREEN_RATIO * innerLevel;
+      ring
+        ? (c.innerScreen >= BAND_SCREEN_LEVEL && c.inner > BAND_INNER_RAW_MIN * Math.min(innerLevel, planeAt(c))) || (partialRing && c.inner > BAND_INNER_SCREEN_RATIO * Math.min(rawLevel, innerLevel, planeAt(c)))
+        : c.inner > BAND_INNER_SCREEN_RATIO * innerLevel;
     // Share of the cells that are bare OR show the band: a cell failing both is something else lying there, and
     // counting it let a dark object over one zone row of three hide the misplaced edge (council A' round 5: 8/12
     // bare, wrong sign in 7 zones).
@@ -1097,7 +1104,7 @@ export function screenRing(image: RgbaImage, corners: SheetCorners, size: number
       pts.push({ x: px / size - 0.5, y: py / size - 0.5, v: Math.log(Math.max(1, vals[vals.length >> 1])), side });
     }
   if (pts.length < 36) return null;
-  let terms = (x: number, y: number) => [1, x, y, x * x, y * y];
+  let terms: (x: number, y: number) => number[] = (x, y) => [1, x, y, x * x, y * y];
   // The screen is the brightest thing around the sheet: start from the samples within 0.6× of the 90th percentile
   // (a black bezel along one side would otherwise bend the whole fit, real photo B).
   const top = percentile(pts.map((p) => p.v).sort((a, b) => a - b), 0.9);
@@ -1107,12 +1114,16 @@ export function screenRing(image: RgbaImage, corners: SheetCorners, size: number
     const use = pts.filter((_, i) => keep[i]);
     const sides = [0, 1, 2, 3].filter((k) => use.filter((p) => p.side === k).length >= 12);
     if (sides.length < minSides) return null;
-    // Two sides only (the band check's fallback): no curvature across them.
-    if (sides.length === 2) {
-      const alongX = sides.every((k) => k === 0 || k === 2);
-      const alongY = sides.every((k) => k === 1 || k === 3);
-      terms = alongX ? (x, y) => [1, x, y, x * x] : alongY ? (x, y) => [1, x, y, y * y] : (x, y) => [1, x, y];
-    }
+    // Two sides only (the band check's fallback): no curvature across them. Chosen per pass, as a pass may
+    // regain a side.
+    terms =
+      sides.length > 2
+        ? (x, y) => [1, x, y, x * x, y * y]
+        : sides.every((k) => k % 2 === 0)
+          ? (x, y) => [1, x, y, x * x]
+          : sides.every((k) => k % 2 === 1)
+            ? (x, y) => [1, x, y, y * y]
+            : (x, y) => [1, x, y];
     coef = leastSquares(use.map((p) => terms(p.x, p.y)), use.map((p) => p.v));
     if (!coef) return null;
     const c = coef;
@@ -2524,7 +2535,7 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
   const ring = screenRing(image, corners, LADDER_ANALYSIS_SIZE, layout);
   // The band check also takes a ring from two sides: past a misplaced edge the ring on the trailing side lies on
   // the sheet itself, so a bezel along the misplaced side left no ring and the weaker no-ring rule.
-  const reg = registerLattice(rect, layout, ring ?? screenRing(image, corners, LADDER_ANALYSIS_SIZE, layout, 2));
+  const reg = registerLattice(rect, layout, ring ?? screenRing(image, corners, LADDER_ANALYSIS_SIZE, layout, 2), !ring);
   {
     // Check the corners (manual, or auto-oriented) against the fiducial, where the lattice registration puts it.
     const scores = orientationScores(rect, layout, reg.field);
