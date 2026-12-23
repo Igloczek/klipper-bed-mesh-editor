@@ -1104,7 +1104,10 @@ export function screenRing(image: RgbaImage, corners: SheetCorners, size: number
       pts.push({ x: px / size - 0.5, y: py / size - 0.5, v: Math.log(Math.max(1, vals[vals.length >> 1])), side });
     }
   if (pts.length < 36) return null;
-  let terms: (x: number, y: number) => number[] = (x, y) => [1, x, y, x * x, y * y];
+  // Two sides only (the band check's fallback): no curvature across them.
+  const basis = (sides: number[]): ((x: number, y: number) => number[]) =>
+    sides.length > 2 ? RING_FULL : sides.every((k) => k % 2 === 0) ? RING_ALONG_X : sides.every((k) => k % 2 === 1) ? RING_ALONG_Y : RING_PLANE;
+  let terms = RING_FULL;
   // The screen is the brightest thing around the sheet: start from the samples within 0.6× of the 90th percentile
   // (a black bezel along one side would otherwise bend the whole fit, real photo B).
   const top = percentile(pts.map((p) => p.v).sort((a, b) => a - b), 0.9);
@@ -1114,16 +1117,7 @@ export function screenRing(image: RgbaImage, corners: SheetCorners, size: number
     const use = pts.filter((_, i) => keep[i]);
     const sides = [0, 1, 2, 3].filter((k) => use.filter((p) => p.side === k).length >= 12);
     if (sides.length < minSides) return null;
-    // Two sides only (the band check's fallback): no curvature across them. Chosen per pass, as a pass may
-    // regain a side.
-    terms =
-      sides.length > 2
-        ? (x, y) => [1, x, y, x * x, y * y]
-        : sides.every((k) => k % 2 === 0)
-          ? (x, y) => [1, x, y, x * x]
-          : sides.every((k) => k % 2 === 1)
-            ? (x, y) => [1, x, y, y * y]
-            : (x, y) => [1, x, y];
+    terms = basis(sides);
     coef = leastSquares(use.map((p) => terms(p.x, p.y)), use.map((p) => p.v));
     if (!coef) return null;
     const c = coef;
@@ -1133,10 +1127,22 @@ export function screenRing(image: RgbaImage, corners: SheetCorners, size: number
     keep = res.map((r, i) => r > -spread && r < 2 * spread && pts[i].v >= top + Math.log(0.6));
   }
   const use = pts.filter((_, i) => keep[i]);
-  if ([0, 1, 2, 3].filter((k) => use.filter((p) => p.side === k).length >= 12).length < minSides) return null;
+  const sides = [0, 1, 2, 3].filter((k) => use.filter((p) => p.side === k).length >= 12);
+  if (sides.length < minSides) return null;
+  // The last pass may have gained or lost a side: the returned fit must use the basis of the sides it keeps.
+  if (basis(sides) !== terms) {
+    terms = basis(sides);
+    coef = leastSquares(use.map((p) => terms(p.x, p.y)), use.map((p) => p.v));
+    if (!coef) return null;
+  }
   const c = coef!;
   return (x, y) => Math.exp(terms(x, y).reduce((a, t, k) => a + t * c[k], 0));
 }
+
+const RING_FULL = (x: number, y: number) => [1, x, y, x * x, y * y];
+const RING_ALONG_X = (x: number, y: number) => [1, x, y, x * x];
+const RING_ALONG_Y = (x: number, y: number) => [1, x, y, y * y];
+const RING_PLANE = (x: number, y: number) => [1, x, y];
 
 /** Least squares by the normal equations (Gaussian elimination, partial pivoting); null when singular. */
 function leastSquares(rows: number[][], v: number[]): number[] | null {
