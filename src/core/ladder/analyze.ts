@@ -279,7 +279,7 @@ export function orientationStructure(image: RgbaImage, corners: SheetCorners, la
     const c = cornersFor(t, quad);
     const rect = rectify(image, c, LADDER_ANALYSIS_SIZE);
     const ring = screenRing(image, c, LADDER_ANALYSIS_SIZE, layout);
-    const reg = registerLattice(rect, layout, ring);
+    const reg = registerLattice(rect, layout, ring ?? screenRing(image, c, LADDER_ANALYSIS_SIZE, layout, 2));
     const sc = patchScores(rect, layout, reg.field, ring);
     // Read AND solid: a see-through film would mute a true notch as much as a missing patch does.
     fiducialRead.push(fidIdx >= 0 && !sc[fidIdx].missing && (sc[fidIdx].level ?? Infinity) <= LADDER_MAX_SMOOTH_LEVEL);
@@ -1043,9 +1043,10 @@ const RING_PLASTIC_RATIO = 0.85;
  * compared with the screen it actually shows instead of a level guessed from the windows. Samples darker than the
  * fit (the bezel, an object on the screen, the band's rim) are dropped, 4 passes, after a first cut at 0.6× the
  * 90th percentile. null (the windows are used, as
- * before) when fewer than 3 sides keep 12 positions each — a tightly cropped photo.
+ * before) when fewer than `minSides` sides keep 12 positions each — a tightly cropped photo. With 2 sides (the band
+ * check's fallback) the fit has no curvature across them.
  */
-export function screenRing(image: RgbaImage, corners: SheetCorners, size: number, layout: LadderLayout): ScreenRing | null {
+export function screenRing(image: RgbaImage, corners: SheetCorners, size: number, layout: LadderLayout, minSides = 3): ScreenRing | null {
   const s = size - 1;
   const h = solveHomography(
     [
@@ -1096,7 +1097,7 @@ export function screenRing(image: RgbaImage, corners: SheetCorners, size: number
       pts.push({ x: px / size - 0.5, y: py / size - 0.5, v: Math.log(Math.max(1, vals[vals.length >> 1])), side });
     }
   if (pts.length < 36) return null;
-  const terms = (x: number, y: number) => [1, x, y, x * x, y * y];
+  let terms = (x: number, y: number) => [1, x, y, x * x, y * y];
   // The screen is the brightest thing around the sheet: start from the samples within 0.6× of the 90th percentile
   // (a black bezel along one side would otherwise bend the whole fit, real photo B).
   const top = percentile(pts.map((p) => p.v).sort((a, b) => a - b), 0.9);
@@ -1105,7 +1106,13 @@ export function screenRing(image: RgbaImage, corners: SheetCorners, size: number
   for (let it = 0; it < 4; it++) {
     const use = pts.filter((_, i) => keep[i]);
     const sides = [0, 1, 2, 3].filter((k) => use.filter((p) => p.side === k).length >= 12);
-    if (sides.length < 3) return null;
+    if (sides.length < minSides) return null;
+    // Two sides only (the band check's fallback): no curvature across them.
+    if (sides.length === 2) {
+      const alongX = sides.every((k) => k === 0 || k === 2);
+      const alongY = sides.every((k) => k === 1 || k === 3);
+      terms = alongX ? (x, y) => [1, x, y, x * x] : alongY ? (x, y) => [1, x, y, y * y] : (x, y) => [1, x, y];
+    }
     coef = leastSquares(use.map((p) => terms(p.x, p.y)), use.map((p) => p.v));
     if (!coef) return null;
     const c = coef;
@@ -1115,7 +1122,7 @@ export function screenRing(image: RgbaImage, corners: SheetCorners, size: number
     keep = res.map((r, i) => r > -spread && r < 2 * spread && pts[i].v >= top + Math.log(0.6));
   }
   const use = pts.filter((_, i) => keep[i]);
-  if ([0, 1, 2, 3].filter((k) => use.filter((p) => p.side === k).length >= 12).length < 3) return null;
+  if ([0, 1, 2, 3].filter((k) => use.filter((p) => p.side === k).length >= 12).length < minSides) return null;
   const c = coef!;
   return (x, y) => Math.exp(terms(x, y).reduce((a, t, k) => a + t * c[k], 0));
 }
@@ -2515,7 +2522,9 @@ export function analyzeLadder(input: LadderAnalyzeInput, encodePng?: (img: RgbaI
 
   const rect = rectify(image, corners, LADDER_ANALYSIS_SIZE);
   const ring = screenRing(image, corners, LADDER_ANALYSIS_SIZE, layout);
-  const reg = registerLattice(rect, layout, ring);
+  // The band check also takes a ring from two sides: past a misplaced edge the ring on the trailing side lies on
+  // the sheet itself, so a bezel along the misplaced side left no ring and the weaker no-ring rule.
+  const reg = registerLattice(rect, layout, ring ?? screenRing(image, corners, LADDER_ANALYSIS_SIZE, layout, 2));
   {
     // Check the corners (manual, or auto-oriented) against the fiducial, where the lattice registration puts it.
     const scores = orientationScores(rect, layout, reg.field);

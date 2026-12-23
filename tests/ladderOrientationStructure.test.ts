@@ -306,6 +306,45 @@ describe("band anchor per zone segment (council B, PR #20)", () => {
     expect(r.deltas.flat().every((v) => v === 0)).toBe(true);
   });
 
+  it.each([0, 3])("peeled too-high patches and a grey bezel past the misplaced edge (no ring on that side, the other side's ring on the sheet): refused (council B round 8, seed %p)", (seed) => {
+    // The misplaced outline's trailing side has its ring on the sheet itself; with a bezel (or any object wider
+    // than ~12 mm) along the misplaced side too, fewer than 3 sides kept the screen, the ring was null and the
+    // no-ring rule (1.15× the median of ALL cells, bare ones included) let the round-7 peeled case through again:
+    // seed 0, 8 of 9 zones +0.015…+0.03 at truth −0.02.
+    const sx = layout.sheet;
+    const c = { frontLeft: { x: 260, y: 1400 }, frontRight: { x: 1560, y: 1380 }, backRight: { x: 1500, y: 110 }, backLeft: { x: 300, y: 90 } };
+    const sheetCorners = [{ x: sx.x0, y: sx.y0 }, { x: sx.x1, y: sx.y0 }, { x: sx.x1, y: sx.y1 }, { x: sx.x0, y: sx.y1 }];
+    const imageCorners = [c.frontLeft, c.frontRight, c.backRight, c.backLeft];
+    const h = solveHomography(sheetCorners, imageCorners)!;
+    const hinv = solveHomography(imageCorners, sheetCorners)!;
+    const P = (x: number, y: number) => applyHomography(h, { x, y });
+    const d = layout.patch;
+    const bk = layout.block;
+    const corners = { frontLeft: P(sx.x0 - d, sx.y0), frontRight: P(sx.x1 - d, sx.y0), backRight: P(sx.x1 - d, sx.y1), backLeft: P(sx.x0 - d, sx.y1) };
+    const edge = bk.x0 - d;
+    let rng = 1000 + seed;
+    const rand = () => { rng = (rng * 1103515245 + 12345) & 0x7fffffff; return rng / 0x7fffffff; };
+    const gone = new Set(layout.patches.filter((p) => p.offset + 0.02 > 0.01 && rand() < 0.6));
+    const img = renderLadderPhoto(layout, () => -0.02, {
+      gain: (p) => (p.zx === 0 && p.j === 0 ? 0.95 : 1),
+      bandFactor: 0.88,
+      dark: (x) => x < edge - 1,
+      darkLevel: 100,
+      missing: (p) => gone.has(p),
+    });
+    for (let y = 0; y < img.height; y++)
+      for (let x = 0; x < img.width; x++) {
+        const p = applyHomography(hinv, { x, y });
+        if (p.y < bk.y0 || p.y >= bk.y1 || p.x < bk.x1 - d || p.x >= bk.x1) continue;
+        const o = (y * img.width + x) * 4;
+        for (let k = 0; k < 3; k++) img.data[o + k] = Math.round(img.data[o + k] * 0.6);
+      }
+    const r = analyzeLadder({ image: img, layout, mesh, corners, annotate: false });
+    expect(r.registration!.applied).toBe(false);
+    expect(r.summary.uncertain).toBe(r.zones.length);
+    expect(r.deltas.flat().every((v) => v === 0)).toBe(true);
+  });
+
   it.each([[0.8, 1], [0.8, 0.8]] as const)("a partly torn true band, the screen behind the back side %p× (front %p×): refused (council A' round 6)", (back, front) => {
     // A dim surround on sides other than the misplaced one makes the ring read low there and lifts every
     // side's plastic in screen units: the median rose until the misplaced side's bare screen read < 1.15× it.
