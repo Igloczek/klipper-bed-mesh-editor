@@ -216,25 +216,28 @@ export function boxBlur(src: Float32Array, w: number, h: number, r: number): Flo
       }
     }
   }
-  for (let x = 0; x < w; x++) {
-    let acc = 0;
-    let cnt = 0;
-    for (let y = 0; y <= Math.min(r, h - 1); y++) {
-      acc += tmp[y * w + x];
+  // Columns, one row at a time (a running sum per column): walking down each column misses the cache on every pixel.
+  const acc = new Float64Array(w);
+  let cnt = 0;
+  for (let y = 0; y <= Math.min(r, h - 1); y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) acc[x] += tmp[row + x];
+    cnt++;
+  }
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) out[row + x] = acc[x] / cnt;
+    const add = y + r + 1;
+    const rem = y - r;
+    if (add < h) {
+      const from = add * w;
+      for (let x = 0; x < w; x++) acc[x] += tmp[from + x];
       cnt++;
     }
-    for (let y = 0; y < h; y++) {
-      out[y * w + x] = acc / cnt;
-      const add = y + r + 1;
-      const rem = y - r;
-      if (add < h) {
-        acc += tmp[add * w + x];
-        cnt++;
-      }
-      if (rem >= 0) {
-        acc -= tmp[rem * w + x];
-        cnt--;
-      }
+    if (rem >= 0) {
+      const from = rem * w;
+      for (let x = 0; x < w; x++) acc[x] -= tmp[from + x];
+      cnt--;
     }
   }
   return out;

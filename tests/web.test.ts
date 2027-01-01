@@ -1,9 +1,12 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleApi, startWebServer } from "../server/web";
 import { fixtureBytes, fixtureText } from "./helpers/fixtures";
+
+// These tests correct a full-size photo up to three times: over 1 s on a fast machine, near Bun's default 5 s on a slow busy one.
+setDefaultTimeout(120_000);
 
 let home: string;
 const prevHome = process.env.BED_MESH_HOME;

@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, setDefaultTimeout } from "bun:test";
 import { existsSync, linkSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,6 +18,9 @@ import { fakePrinterCfg, FIXTURES, fixtureBytes, fixtureText } from "./helpers/f
 import { renderLadderPhoto } from "./helpers/ladderSynth";
 import { renderCoarsePhoto } from "./helpers/coarseSynth";
 import { startMockMoonraker } from "./helpers/mockMoonraker";
+
+// These tests analyse and encode full-size photos: 1-2 s each on a fast machine, over Bun's default 5 s on a slow busy one.
+setDefaultTimeout(120_000);
 
 const block = fixtureText("mesh-test7.cfg");
 const smallLayoutPath = join(FIXTURES, "ladder-small-noframe-layout.json");
