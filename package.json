@@ -12,7 +12,7 @@
     "start": "vite build && bun server/main.ts start",
     "mcp": "bun server/main.ts mcp",
     "typecheck": "vue-tsc -b",
-    "test": "bun test",
+    "test": "bun test --parallel=4",
     "compile": "bun scripts/compile.ts",
     "compile:all": "bun scripts/compile.ts --all"
   },

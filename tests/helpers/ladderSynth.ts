@@ -73,87 +73,141 @@ export function renderLadderPhoto(layout: LadderLayout, closeness: (x: number, y
       { x: s.x0, y: s.y1 },
     ],
   )!;
-  const { zonesX } = layout.params;
-  const zoneOf = (x: number, y: number) => layout.zones.find((z) => x >= z.rect.x0 && x < z.rect.x1 && y >= z.rect.y0 && y < z.rect.y1);
-  const patchesByZone = new Map<number, typeof layout.patches>();
-  for (const st of layout.patches) {
-    const k = st.zy * zonesX + st.zx;
-    patchesByZone.set(k, [...(patchesByZone.get(k) ?? []), st]);
-  }
-  const inRects = (rs: Rect[] | undefined, x: number, y: number) => !!rs && rs.some((r) => x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1);
+  const areaAt = areaLookup(layout);
   const img = createImage(W, H);
-  const screen = [246, 247, 250];
-  const sheet = [205, 186, 150];
+  const data = img.data;
   const border = 30;
   const k = Math.max(1, Math.round(opts.supersample ?? 1));
+  const kk = k * k;
+  const darkLevel = opts.darkLevel ?? 28;
+  const isBlank = (st: LadderLayout["patches"][number]) => !!opts.blankZones?.some(([bx, by]) => bx === st.zx && by === st.zy);
+  // Colour of the last sample (colorAt writes here: one array per sample would dominate the render).
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  const set = (c3: readonly number[]) => {
+    r = c3[0];
+    g = c3[1];
+    b = c3[2];
+  };
   for (let y = 0; y < H; y++) {
     for (let x = 0; x < W; x++) {
       const o = (y * W + x) * 4;
       const n = (hash(x, y, seed) - 0.5) * 6;
-      const sum = [0, 0, 0];
+      let sr = 0;
+      let sg = 0;
+      let sb = 0;
       for (let sy = 0; sy < k; sy++)
         for (let sx = 0; sx < k; sx++) {
-          const c3 = colorAt(x + (k > 1 ? (sx + 0.5) / k - 0.5 : 0), y + (k > 1 ? (sy + 0.5) / k - 0.5 : 0));
-          for (let i = 0; i < 3; i++) sum[i] += c3[i] / (k * k);
+          colorAt(x + (k > 1 ? (sx + 0.5) / k - 0.5 : 0), y + (k > 1 ? (sy + 0.5) / k - 0.5 : 0));
+          sr += r / kk;
+          sg += g / kk;
+          sb += b / kk;
         }
-      img.data[o] = Math.max(0, Math.min(255, sum[0] + n));
-      img.data[o + 1] = Math.max(0, Math.min(255, sum[1] + n));
-      img.data[o + 2] = Math.max(0, Math.min(255, sum[2] + n));
-      img.data[o + 3] = 255;
+      data[o] = Math.max(0, Math.min(255, sr + n));
+      data[o + 1] = Math.max(0, Math.min(255, sg + n));
+      data[o + 2] = Math.max(0, Math.min(255, sb + n));
+      data[o + 3] = 255;
     }
   }
   return img;
 
-  function colorAt(x: number, y: number): number[] {
-      let col: number[];
-      if (x < border || y < border || x >= W - border || y >= H - border) col = [28, 28, 30];
-      else {
-        col = screen;
-        const p = applyHomography(h, { x, y });
-        if (opts.dark?.(p.x, p.y)) return [opts.darkLevel ?? 28, opts.darkLevel ?? 28, (opts.darkLevel ?? 28) + 2];
-        if (opts.bright?.(p.x, p.y)) return screen;
-        const fr = layout.frame;
-        const z = zoneOf(p.x, p.y);
-        const st = z && patchesByZone.get(z.zy * zonesX + z.zx)!.find((q) => p.x >= q.rect.x0 && p.x < q.rect.x1 && p.y >= q.rect.y0 && p.y < q.rect.y1);
-        if (fr && (inRects(fr.layer2, p.x, p.y) || inRects(fr.layer1, p.x, p.y))) {
-          // Frame: two layers where both are printed (band, rib over a strip or a patch edge);
-          // one at the band's cuts.
-          const two = inRects(fr.layer2, p.x, p.y) && (inRects(fr.layer1, p.x, p.y) || st);
-          const bk = layout.block;
-          const outer = p.x < bk.x0 || p.x >= bk.x1 || p.y < bk.y0 || p.y >= bk.y1;
-          const tw = outer ? (opts.bandFactor ?? 0.62) : 0.62;
-          col = sheet.map((v) => v * (two ? tw : 0.85));
-        } else if (st && opts.missing?.(st, p.x, p.y)) {
-          col = screen;
-        } else if (st) {
-          const blank = opts.blankZones?.some(([bx, by]) => bx === st.zx && by === st.zy);
-          const err = blank ? 0 : st.offset - closeness(p.x, p.y); // > 0: nozzle too high
-          const film = opts.film?.(st);
-          let f = 1;
-          let leak = 0;
-          if (film !== undefined) leak = film;
-          else if (err > 0) {
-            // Too high: the extrusion lines (along X, 0.45 mm pitch) come out narrower (the same volume
-            // over a taller gap) and do not merge: the screen shows between them, a gap fraction
-            // err / (0.2 + err) of the pitch, varying ±30% from one 2.5 mm stretch of line to the next.
-            const line = Math.floor(p.y / 0.45);
-            const along = p.y / 0.45 - line;
-            const g = (opts.highGain ?? 1) * Math.max(0, err / (0.2 + err) - 0.07) * (0.7 + 0.6 * hash(line, Math.floor(p.x / 2.5), seed + 7));
-            if (along < g) leak = 0.6;
-          } else if (err < 0) {
-            // Too close: a thin, over-squished film. It is translucent (brighter overall: the light leak
-            // that a brightness scorer misreads as gaps), mottled by the bed texture showing through,
-            // and ploughed into dark wavy ridges.
-            const e = Math.min(2.5, -err / 0.1);
-            leak = 0.15 * e;
-            const mott = hash(Math.floor(p.x / 0.35), Math.floor(p.y / 0.35), seed + 11);
-            if (mott > 0.85) leak += 0.15 * e;
-            const wave = Math.sin((2 * Math.PI * p.y) / 1.6 + 0.8 * Math.sin((2 * Math.PI * p.x) / 9));
-            f = 1 - 0.3 * e * Math.max(0, wave);
-          }
-          col = sheet.map((v, i) => (v * f * (1 - leak) + screen[i] * leak) * (opts.gain?.(st) ?? 1));
-        }
-      }
-      return col;
+  function colorAt(x: number, y: number): void {
+    if (x < border || y < border || x >= W - border || y >= H - border) return set(SURROUND);
+    const { x: px, y: py } = applyHomography(h, { x, y });
+    if (opts.dark?.(px, py)) {
+      r = g = darkLevel;
+      b = darkLevel + 2;
+      return;
+    }
+    if (opts.bright?.(px, py)) return set(SCREEN);
+    const area = areaAt(px, py);
+    if (!area) return set(SCREEN);
+    const st = area.patch;
+    if (area.frame) {
+      // Frame: two layers where both are printed (band, rib over a strip or a patch edge);
+      // one at the band's cuts.
+      const bk = layout.block;
+      const outer = px < bk.x0 || px >= bk.x1 || py < bk.y0 || py >= bk.y1;
+      const f = area.twoLayers ? (outer ? (opts.bandFactor ?? 0.62) : 0.62) : 0.85;
+      r = SHEET[0] * f;
+      g = SHEET[1] * f;
+      b = SHEET[2] * f;
+      return;
+    }
+    if (!st || opts.missing?.(st, px, py)) return set(SCREEN);
+    const err = isBlank(st) ? 0 : st.offset - closeness(px, py); // > 0: nozzle too high
+    const film = opts.film?.(st);
+    let f = 1;
+    let leak = 0;
+    if (film !== undefined) leak = film;
+    else if (err > 0) {
+      // Too high: the extrusion lines (along X, 0.45 mm pitch) come out narrower (the same volume
+      // over a taller gap) and do not merge: the screen shows between them, a gap fraction
+      // err / (0.2 + err) of the pitch, varying ±30% from one 2.5 mm stretch of line to the next.
+      const line = Math.floor(py / 0.45);
+      const along = py / 0.45 - line;
+      const gap = (opts.highGain ?? 1) * Math.max(0, err / (0.2 + err) - 0.07) * (0.7 + 0.6 * hash(line, Math.floor(px / 2.5), seed + 7));
+      if (along < gap) leak = 0.6;
+    } else if (err < 0) {
+      // Too close: a thin, over-squished film. It is translucent (brighter overall: the light leak
+      // that a brightness scorer misreads as gaps), mottled by the bed texture showing through,
+      // and ploughed into dark wavy ridges.
+      const e = Math.min(2.5, -err / 0.1);
+      leak = 0.15 * e;
+      const mott = hash(Math.floor(px / 0.35), Math.floor(py / 0.35), seed + 11);
+      if (mott > 0.85) leak += 0.15 * e;
+      const wave = Math.sin((2 * Math.PI * py) / 1.6 + 0.8 * Math.sin((2 * Math.PI * px) / 9));
+      f = 1 - 0.3 * e * Math.max(0, wave);
+    }
+    const gain = opts.gain?.(st) ?? 1;
+    r = (SHEET[0] * f * (1 - leak) + SCREEN[0] * leak) * gain;
+    g = (SHEET[1] * f * (1 - leak) + SCREEN[1] * leak) * gain;
+    b = (SHEET[2] * f * (1 - leak) + SCREEN[2] * leak) * gain;
   }
+}
+
+const SCREEN = [246, 247, 250] as const;
+const SHEET = [205, 186, 150] as const;
+const SURROUND = [28, 28, 30] as const;
+
+/** What is printed at a bed point: a patch, the frame (one or two layers of plastic), or both. */
+interface Area {
+  patch: LadderLayout["patches"][number] | undefined;
+  frame: boolean;
+  twoLayers: boolean;
+}
+
+/**
+ * Bed point -> what is printed there (undefined: nothing). Every rectangle test is half-open (>= x0, < x1), so the
+ * answer is constant between two neighbouring rectangle edges: it is worked out once per cell of the grid of all
+ * edges. Scanning the layout's hundreds of rectangles for every pixel took 70 % of the ladder tests' time.
+ */
+function areaLookup(layout: LadderLayout): (x: number, y: number) => Area | undefined {
+  const layer1 = layout.frame?.layer1 ?? [];
+  const layer2 = layout.frame?.layer2 ?? [];
+  const rects: Rect[] = [...layout.zones.map((z) => z.rect), ...layout.patches.map((p) => p.rect), ...layer1, ...layer2];
+  const sorted = (v: number[]) => Float64Array.from(new Set(v)).sort();
+  const xs = sorted(rects.flatMap((r) => [r.x0, r.x1]));
+  const ys = sorted(rects.flatMap((r) => [r.y0, r.y1]));
+  const inside = (r: Rect, x: number, y: number) => x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1;
+  const cells: (Area | undefined)[] = [];
+  for (const y of ys)
+    for (const x of xs) {
+      const zone = layout.zones.find((z) => inside(z.rect, x, y));
+      const patch = zone && layout.patches.find((p) => p.zx === zone.zx && p.zy === zone.zy && inside(p.rect, x, y));
+      const l1 = layer1.some((r) => inside(r, x, y));
+      const l2 = layer2.some((r) => inside(r, x, y));
+      cells.push(patch || l1 || l2 ? { patch, frame: l1 || l2, twoLayers: l2 && (l1 || !!patch) } : undefined);
+    }
+  // Neighbouring pixels are neighbouring bed points: walk from the last cell.
+  let i = 0;
+  let j = 0;
+  return (x, y) => {
+    while (i >= 0 && x < xs[i]) i--;
+    while (i + 1 < xs.length && x >= xs[i + 1]) i++;
+    while (j >= 0 && y < ys[j]) j--;
+    while (j + 1 < ys.length && y >= ys[j + 1]) j++;
+    return i < 0 || j < 0 ? undefined : cells[j * xs.length + i];
+  };
 }

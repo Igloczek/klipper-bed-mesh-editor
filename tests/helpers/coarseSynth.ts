@@ -55,6 +55,8 @@ export function synthCorners(layout: CoarseLayout, W = 1800, H = 1500) {
   };
 }
 
+const NO_PIECES: never[] = [];
+
 /** Extrusion line pitch, mm. */
 const PITCH = 0.45;
 
@@ -85,18 +87,27 @@ export function renderCoarsePhoto(layout: CoarseLayout, truth: number, opts: Coa
   const screen = mode === "backlit" ? [246, 247, 250] : [150, 112, 52];
   const plastic = mode === "backlit" ? [205, 186, 150] : [178, 174, 160];
   const img = createImage(W, H);
+  const data = img.data;
+  // Most pixels lie outside every piece: one box test instead of a scan of all their rectangles.
+  const all = pieces.flatMap((q) => q.rects);
+  const box = {
+    x0: Math.min(...all.map((q) => q.x0)),
+    x1: Math.max(...all.map((q) => q.x1)),
+    y0: Math.min(...all.map((q) => q.y0)),
+    y1: Math.max(...all.map((q) => q.y1)),
+  };
   for (let y = 0; y < H; y++) {
     for (let x = 0; x < W; x++) {
       const o = (y * W + x) * 4;
       const n = (hash(x, y, seed) - 0.5) * 6;
-      let col = screen;
-      if (mode === "on-bed") {
-        const sparkle = (hash(x >> 1, y >> 1, seed + 11) - 0.5) * 30;
-        col = screen.map((v) => v + sparkle);
-      }
+      const sparkle = mode === "on-bed" ? (hash(x >> 1, y >> 1, seed + 11) - 0.5) * 30 : 0;
+      let r = screen[0] + sparkle;
+      let g = screen[1] + sparkle;
+      let bl = screen[2] + sparkle;
       const p = applyHomography(h, { x, y });
-      for (const pc of pieces) {
-        if (!pc.rects.some((r) => p.x >= r.x0 && p.x < r.x1 && p.y >= r.y0 && p.y < r.y1)) continue;
+      const candidates = p.x >= box.x0 && p.x < box.x1 && p.y >= box.y0 && p.y < box.y1 ? pieces : NO_PIECES;
+      for (const pc of candidates) {
+        if (!pc.rects.some((q) => p.x >= q.x0 && p.x < q.x1 && p.y >= q.y0 && p.y < q.y1)) continue;
         // Extrusion lines run along X, PITCH apart. Too high: the lines separate (the background shows
         // between them, wider with the error). Too close: squish ridges/grooves across the lines.
         const phase = (((p.y / PITCH) % 1) + 1) % 1;
@@ -116,13 +127,15 @@ export function renderCoarsePhoto(layout: CoarseLayout, truth: number, opts: Coa
           // Thicker plastic: darker against the light, brighter (whiter) on the bed.
           f = mode === "backlit" ? 1 - 0.45 * amp * wave : 1 + 0.25 * amp * (wave - 0.5);
         }
-        col = plastic.map((v, i) => Math.min(255, v * f) * (1 - leak) + screen[i] * leak);
+        r = Math.min(255, plastic[0] * f) * (1 - leak) + screen[0] * leak;
+        g = Math.min(255, plastic[1] * f) * (1 - leak) + screen[1] * leak;
+        bl = Math.min(255, plastic[2] * f) * (1 - leak) + screen[2] * leak;
         break;
       }
-      img.data[o] = Math.max(0, Math.min(255, col[0] + n));
-      img.data[o + 1] = Math.max(0, Math.min(255, col[1] + n));
-      img.data[o + 2] = Math.max(0, Math.min(255, col[2] + n));
-      img.data[o + 3] = 255;
+      data[o] = Math.max(0, Math.min(255, r + n));
+      data[o + 1] = Math.max(0, Math.min(255, g + n));
+      data[o + 2] = Math.max(0, Math.min(255, bl + n));
+      data[o + 3] = 255;
     }
   }
   return img;

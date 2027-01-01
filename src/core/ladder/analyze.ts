@@ -239,8 +239,7 @@ export function orientationScores(rect: RgbaImage, layout: LadderLayout, shift: 
   const [u0, u1, w0, w1] = [a.u + du, b.u - du, a.w + dw, b.w - dw];
   const h = w1 - w0;
   // Reference: the same strip just in front of the fiducial (always printed).
-  const sorted = [...L].sort((x, y) => x - y);
-  const med = Math.max(1, sorted[Math.floor(sorted.length / 2)]);
+  const med = Math.max(1, L.slice().sort()[Math.floor(L.length / 2)]); // typed array: numeric sort
   return DIHEDRAL.map((t) => {
     const fid = meanIn(L, S, t, u0, u1, w0, w1);
     const ref = meanIn(L, S, t, u0, u1, b.w + h * 0.1, b.w + h * 1.1); // starts past the notch's front edge
